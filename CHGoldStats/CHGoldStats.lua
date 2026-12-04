@@ -1,0 +1,3446 @@
+-- CH 收支账本 (CHGoldStats)
+-- CHGoldStats.lua：进本自动计时，统计每次的金币、首领和掉落，算出每趟的预估收益，按天、周、月汇总；
+-- 按无限服的规则提示什么时候会爆本、什么时候能再进
+--
+-- 进本（五人本、团队本都算）自动开始计时，出本约 20 秒后自动记一笔。
+-- 中途出去修装备、跑尸后再进来，还算同一次，在外面待的时间不计入用时。
+-- 爆本计时默认按国服无限服的规则：同一个副本 60 分钟内只能进 1 次，血色修道院各分区共用。可以改：/chgs rule 次数 分钟
+
+local ADDON = "CHGoldStats"
+local DS = { VERSION = "1.0.0" }
+_G.CHGoldStats = DS
+
+local PREFIX = "|cff33ccff[CH账本]|r "
+
+local DEFAULT_SETTINGS = {
+  limit = 5, -- 同一个副本在 window 分钟内最多进几次（国际服热修以后的数；改过的话以自己改的为准）
+  window = 60, -- 计时的窗口，分钟
+  resetMinutes = 30, -- 副本进去以后多久自动重置（服务器自带的插件按 30 分钟算）
+  hud = "always", -- 面板：always 一直显示（默认），instance 只在副本里显示，off 不显示
+  minRun = 60, -- 在副本里待的时间不到这么多秒的，不记进历史（进本的次数照记）
+  finalize = 20, -- 出本后这么多秒还没再进来，就算这一次打完了
+  announce = true, -- 打完后在聊天栏报一次
+  countRaids = false, -- 团队副本的进本次数算不算爆本（国服无限服的团队本不限制进本）
+  maxRuns = 300, -- 每个角色最多留多少条记录
+  shares = { "血色修道院" }, -- 名字里带这些词的副本，共用一个爆本计时
+  hudScope = "today", -- 面板显示哪一组数字：today 今天（默认），run 本次，week 本周，month 本月，dungeon 这个副本，all 合计
+  -- 面板默认精简：只显示标题、用时、收入、每小时和爆本计时，其余项默认隐藏（可在右键菜单“显示信息”里按需打开）
+  hudHidden = { bosses = true, items = true, coin = true, quest = true, vendor = true, bag = true, loot = true, valuables = true },
+  hudFont = 13, -- 面板的字号
+  hudLocked = false, -- 是否锁定常驻面板位置（防误拖）
+  hudAlpha = 0.82, -- 常驻面板背景透明度（0 / 0.5 / 0.82 / 0.95）
+  minimapBtn = true, -- 是否显示小地图快捷按钮
+  minimapAngle = 220, -- 小地图快捷按钮的角度（度）
+  soundAlert = true, -- 爆本解除时播放提示音
+  lootByAuction = true, -- “拾取参考”按拍卖行价折算（关掉就按商人收购价）
+  shortMinutes = 3, -- 不到这么多分钟的一趟算“太短”：不计入平均用时、最快一次和每小时（0 是都算）
+  valuableGold = 50, -- 一件东西的估价超过这么多金的，记进“高价值掉落”
+  epicValuable = true, -- 紫色及以上品质（>= 4）默认视为高价值掉落
+  vendorWindow = 300, -- 出本后多少秒内在商人处卖店/修装备，自动归入刚打完的那一趟（默认 5 分钟）
+}
+
+-- ---------------------------------------------------------------------------
+-- 小工具
+-- ---------------------------------------------------------------------------
+
+local function CopyTable(src)
+  if type(src) ~= "table" then
+    return src
+  end
+  local out = {}
+  for k, v in pairs(src) do
+    out[k] = CopyTable(v)
+  end
+  return out
+end
+
+-- ---------------------------------------------------------------------------
+-- secret 值（Forever、12.0 起的客户端）
+-- ---------------------------------------------------------------------------
+-- 这些版本的客户端在副本里把敌人的编号、有些消息的内容标成 secret。插件只要拿它做任何事——
+-- 比较、拼接、当表的下标、转成数字——游戏就判违规，弹的就是“已被禁用，因为该功能只对暴雪的 UI 开放”。
+-- 能做的只有问一句“这个值我能不能用”（issecretvalue / canaccessvalue），不能用的当作不知道。
+-- 老客户端没有这两个函数：什么都能用
+local issecretvalue = issecretvalue or function()
+  return false
+end
+local canaccessvalue = canaccessvalue or function()
+  return true
+end
+
+-- 这个值插件能不能用（nil 不能用）。两个函数都问：问不出来的也算不能用
+function DS.Usable(value)
+  if value == nil then
+    return false
+  end
+  local okS, secret = pcall(issecretvalue, value)
+  if not okS or secret == true then
+    return false
+  end
+  local okA, access = pcall(canaccessvalue, value)
+  if not okA or access == false then
+    return false
+  end
+  return true
+end
+
+-- 能用、而且是个字符串。注意要先问再用：type() 也算用
+local function Text(value)
+  return DS.Usable(value) and type(value) == "string"
+end
+
+-- 读所在区域的名字，读不到（或者不能用的）就是空
+local function ZoneText(getter)
+  if not getter then
+    return ""
+  end
+  local ok, text = pcall(getter)
+  if not ok or not Text(text) then
+    return ""
+  end
+  return text
+end
+
+-- 给 dst 补上 defaults 里有、dst 里没有的键（skipKeys 里的表不递归补齐，保留用户自己的增删）
+local function FillDefaults(dst, defaults, skipKeys)
+  for k, v in pairs(defaults) do
+    if dst[k] == nil then
+      dst[k] = CopyTable(v)
+    elseif type(v) == "table" and type(dst[k]) == "table" and not (skipKeys and skipKeys[k]) then
+      FillDefaults(dst[k], v)
+    end
+  end
+end
+
+function DS.Trim(s)
+  local text = tostring(s or "")
+  text = text:gsub("^%s+", "")
+  text = text:gsub("%s+$", "")
+  return text
+end
+
+function DS.Print(msg)
+  if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+    DEFAULT_CHAT_FRAME:AddMessage(PREFIX .. msg)
+  elseif print then
+    print(PREFIX .. msg)
+  end
+end
+
+local errors, reported = {}, {}
+
+-- 包一层：出错时不让一个事件影响别的，并且只提示一次
+function DS.Try(where, fn)
+  return function(...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+      errors[#errors + 1] = string.format("%s %s：%s", date("%m-%d %H:%M"), where, tostring(err))
+      if #errors > 20 then
+        table.remove(errors, 1)
+      end
+      if not reported[where] then
+        reported[where] = true
+        DS.Print(string.format("%s出错：%s（/chgs diag 可以看到记录）", where, tostring(err)))
+      end
+    end
+  end
+end
+
+-- 铜币写成“3金20银”。signed 为真时正数前面带 +
+function DS.Money(copper, signed)
+  copper = math.floor((tonumber(copper) or 0) + 0.5)
+  local sign = copper < 0 and "-" or ((signed and copper > 0) and "+" or "")
+  copper = math.abs(copper)
+  local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+  if g > 0 then
+    if c == 0 and s == 0 then
+      return string.format("%s%d金", sign, g)
+    elseif c == 0 then
+      return string.format("%s%d金%d银", sign, g, s)
+    end
+    return string.format("%s%d金%d银%d铜", sign, g, s, c)
+  elseif s > 0 then
+    if c == 0 then
+      return string.format("%s%d银", sign, s)
+    end
+    return string.format("%s%d银%d铜", sign, s, c)
+  end
+  return string.format("%s%d铜", sign, c)
+end
+
+-- 金币/小时这类数字：12.3金；不足 1 金写成银
+function DS.Gold(copper)
+  copper = tonumber(copper) or 0
+  if math.abs(copper) >= 10000 then
+    return string.format("%.1f金", copper / 10000)
+  elseif math.abs(copper) >= 100 then
+    return string.format("%.0f银", copper / 100)
+  end
+  return string.format("%d铜", math.floor(copper + 0.5)) -- 折合出来的数带小数（比如每小时 1.8 铜），四舍五入
+end
+
+-- 83 秒 -> "1:23"；超过一小时 -> "1:02:03"；负数钳制为 0（避免 -1 % 60 变成 59:59 回卷）
+function DS.Clock(secs)
+  secs = math.max(0, math.floor((tonumber(secs) or 0) + 0.5))
+  local h, m, s = math.floor(secs / 3600), math.floor(secs / 60) % 60, secs % 60
+  if h > 0 then
+    return string.format("%d:%02d:%02d", h, m, s)
+  end
+  return string.format("%d:%02d", m, s)
+end
+
+-- 按大概的宽度截断：一个汉字算一个字宽，字母数字算半个多。放不下时在省略号处截断
+function DS.Cut(text, maxChars)
+  text = tostring(text or "")
+  local out, used, i, n = {}, 0, 1, #text
+  while i <= n do
+    local c = string.byte(text, i)
+    if c == 0x7C and text:sub(i + 1, i + 1) == "c" then
+      out[#out + 1] = text:sub(i, i + 9) -- |cXXXXXXXX 颜色码，不占宽度
+      i = i + 10
+    elseif c == 0x7C and text:sub(i + 1, i + 1) == "r" then
+      out[#out + 1] = "|r"
+      i = i + 2
+    else
+      local len = c >= 0xF0 and 4 or (c >= 0xE0 and 3 or (c >= 0x80 and 2 or 1))
+      local w = len >= 3 and 1 or 0.55
+      if used + w > maxChars then
+        out[#out + 1] = "…|r"
+        break
+      end
+      used = used + w
+      out[#out + 1] = text:sub(i, i + len - 1)
+      i = i + len
+    end
+  end
+  return table.concat(out)
+end
+
+local function ClockText(t)
+  if not t then
+    return "?"
+  end
+  return date("%H:%M", t)
+end
+
+local function GetMoneySafe()
+  local ok, money = pcall(GetMoney)
+  if ok and type(money) == "number" then
+    return money
+  end
+  return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- 存档
+-- ---------------------------------------------------------------------------
+
+DS.ready = false
+DS.key = nil -- 现在用的存档键
+DS.firstCheck = true -- 还没有检查过所在的地方（登录后的第一次不算新进本）
+DS.lastMoney = nil
+DS.alerted = {} -- [共用计时的名字] = 到这个时刻提醒“可以再进了”
+DS.priceCache = {} -- [物品编号] = 单价（铜）；false 表示取不到价
+DS.priceSource = {} -- [物品编号] = 价钱的来源（manual / auction / auctionator / tsm / vendor），/chgs diag 用
+DS.marketCache, DS.marketFrom = {}, {} -- [物品编号] = 拍卖行一口价（给“高价值掉落”判断用）、它的来源
+
+function DS.OnLoaded()
+  if type(CHGOLDSTATS_DB) ~= "table" then
+    CHGOLDSTATS_DB = {}
+  end
+  DS.db = CHGOLDSTATS_DB
+  DS.db.settings = DS.db.settings or {}
+  -- hudHidden 和 shares 是用户自定义集合：已有表时绝不再递归回填默认值，避免用户勾选显示的行在 /reload 后被重置
+  FillDefaults(DS.db.settings, DEFAULT_SETTINGS, { hudHidden = true, shares = true })
+  -- 面板设置的换代。只对旧版本的存档做一次（做完记上 hudRows = 2）：
+  --   v0.6.3：“统计”默认改成“今天”（自己选过的才保留）；“任务金币”“获取物品”默认不显示；
+  --           “重置倒计时”（reset）那一行换成了副本计时列表（locks）
+  --   v0.6：  “击杀数”（kills）那一行换成了“首领数”（bosses）
+  local settings = DS.db.settings
+  if settings.hudScopeSet ~= true then
+    settings.hudScope = DEFAULT_SETTINGS.hudScope
+  end
+  -- 爆本规则的默认值从 1 次 60 分钟改成 5 次 60 分钟（这台服务器并不是一小时只能进一次）。
+  -- 自己用 /chgs rule 改过的（ruleSet）不动
+  if settings.ruleSet ~= true then
+    settings.limit, settings.window = DEFAULT_SETTINGS.limit, DEFAULT_SETTINGS.window
+  end
+  if settings.hudRows ~= 3 then
+    -- v0.7.1 面板精简：默认只保留标题、用时、今日收入、今日花费、每小时、副本计时，其余行默认隐藏（只迁移一次，且尊重玩家已手动选过的配置）
+    local hidden = type(settings.hudHidden) == "table" and settings.hudHidden or {}
+    settings.hudHidden = hidden
+    hidden.locks = hidden.locks or hidden.reset or nil
+    hidden.kills, hidden.reset = nil, nil
+    if settings.hudHiddenSet ~= true then
+      for k, v in pairs(DEFAULT_SETTINGS.hudHidden) do
+        if v then
+          hidden[k] = true
+        end
+      end
+    end
+    settings.hudRows = 3
+  end
+  -- v0.2 及以前，面板默认是“只在副本里显示”。v0.3 起默认常驻。
+  -- 玩家没有自己用 /chgs hud 改过的话（没有 hudSet 这个标记），跟着新的默认值走
+  if not DS.db.settings.hudSet then
+    DS.db.settings.hud = DEFAULT_SETTINGS.hud
+  end
+  DS.db.chars = DS.db.chars or {}
+  DS.ready = true
+  DS.data = DS.Data()
+end
+
+function DS.CharKey()
+  local name, realm = "?", ""
+  if UnitName then
+    name = UnitName("player") or "?"
+  end
+  if GetRealmName then
+    realm = GetRealmName() or ""
+  end
+  return name .. " - " .. realm
+end
+
+-- 当前角色的数据：runs 是打完的记录，entries 是进本的时间，current 是正在计时的这一次
+function DS.Data()
+  local db = DS.db
+  if not db then
+    return nil
+  end
+  local key = DS.CharKey()
+  local d = db.chars[key]
+  if type(d) ~= "table" then
+    d = {}
+    db.chars[key] = d
+  end
+  d.runs = d.runs or {}
+  d.entries = d.entries or {}
+  d.blocked = d.blocked or {}
+  d.resetAt = d.resetAt or {} -- [副本] = 服务器说“已重置”的时刻（"*" 表示主动点击重置所有副本）
+  d.activeCD = d.activeCD or {} -- [副本] = 最近一次未重置副本的 CD 信息（用于识别灭团/出本重进同一 CD）
+  d.valuables = d.valuables or {} -- 高价值掉落：{ 时刻, 副本, 物品, 件数, 单价, 值多少, 价的来源 }，旧的在前
+  d.ledger = d.ledger or {} -- 按天的背包真实金币台账：[YYYY-MM-DD] = { startMoney, lastMoney, net, income, expense, loot, quest, vendor, repair, mail, trade }
+  d.expenses = d.expenses or {} -- 花费明细：{ at, amount, kind, detail, zone }，旧的在前
+  d.trades = d.trades or {} -- 玩家交易记录：{ at, target, giveMoney, takeMoney, giveItems, takeItems, zone }，旧的在前
+  DS.key = key
+  return d
+end
+
+function DS.OnLogin()
+  DS.data = DS.Data()
+  -- 读条那会儿可能还读不到角色名：名字出来以后，把记在临时名下的数据挪过来
+  local live = DS.key
+  for key, d in pairs(DS.db.chars) do
+    if key ~= live and key:find("^%?") and next(d) then
+      local cur = DS.data
+      if d.current then
+        cur.current = d.current
+      end
+      for _, r in ipairs(d.runs) do
+        cur.runs[#cur.runs + 1] = r
+      end
+      for group, list in pairs(d.entries) do
+        cur.entries[group] = cur.entries[group] or list
+      end
+      for _, b in ipairs(d.blocked) do
+        cur.blocked[#cur.blocked + 1] = b
+      end
+      for dayKey, l in pairs(d.ledger or {}) do
+        cur.ledger[dayKey] = cur.ledger[dayKey] or l
+      end
+      for _, ex in ipairs(d.expenses or {}) do
+        cur.expenses[#cur.expenses + 1] = ex
+      end
+      for _, tr in ipairs(d.trades or {}) do
+        cur.trades[#cur.trades + 1] = tr
+      end
+      DS.db.chars[key] = nil
+    end
+  end
+  local now = time()
+  DS.lastMoney = GetMoneySafe()
+  DS.HookSpendSources()
+  DS.SyncLedgerStart(now)
+  DS.PurgeLedger(now)
+  DS.PurgeEntries(now)
+  DS.DropOutdoorEntries()
+  DS.MergeRecentExpenses()
+  DS.BackfillValuables()
+  DS.CheckZone()
+  if not DS.db.settings.welcomed then
+    DS.db.settings.welcomed = true
+    DS.Print("欢迎使用「CH 收支账本」v" .. DS.VERSION .. "：点击小地图金币按钮打开主窗口，右键常驻面板可切换时段与显示项，输入 /chgs help 查看命令。")
+  end
+end
+
+-- 名字里带设定里的词的副本（比如血色修道院的四个分区）共用一个爆本计时
+function DS.Group(name)
+  name = DS.Trim(name)
+  local words = (DS.db and DS.db.settings.shares) or DEFAULT_SETTINGS.shares
+  for _, word in ipairs(words) do
+    if word ~= "" and name:find(word, 1, true) then
+      return word
+    end
+  end
+  return name
+end
+
+-- ---------------------------------------------------------------------------
+-- 进本、出本
+-- ---------------------------------------------------------------------------
+
+local RESUME_GAP = 120 -- 秒：掉线后上线人已在副本外时，最后一段最多按这么多秒算
+local LOGOUT_RESUME = 300 -- 秒：小退或退出游戏后，间隔小于 5 分钟重新登录仍在同一个副本里，无缝接着上次继续计时和统计
+
+local events -- 接事件的框，在文件末尾建出来
+
+-- 人现在在不在一个要计时的副本里。战场、竞技场不算
+local function Where()
+  local ok, inInstance, instanceType = pcall(IsInInstance)
+  if not ok or not inInstance then
+    return nil
+  end
+  -- 第 8 个返回值是副本编号：每个副本、每个分区都有自己的编号，比名字可靠
+  -- （血色修道院的墓地区和教堂区，名字是一样的）
+  -- 每一个返回值都可能是 secret（有的客户端里副本编号就是）：先问能不能用，不能用就当没有
+  local okI, name, itype, _, diff, _, _, _, id = pcall(GetInstanceInfo)
+  if not okI or not Text(name) or name == "" then
+    return nil
+  end
+  if not Text(itype) then
+    itype = instanceType
+  end
+  if not Text(itype) then
+    return nil
+  end
+  if itype == "pvp" or itype == "arena" or itype == "none" or itype == "scenario" then
+    return nil
+  end
+  return {
+    name = name,
+    type = itype,
+    diff = Text(diff) and DS.Trim(diff) or "",
+    id = DS.Usable(id) and tonumber(id) or nil,
+  }
+end
+
+-- 是不是副本（五人本、团队本）。野外、战场、竞技场、场景都不算
+function DS.IsInstanceType(itype)
+  return itype == "party" or itype == "raid"
+end
+
+local function RunTitle(run)
+  local text = run.name or "副本"
+  local diff = run.diff
+  if diff and diff ~= "" and diff ~= "普通" and diff ~= "Normal" and diff ~= "normal" then
+    text = text .. "（" .. diff .. "）"
+  end
+  return text
+end
+DS.RunTitle = RunTitle
+
+-- 某个副本现在的爆本状态：window 分钟内进了几次、按规则现在能不能进、最早什么时候空出一次
+function DS.LockStatus(group, now)
+  now = now or time()
+  local s = DS.db.settings
+  local window = s.window * 60
+  local list = (DS.data and DS.data.entries[group]) or {}
+  local used, oldest, last = 0, nil, nil
+  for _, e in ipairs(list) do
+    if now - e.at < window then
+      used = used + 1
+      if not oldest or e.at < oldest then
+        oldest = e.at
+      end
+    end
+    if not last or e.at > last then
+      last = e.at
+    end
+  end
+  -- 自动重置：副本在“这一轮”第一次进本的 resetMinutes 分钟后重置，之后再进去就是新的一轮。
+  -- 进去一下就出来、隔一会儿又进去，只要离这一轮的第一次还不到 resetMinutes 分钟，算同一轮；
+  -- 离上一次到期已经过了（或者服务器说了“已重置”）以后的第一次进本，才算新一轮。
+  -- 举例子（按 30 分钟算）：16:56 进去一下就出来、17:08 又进去一下、17:26 正式去打——
+  -- 16:56 那一轮到 17:26 就到期了，17:26 这次是新一轮，到 17:56 才重置
+  local resetSecs = math.max(1, tonumber(s.resetMinutes) or 30) * 60
+  local saidAt = DS.data and DS.data.resetAt and DS.data.resetAt[group] or nil
+  local times = {}
+  for _, e in ipairs(list) do
+    times[#times + 1] = e.at
+  end
+  table.sort(times)
+  local resetFrom
+  for _, at in ipairs(times) do
+    if not resetFrom or at >= resetFrom + resetSecs or (saidAt and saidAt > resetFrom and at >= saidAt) then
+      resetFrom = at -- 新的一轮
+    end
+  end
+  local resetDone = resetFrom ~= nil and (now >= resetFrom + resetSecs or (saidAt ~= nil and saidAt > resetFrom))
+  -- 是不是副本：进本记录里带着类型的看类型；老版本记的没有类型，就看历史记录里、或者正在打的这一趟里有没有它
+  -- （野外区域以前也被记进来过，不算）
+  local dungeon = false
+  for _, e in ipairs(list) do
+    if DS.IsInstanceType(e.type) then
+      dungeon = true
+    end
+  end
+  if not dungeon then
+    dungeon = DS.KnownDungeon(group)
+  end
+  return {
+    group = group, used = used, limit = math.max(1, s.limit), window = window, last = last,
+    blocked = used >= math.max(1, s.limit),
+    nextAt = oldest and (oldest + window) or nil, -- 最近这一次过期的时刻
+    nextLeft = oldest and math.max(0, oldest + window - now) or 0, -- 还有多久空出一次
+    count = #list,
+    resetAt = (resetFrom and not resetDone) and (resetFrom + resetSecs) or nil, -- 什么时候自动重置
+    resetLeft = (resetFrom and not resetDone) and math.max(0, resetFrom + resetSecs - now) or 0, -- 还有多久自动重置
+    resetDone = resetDone, -- 已经重置了（到时间了，或者服务器说过的）
+    resetUsed = resetFrom ~= nil, -- 进过这个副本（面板上要不要列它）
+    dungeon = dungeon, -- 是不是副本（不是的，面板和窗口都不列）
+  }
+end
+
+function DS.PurgeEntries(now)
+  if not DS.data then
+    return
+  end
+  local keep = DS.db.settings.window * 60 * 2 -- 留两个窗口，够显示上一回是什么时候进的
+  for group, list in pairs(DS.data.entries) do
+    for i = #list, 1, -1 do
+      if now - list[i].at > keep then
+        table.remove(list, i)
+      end
+    end
+    if #list == 0 then
+      DS.data.entries[group] = nil
+    end
+  end
+end
+
+-- 历史记录里（或者正在打的这一趟里）有没有打过这个副本
+function DS.KnownDungeon(group)
+  local data = DS.data
+  if not data then
+    return false
+  end
+  local run = data.current
+  if run and DS.IsInstanceType(run.type) and DS.Group(run.name) == group then
+    return true
+  end
+  local runs = data.runs or {}
+  for i = #runs, 1, -1 do
+    local r = runs[i]
+    if DS.IsInstanceType(r.type) and DS.Group(r.name) == group then
+      return true
+    end
+  end
+  return false
+end
+
+-- 老版本把野外区域（贫瘠之地这种）也记进了爆本计时。进本记录里没有一条带着副本类型、历史记录里也没有
+-- 打过它的，就不是副本：它的进本记录清掉，面板和窗口里也不再列。返回清掉了几个
+function DS.DropOutdoorEntries()
+  local data = DS.data
+  if not data then
+    return 0
+  end
+  local dropped = 0
+  for group, list in pairs(data.entries or {}) do
+    local keep = false
+    for _, e in ipairs(list) do
+      if DS.IsInstanceType(e.type) then
+        keep = true
+      end
+    end
+    if not keep and not DS.KnownDungeon(group) then
+      data.entries[group] = nil
+      if type(data.resetAt) == "table" then
+        data.resetAt[group] = nil
+      end
+      DS.alerted[group] = nil
+      dropped = dropped + 1
+    end
+  end
+  return dropped
+end
+
+-- 每进一次副本本都记下时刻，用来算爆本。只有副本才记（野外的区域没有“进了几次”一说）
+function DS.RecordEntry(name, itype)
+  if itype == "raid" and not DS.db.settings.countRaids then
+    return
+  end
+  if not DS.IsInstanceType(itype) then
+    return
+  end
+  local group = DS.Group(name)
+  local list = DS.data.entries[group]
+  if type(list) ~= "table" then
+    list = {}
+    DS.data.entries[group] = list
+  end
+  list[#list + 1] = { at = time(), name = name, type = itype }
+  DS.PurgeEntries(time())
+  DS.alerted[group] = nil
+end
+
+-- 最近进过的那个副本（猜“爆本”提示说的是哪一个）
+function DS.LastGroup()
+  local best, bestAt = nil, 0
+  for group, list in pairs(DS.data and DS.data.entries or {}) do
+    for _, e in ipairs(list) do
+      if e.at > bestAt then
+        best, bestAt = group, e.at
+      end
+    end
+  end
+  return best
+end
+
+local CORPSE_FINALIZE = 600 -- 灭团跑尸时延长出本缓冲至 10 分钟，避免跑尸超过 20 秒断趟或重记爆本
+
+local function IsResetSince(group, since)
+  if not since or not DS.data or type(DS.data.resetAt) ~= "table" then
+    return false
+  end
+  local gAt = DS.data.resetAt[group]
+  if gAt and gAt >= since then
+    return true
+  end
+  local allAt = DS.data.resetAt["*"]
+  if allAt and allAt >= since then
+    return true
+  end
+  return false
+end
+
+local function SaveActiveCD(run, now)
+  if not run or not DS.data or not DS.IsInstanceType(run.type) then
+    return
+  end
+  local group = DS.Group(run.name)
+  DS.data.activeCD = DS.data.activeCD or {}
+  local prev = DS.data.activeCD[group]
+  local firstAt = run.cdFirstAt or run.startedAt or now
+  if prev and prev.name == run.name and prev.type == run.type and prev.diff == run.diff
+    and (prev.id == nil or run.id == nil or prev.id == run.id)
+    and not IsResetSince(group, prev.leftAt) and prev.firstAt and prev.firstAt < firstAt then
+    firstAt = prev.firstAt
+  end
+  DS.data.activeCD[group] = {
+    name = run.name, type = run.type, id = run.id, diff = run.diff,
+    firstAt = firstAt, leftAt = now, corpseRun = run.corpseRun or nil,
+  }
+end
+
+local function IsSameActiveCD(info, now)
+  if not info or not DS.data or type(DS.data.activeCD) ~= "table" then
+    return nil
+  end
+  local group = DS.Group(info.name)
+  local cd = DS.data.activeCD[group]
+  if type(cd) ~= "table" then
+    return nil
+  end
+  if cd.name ~= info.name or cd.type ~= info.type or cd.diff ~= info.diff then
+    return nil
+  end
+  if cd.id ~= nil and info.id ~= nil and cd.id ~= info.id then
+    return nil
+  end
+  if IsResetSince(group, cd.leftAt) then
+    DS.data.activeCD[group] = nil
+    return nil
+  end
+  local resetSecs = math.max(1, tonumber(DS.db and DS.db.settings and DS.db.settings.resetMinutes) or 30) * 60
+  if cd.leftAt and now - cd.leftAt >= resetSecs then
+    DS.data.activeCD[group] = nil
+    return nil
+  end
+  -- 必须确认爆本记录里确实已有这个副本更早的进本记录，才视作沿用同一 CD
+  local list = DS.data.entries and DS.data.entries[group]
+  if type(list) ~= "table" or #list == 0 then
+    return nil
+  end
+  return cd
+end
+
+-- 将已保存的历史记录（同 CD）重新还原为进行中的 run，避免同一 CD 被拆成多条记录
+local function ReopenRun(rec, info, sameCD, now)
+  local items = {}
+  local recorded = {}
+  local vline = DS.ValuableLine()
+  for _, it in ipairs(rec.items or {}) do
+    local id = type(it) == "table" and it[1] or nil
+    local n = type(it) == "table" and (tonumber(it[2]) or 0) or 0
+    if id and n > 0 then
+      items[id] = (items[id] or 0) + n
+      local mp = DS.MarketPrice(id)
+      if mp and mp > vline then
+        recorded[id] = (recorded[id] or 0) + n
+      end
+    end
+  end
+  local bossNames = CopyTable(rec.bossNames or {})
+  local bossDone = {}
+  for _, bname in ipairs(bossNames) do
+    bossDone[bname] = true
+  end
+  local curMoney = GetMoneySafe()
+  return {
+    name = info.name, type = info.type, diff = info.diff, id = info.id or rec.id,
+    startedAt = rec.at or now, cdFirstAt = rec.cdFirstAt or sameCD.firstAt or rec.at,
+    secs = rec.secs or 0, syncAt = now, outsideSince = nil, inside = true,
+    entries = math.max(1, rec.entries or 1), coin = rec.coin or 0, quest = rec.quest or 0,
+    vendor = 0, repair = 0, startMoney = curMoney,
+    bosses = rec.bosses or 0, bossNames = bossNames, bossSeen = {}, bossDone = bossDone, bossAt = {},
+    items = items, valuablesRecorded = recorded,
+  }
+end
+
+local function TakeSameCDRun(info, sameCD)
+  local runs = DS.data and DS.data.runs
+  if type(runs) ~= "table" then
+    return nil
+  end
+  for i = #runs, 1, -1 do
+    local r = runs[i]
+    if r.name == info.name and r.type == info.type and (r.diff or "") == (info.diff or "") then
+      if (r.cdFirstAt and r.cdFirstAt == sameCD.firstAt) or (r.at == sameCD.firstAt) then
+        return table.remove(runs, i)
+      end
+    end
+  end
+  return nil
+end
+
+-- 新的一趟
+-- first：登录时人已经在副本里（接着算，不算新进一次）
+-- noEntry：这一趟是重新开始计的（右键菜单“重置本次”），人没有出去再进来，不多记一次进本
+local function Begin(info, first, noEntry)
+  local now = time()
+  local curMoney = GetMoneySafe()
+  local run = {
+    name = info.name, type = info.type, diff = info.diff, id = info.id,
+    startedAt = now, secs = 0, syncAt = now, outsideSince = nil, inside = true,
+    entries = 0, coin = 0, quest = 0, vendor = 0, repair = 0, startMoney = curMoney,
+    bosses = 0, bossNames = {}, bossSeen = {}, bossDone = {}, bossAt = {},
+    items = {},
+  }
+  DS.data.current = run
+  DS.lastMoney = curMoney
+  if noEntry then
+    -- 不算又进了一次
+  elseif first then
+    DS.Print(string.format("进游戏时你已经在%s里，从这里开始计时（这一回没有记入爆本次数）。", RunTitle(run)))
+  else
+    local sameCD = IsSameActiveCD(info, now)
+    if sameCD then
+      local prevRec = TakeSameCDRun(info, sameCD)
+      if prevRec then
+        run = ReopenRun(prevRec, info, sameCD, now)
+        DS.data.current = run
+        DS.Print(string.format("回到未重置的%s：合并入 %s 的记录继续统计（同一 CD 不拆开、不重复计入爆本）。", RunTitle(run), date("%H:%M", run.startedAt)))
+      else
+        run.cdFirstAt = sameCD.firstAt
+        DS.Print(string.format("回到未重置的%s：沿用 %s 的进本计时（同一 CD 不重复计入爆本）。", RunTitle(run), date("%H:%M", sameCD.firstAt or now)))
+      end
+    else
+      if DS.data.activeCD then
+        DS.data.activeCD[DS.Group(info.name)] = nil
+      end
+      DS.Enter(run)
+    end
+  end
+end
+
+-- 右键菜单“重置本次”：这一趟不记了，马上从头再计。
+-- 用时、金币、首领、拾取都从 0 起；进本的次数不变（人没有出去再进来）
+function DS.ResetRun()
+  local run = DS.data.current
+  if not run then
+    return false
+  end
+  Begin({ name = run.name, type = run.type, id = run.id, diff = run.diff }, false, true)
+  DS.data.current.manual = run.manual
+  DS.data.current.entries = run.entries
+  DS.Refresh()
+  return true
+end
+
+function DS.Enter(run)
+  run.entries = run.entries + 1
+  DS.RecordEntry(run.name, run.type)
+  if run.entries == 1 then
+    DS.Print(string.format("开始计时：%s。", RunTitle(run)))
+  end
+end
+
+-- 把到现在为止在副本里待的时间记到 run.secs 上。在副本里时每秒记一次，
+-- 这样 /reload 以后接着算：存档里留着的就是准确的用时
+local function Sync(run, now)
+  if run.inside then
+    run.secs = (run.secs or 0) + math.max(0, now - (run.syncAt or now))
+  end
+  run.syncAt = now
+end
+
+-- 出去了一小会儿又回来（修装备、跑尸）：接着算同一次，在外面待的时间不计。
+-- 如果出去期间副本没有被重置，回的是同一个副本进度，不消耗新的爆本次数（避免超过 1 小时后跑尸/修装重新拉回 60 分钟）
+local function Reenter(run)
+  local now = time()
+  local leftAt = run.outsideSince
+  run.inside, run.syncAt, run.outsideSince = true, now, nil
+  run.corpseRun, run.deadAt = nil, nil
+  DS.lastMoney = GetMoneySafe()
+  local group = DS.Group(run.name)
+  if IsResetSince(group, leftAt) then
+    if DS.data and DS.data.activeCD then
+      DS.data.activeCD[group] = nil
+    end
+    DS.Enter(run)
+  end
+end
+
+local function Leave(run, now)
+  Sync(run, now)
+  run.inside, run.outsideSince = false, now
+  local deadOrGhost = (type(UnitIsDeadOrGhost) == "function" and UnitIsDeadOrGhost("player") == true)
+    or (type(UnitIsGhost) == "function" and UnitIsGhost("player") == true)
+  local recentDeath = run.deadAt and (now - run.deadAt <= 180)
+  if deadOrGhost or recentDeath then
+    run.corpseRun = true
+  end
+  SaveActiveCD(run, now)
+end
+
+-- 副本内死亡时打个标记，方便出本跑尸时识别为灭团重进
+function DS.OnPlayerDead()
+  local run = DS.data and DS.data.current
+  if run and run.inside then
+    run.deadAt = time()
+  end
+end
+
+-- 队伍结构变化（退队、进新队等）时清除未重置 CD 缓存，避免进别人新开的本被误当成同一个 CD
+local lastGroupSig
+function DS.OnGroupChanged()
+  local n = (type(GetNumGroupMembers) == "function" and GetNumGroupMembers()) or 0
+  local sig = tostring(n)
+  if lastGroupSig ~= nil and sig ~= lastGroupSig and DS.data and type(DS.data.activeCD) == "table" then
+    -- 只在人不在副本内时清除（在副本里有人退队/进队不改变当前副本 CD）
+    local run = DS.data.current
+    if not (run and run.inside) then
+      DS.data.activeCD = {}
+    end
+  end
+  lastGroupSig = sig
+end
+
+-- 到此为止，记进历史。quiet 为真时不往聊天栏报（下线的时候）
+function DS.Finish(run, quiet)
+  local data = DS.data
+  if not data or data.current ~= run then
+    return
+  end
+  data.current = nil
+  SaveActiveCD(run, run.outsideSince or time())
+  local secs = math.floor((run.secs or 0) + 0.5)
+  -- 高价值掉落先记下来：太短、没记进历史的一趟，捡到值钱的东西也算
+  local valuables, valuableGold = DS.RecordValuables(run, run.startedAt)
+  if secs < DS.db.settings.minRun then
+    if not quiet then
+      DS.Print(string.format("%s 只待了 %s，没有记进历史。", RunTitle(run), DS.Clock(secs)))
+    end
+    DS.Refresh()
+    return
+  end
+  local loot, items, unpriced = DS.ValueItems(run)
+  local vendorLoot = DS.VendorLootValue(run)
+  local rec = {
+    at = run.startedAt, endAt = time(), cdFirstAt = run.cdFirstAt or run.startedAt,
+    name = run.name, type = run.type, diff = run.diff, id = run.id,
+    secs = secs, coin = run.coin or 0, quest = run.quest or 0, vendorLoot = vendorLoot,
+    bosses = run.bosses, bossNames = run.bossNames,
+    loot = loot, items = items, unpriced = unpriced, entries = run.entries, itemCount = DS.ItemCount(run),
+    valuables = #valuables > 0 and #valuables or nil, valuableGold = #valuables > 0 and valuableGold or nil, -- 高价值掉落几件、一共值多少
+  }
+  data.runs[#data.runs + 1] = rec
+  while #data.runs > DS.db.settings.maxRuns do
+    table.remove(data.runs, 1)
+  end
+  DS.last = rec
+  if not quiet and DS.db.settings.announce then
+    DS.Print(DS.RunLine(rec))
+  end
+  -- 这个副本过一会儿能再进了，到时候提醒一声
+  local status = DS.LockStatus(DS.Group(run.name))
+  if status.blocked and status.nextAt then
+    DS.alerted[status.group] = status.nextAt
+  end
+  DS.Refresh()
+end
+
+function DS.FinishNow(run, now, first, quiet)
+  if run.inside then
+    if not first then
+      Leave(run, now)
+    else
+      -- 上线时人已经不在里面了：最后那一段不知道什么时候出去的，最多按 RESUME_GAP 秒算
+      run.secs = (run.secs or 0) + math.min(RESUME_GAP, math.max(0, now - (run.syncAt or now)))
+      run.inside = false
+    end
+  end
+  DS.Finish(run, quiet)
+end
+
+-- 看一眼人在哪：进本了就开始计时，出本了先等一会儿（可能马上又回来）
+function DS.CheckZone()
+  if not DS.ready or DS.manual then
+    return
+  end
+  DS.data = DS.data or DS.Data()
+  local first = DS.firstCheck
+  DS.firstCheck = false
+  local info = Where()
+  local run = DS.data.current
+  local now = time()
+  if info then
+    if run and run.name == info.name and run.type == info.type then
+      -- 换了分区（副本编号变了）：人还在同一个副本里接着打，计时不断；
+      -- 但服务器把再进一个分区算作又进了一次本，这里也要记一次，爆本的次数才对得上
+      local otherWing = info.id ~= nil and run.id ~= nil and info.id ~= run.id
+      if otherWing then
+        run.id = info.id
+        if run.diff ~= info.diff then
+          run.diff = info.diff
+        end
+        DS.Enter(run)
+        DS.Print(string.format("换到了%s的另一个分区：计时接着算，爆本的进本次数又记了一次（现在 %d 次）。", RunTitle(run), run.entries))
+      elseif run.id == nil and info.id ~= nil then
+        run.id = info.id
+      end
+      if first then
+        local leftAt = run.leftWorldAt or run.syncAt or now
+        local gap = math.max(0, now - leftAt)
+        if gap < LOGOUT_RESUME then
+          -- 小退、重载或短时间退出重登（间隔小于 5 分钟）：无缝接着上次的计时、金币、拾取和首领算，中间离线/读条那段不计入用时
+          run.syncAt = now
+          run.inside, run.outsideSince, run.leftWorldAt = true, nil, nil
+          DS.lastMoney = GetMoneySafe()
+        else
+          -- 离线超过 5 分钟：把上次静默记进历史，再从现在开始新的一趟（不算新进一次爆本）
+          DS.FinishNow(run, leftAt, true, true)
+          Begin(info, true)
+        end
+      elseif not run.inside then
+        Reenter(run)
+      end
+    else
+      if run then
+        DS.FinishNow(run, first and (run.leftWorldAt or now) or now, first, first)
+      end
+      Begin(info, first)
+    end
+  elseif run and run.inside then
+    if first then
+      local leftAt = run.leftWorldAt or run.syncAt or now
+      local gap = math.max(0, now - leftAt)
+      if run.leftWorldAt and gap < LOGOUT_RESUME then
+        -- 短时间小退后上线人在副本外：先保留 20 秒缓冲（马上跑回本里可继续算，否则 20 秒后自动记进历史）
+        run.inside, run.outsideSince, run.leftWorldAt = false, now, nil
+        DS.lastMoney = GetMoneySafe()
+      else
+        DS.FinishNow(run, run.leftWorldAt or now, true, run.leftWorldAt ~= nil)
+      end
+    else
+      Leave(run, now)
+    end
+  end
+  DS.Refresh()
+end
+
+-- 小退、重载或退出游戏：先把已用时间同步保存并记下离开时刻，不立刻强行结束当前趟。
+-- 若 5 分钟内重新登录仍在同一个副本里，直接无缝续接；超过 5 分钟再静默结算进历史
+function DS.OnLeaving()
+  local run = DS.data and DS.data.current
+  if not run then
+    return
+  end
+  local now = time()
+  if run.inside then
+    Sync(run, now)
+  end
+  run.leftWorldAt = now
+end
+
+function DS.Elapsed(run)
+  if not run then
+    return 0
+  end
+  local extra = run.inside and (time() - (run.syncAt or time())) or 0
+  return math.floor((run.secs or 0) + extra + 0.5)
+end
+
+-- ---------------------------------------------------------------------------
+-- 金币、背包真实台账、拾取
+-- ---------------------------------------------------------------------------
+
+local LEDGER_KEEP_DAYS = 60 -- 背包按天台账最多留多少天
+local MAX_EXPENSES = 500 -- 最多保留多少条花费明细
+
+DS.EXPENSE_LABEL = {
+  repair = "修理装备",
+  merchant = "商人购买",
+  auction = "拍卖行",
+  mail = "邮箱",
+  trade = "玩家交易",
+  trainer = "学习技能",
+  taxi = "飞行路线",
+  other = "其他花费",
+}
+
+local function FrameShown(name)
+  local f = _G[name]
+  return f ~= nil and type(f.IsShown) == "function" and f:IsShown() == true
+end
+
+-- 当前金币变动属于哪一类：卖店、修理/商人消费、邮箱/拍卖行、交易、直接拾取
+local function MoneyCategory(delta)
+  if FrameShown("MerchantFrame") then
+    return delta > 0 and "vendor" or "repair"
+  end
+  if FrameShown("MailFrame") or FrameShown("AuctionFrame") or FrameShown("AuctionHouseFrame") then
+    return "mail"
+  end
+  if FrameShown("TradeFrame") then
+    return "trade"
+  end
+  return "loot"
+end
+
+-- 记录最近一次花费动作的线索（通过安全的 hooksecurefunc 捕获：修理、商人买物品、拍卖行买物品等）
+function DS.NoteSpendHint(kind, detail)
+  DS.lastSpendHint = { kind = kind, detail = detail, at = time() }
+end
+
+local spendHooked = false
+function DS.HookSpendSources()
+  if spendHooked or type(hooksecurefunc) ~= "function" then
+    return
+  end
+  spendHooked = true
+  -- 0. 主动点击“重置所有副本”：记录通配重置时刻并清空未重置 CD 缓存
+  if type(ResetInstances) == "function" then
+    pcall(hooksecurefunc, "ResetInstances", function()
+      local data = DS.data or (DS.ready and DS.Data()) or nil
+      if data then
+        data.resetAt = data.resetAt or {}
+        data.resetAt["*"] = time()
+        data.activeCD = {}
+      end
+    end)
+  end
+  -- 1. 修理装备
+  if type(RepairAllItems) == "function" then
+    pcall(hooksecurefunc, "RepairAllItems", function()
+      DS.NoteSpendHint("repair", "修理装备")
+    end)
+  end
+  -- 2. 商人购买物品
+  if type(BuyMerchantItem) == "function" then
+    pcall(hooksecurefunc, "BuyMerchantItem", function(index, qty)
+      local link = type(GetMerchantItemLink) == "function" and GetMerchantItemLink(index) or nil
+      local name = Text(link) and link or nil
+      if not name and type(GetMerchantItemInfo) == "function" then
+        local n = GetMerchantItemInfo(index)
+        if Text(n) and n ~= "" then
+          name = n
+        end
+      end
+      local q = tonumber(qty) or 1
+      local detail = name and ("购买 " .. name .. (q > 1 and (" ×" .. q) or "")) or "商人购买物品"
+      DS.NoteSpendHint("merchant", detail)
+    end)
+  end
+  -- 3. 商人回购
+  if type(BuybackItem) == "function" then
+    pcall(hooksecurefunc, "BuybackItem", function(index)
+      local link = type(GetBuybackItemLink) == "function" and GetBuybackItemLink(index) or nil
+      local name = Text(link) and link or nil
+      DS.NoteSpendHint("merchant", name and ("回购 " .. name) or "商人回购物品")
+    end)
+  end
+  -- 4. 传统拍卖行购买/竞拍
+  if type(PlaceAuctionBid) == "function" then
+    pcall(hooksecurefunc, "PlaceAuctionBid", function(listType, index)
+      local link = type(GetAuctionItemLink) == "function" and GetAuctionItemLink(listType, index) or nil
+      local name = Text(link) and link or nil
+      local qty = 1
+      if type(GetAuctionItemInfo) == "function" then
+        local n, _, count = GetAuctionItemInfo(listType, index)
+        if not name and Text(n) and n ~= "" then
+          name = n
+        end
+        qty = tonumber(count) or 1
+      end
+      local detail = name and ("拍卖行购买 " .. name .. (qty > 1 and (" ×" .. qty) or "")) or "拍卖行购买"
+      DS.NoteSpendHint("auction", detail)
+    end)
+  end
+local function ItemLocName(loc)
+  if type(loc) ~= "table" then
+    return nil
+  end
+  if type(C_Item) == "table" and type(C_Item.GetItemLink) == "function" then
+    local ok, link = pcall(C_Item.GetItemLink, loc)
+    if ok and Text(link) and link ~= "" then
+      return link
+    end
+  end
+  local bag, slot = loc.bagID, loc.slotIndex
+  if bag and slot then
+    local getLink = (type(C_Container) == "table" and C_Container.GetContainerItemLink) or GetContainerItemLink
+    if type(getLink) == "function" then
+      local ok, link = pcall(getLink, bag, slot)
+      if ok and Text(link) and link ~= "" then
+        return link
+      end
+    end
+  end
+  if type(C_Item) == "table" and type(C_Item.GetItemID) == "function" then
+    local ok, id = pcall(C_Item.GetItemID, loc)
+    if ok and tonumber(id) then
+      return DS.ItemName(tonumber(id))
+    end
+  end
+  return nil
+end
+
+  -- 4b. 传统拍卖行上架
+  if type(PostAuction) == "function" then
+    pcall(hooksecurefunc, "PostAuction", function()
+      local n = type(GetAuctionSellItemInfo) == "function" and GetAuctionSellItemInfo() or nil
+      local detail = (Text(n) and n ~= "") and ("拍卖行上架 " .. n) or "拍卖行上架押金"
+      DS.NoteSpendHint("auction", detail)
+    end)
+  end
+  -- 5b. 玩家交易确认快照
+  if type(AcceptTrade) == "function" then
+    pcall(hooksecurefunc, "AcceptTrade", function()
+      if DS.UpdateTradeSnapshot then
+        DS.UpdateTradeSnapshot()
+      end
+    end)
+  end
+  -- 6. 现代/无限服拍卖行（C_AuctionHouse）
+  if type(C_AuctionHouse) == "table" then
+    if type(C_AuctionHouse.ConfirmCommoditiesPurchase) == "function" then
+      pcall(hooksecurefunc, C_AuctionHouse, "ConfirmCommoditiesPurchase", function(itemID, quantity)
+        local id = DS.Usable(itemID) and tonumber(itemID) or nil
+        local q = DS.Usable(quantity) and tonumber(quantity) or 1
+        local detail = id and ("拍卖行购买 " .. DS.ItemName(id) .. (q > 1 and (" ×" .. q) or "")) or "拍卖行购买商品"
+        DS.NoteSpendHint("auction", detail)
+      end)
+    end
+    if type(C_AuctionHouse.PlaceBid) == "function" then
+      pcall(hooksecurefunc, C_AuctionHouse, "PlaceBid", function(auctionID)
+        local name
+        if DS.Usable(auctionID) and type(C_AuctionHouse.GetAuctionInfoByID) == "function" then
+          local ok, info = pcall(C_AuctionHouse.GetAuctionInfoByID, auctionID)
+          if ok and type(info) == "table" then
+            if Text(info.itemLink) and info.itemLink ~= "" then
+              name = info.itemLink
+            elseif type(info.itemKey) == "table" and tonumber(info.itemKey.itemID) then
+              name = DS.ItemName(tonumber(info.itemKey.itemID))
+            end
+          end
+        end
+        DS.NoteSpendHint("auction", name and ("拍卖行购买 " .. name) or "拍卖行一口价/竞拍")
+      end)
+    end
+    if type(C_AuctionHouse.PostItem) == "function" then
+      pcall(hooksecurefunc, C_AuctionHouse, "PostItem", function(item, _, quantity)
+        local name = ItemLocName(item)
+        local q = DS.Usable(quantity) and tonumber(quantity) or 1
+        local detail = name and ("拍卖行上架 " .. name .. (q > 1 and (" ×" .. q) or "")) or "拍卖行上架押金"
+        DS.NoteSpendHint("auction", detail)
+      end)
+    end
+    if type(C_AuctionHouse.PostCommodity) == "function" then
+      pcall(hooksecurefunc, C_AuctionHouse, "PostCommodity", function(item, _, quantity)
+        local name = ItemLocName(item)
+        local q = DS.Usable(quantity) and tonumber(quantity) or 1
+        local detail = name and ("拍卖行上架 " .. name .. (q > 1 and (" ×" .. q) or "")) or "拍卖行上架押金"
+        DS.NoteSpendHint("auction", detail)
+      end)
+    end
+  end
+end
+
+function DS.UpdateTradeSnapshot()
+  local target = type(UnitName) == "function" and UnitName("NPC") or nil
+  local gm = (type(GetPlayerTradeMoney) == "function" and DS.Usable(GetPlayerTradeMoney()) and tonumber(GetPlayerTradeMoney())) or 0
+  local tm = (type(GetTargetTradeMoney) == "function" and DS.Usable(GetTargetTradeMoney()) and tonumber(GetTargetTradeMoney())) or 0
+  local function ScanTradeItems(infoFn, linkFn)
+    local items = {}
+    if type(infoFn) ~= "function" then
+      return items
+    end
+    for slot = 1, 6 do
+      local ok, name, _, qty = pcall(infoFn, slot)
+      if ok and Text(name) and name ~= "" then
+        local link = type(linkFn) == "function" and linkFn(slot) or nil
+        local label = (Text(link) and link ~= "") and link or name
+        local q = (DS.Usable(qty) and tonumber(qty)) or 1
+        items[#items + 1] = label .. (q > 1 and ("×" .. q) or "")
+      end
+    end
+    return items
+  end
+  local gi = ScanTradeItems(GetTradePlayerItemInfo, GetTradePlayerItemLink)
+  local ti = ScanTradeItems(GetTradeTargetItemInfo, GetTradeTargetItemLink)
+  if (Text(target) and target ~= "") or gm > 0 or tm > 0 or #gi > 0 or #ti > 0 then
+    DS.pendingTrade = {
+      at = time(),
+      target = (Text(target) and target ~= "") and target or "未知玩家",
+      giveMoney = gm,
+      takeMoney = tm,
+      giveItems = gi,
+      takeItems = ti,
+    }
+  end
+end
+
+local function FormatTradeDetail(tr)
+  local parts = {}
+  if tr.takeItems and #tr.takeItems > 0 then
+    parts[#parts + 1] = "收 " .. table.concat(tr.takeItems, " ")
+  end
+  if tr.giveItems and #tr.giveItems > 0 then
+    parts[#parts + 1] = "出 " .. table.concat(tr.giveItems, " ")
+  end
+  local itemNote = #parts > 0 and ("（" .. table.concat(parts, " / ") .. "）") or ""
+  local net = (tr.takeMoney or 0) - (tr.giveMoney or 0)
+  if net < 0 then
+    return "交易给 " .. (tr.target or "玩家") .. itemNote
+  elseif net > 0 then
+    return "与 " .. (tr.target or "玩家") .. " 交易收入" .. itemNote
+  end
+  return "与 " .. (tr.target or "玩家") .. " 交易物品" .. itemNote
+end
+
+function DS.CommitPendingTrade(nowTime)
+  local tr = DS.pendingTrade
+  local data = DS.data
+  if not tr or not data then
+    return nil
+  end
+  nowTime = nowTime or time()
+  if nowTime - (tr.at or nowTime) > 30 then
+    DS.pendingTrade = nil
+    return nil
+  end
+  DS.pendingTrade = nil
+  local gm, tm = tr.giveMoney or 0, tr.takeMoney or 0
+  local gi, ti = tr.giveItems or {}, tr.takeItems or {}
+  if gm == 0 and tm == 0 and #gi == 0 and #ti == 0 then
+    return nil
+  end
+  data.trades = data.trades or {}
+  local zone = ZoneText(GetRealZoneText)
+  local rec = {
+    at = nowTime,
+    target = tr.target or "玩家",
+    giveMoney = gm,
+    takeMoney = tm,
+    giveItems = gi,
+    takeItems = ti,
+    zone = zone ~= "" and zone or nil,
+  }
+  data.trades[#data.trades + 1] = rec
+  while #data.trades > MAX_EXPENSES do
+    table.remove(data.trades, 1)
+  end
+  if gm > tm then
+    DS.NoteSpendHint("trade", FormatTradeDetail(rec))
+  end
+  DS.Refresh()
+  return rec
+end
+
+function DS.AllTrades(allChars)
+  local out = {}
+  local function addFrom(charData, charName)
+    for _, tr in ipairs((charData and charData.trades) or {}) do
+      out[#out + 1] = {
+        at = tr.at, target = tr.target, giveMoney = tr.giveMoney or 0, takeMoney = tr.takeMoney or 0,
+        giveItems = tr.giveItems or {}, takeItems = tr.takeItems or {}, zone = tr.zone, char = charName,
+      }
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for key, charData in pairs(DS.db.chars) do
+      if type(charData) == "table" then
+        local short = key == DS.key and nil or (key:match("^([^%-]+)") or key)
+        addFrom(charData, short)
+      end
+    end
+  else
+    addFrom(DS.data, nil)
+  end
+  table.sort(out, function(x, y)
+    return (x.at or 0) > (y.at or 0)
+  end)
+  return out
+end
+
+function DS.DeleteTrade(rec)
+  local data = DS.data
+  if not data or type(data.trades) ~= "table" or not rec then
+    return false
+  end
+  for i = #data.trades, 1, -1 do
+    local tr = data.trades[i]
+    if tr == rec or (tr.at == rec.at and tr.target == rec.target and (tr.giveMoney or 0) == (rec.giveMoney or 0) and (tr.takeMoney or 0) == (rec.takeMoney or 0)) then
+      table.remove(data.trades, i)
+      DS.Refresh()
+      return true
+    end
+  end
+  return false
+end
+
+-- 根据最近的操作线索和当前打开的窗口，判断这笔花费（amount > 0）花在了哪里
+local function ClassifyExpense(nowTime)
+  local hint = DS.lastSpendHint
+  if hint and nowTime - hint.at <= 5 then
+    DS.lastSpendHint = nil
+    return hint.kind or "other", hint.detail or (DS.EXPENSE_LABEL[hint.kind] or "其他花费")
+  end
+  if FrameShown("MerchantFrame") then
+    local repairing = type(InRepairMode) == "function" and InRepairMode() == true
+    if repairing then
+      return "repair", "修理装备"
+    end
+    return "merchant", "商人购买/修理"
+  end
+  if FrameShown("AuctionFrame") or FrameShown("AuctionHouseFrame") then
+    return "auction", "拍卖行购买/押金"
+  end
+  if FrameShown("MailFrame") then
+    if FrameShown("SendMailFrame") then
+      return "mail", "寄送邮件/金币"
+    end
+    return "mail", "邮箱邮费/付费取信"
+  end
+  if FrameShown("TradeFrame") then
+    if DS.pendingTrade then
+      local detail = FormatTradeDetail(DS.pendingTrade)
+      return "trade", detail
+    end
+    local target = type(UnitName) == "function" and UnitName("NPC") or nil
+    if Text(target) and target ~= "" then
+      return "trade", "交易给 " .. target
+    end
+    return "trade", "玩家交易"
+  end
+  if FrameShown("ClassTrainerFrame") then
+    return "trainer", "学习技能"
+  end
+  if FrameShown("TaxiFrame") or FrameShown("FlightMapFrame") then
+    return "taxi", "飞行路线"
+  end
+  return "other", "其他花费"
+end
+
+local EXPENSE_MERGE_WINDOW = 300 -- 5 分钟内同类别、同地点的连续花费（如连续买材料/多次上架）合并为一条
+
+local function MergeExpenseInto(prev, amt, detail, at)
+  if type(prev.sub) ~= "table" then
+    prev.sub = { { text = prev.detail or (DS.EXPENSE_LABEL[prev.kind] or "其他花费"), count = prev.count or 1, amount = prev.amount or 0 } }
+  end
+  local found = false
+  for _, it in ipairs(prev.sub) do
+    if it.text == detail then
+      it.count = (it.count or 1) + 1
+      it.amount = (it.amount or 0) + amt
+      found = true
+      break
+    end
+  end
+  if not found then
+    if #prev.sub < 30 then
+      prev.sub[#prev.sub + 1] = { text = detail, count = 1, amount = amt }
+    else
+      local tail = prev.sub[#prev.sub]
+      tail.count = (tail.count or 1) + 1
+      tail.amount = (tail.amount or 0) + amt
+    end
+  end
+  prev.amount = (prev.amount or 0) + amt
+  prev.at = math.max(prev.at or 0, at or 0)
+  prev.count = (prev.count or 1) + 1
+  if #prev.sub == 1 then
+    prev.detail = string.format("%s（%d 笔）", prev.sub[1].text, prev.count)
+  else
+    prev.detail = string.format("%s 等 %d 项（%d 笔）", prev.sub[1].text, #prev.sub, prev.count)
+  end
+end
+
+-- 记一笔花费明细（5 分钟内同类别同地点自动合并，悬停可看逐项明细）
+function DS.RecordExpense(amount, kind, detail, nowTime)
+  local data = DS.data
+  local amt = math.floor((tonumber(amount) or 0) + 0.5)
+  if not data or amt <= 0 then
+    return
+  end
+  data.expenses = data.expenses or {}
+  local at = nowTime or time()
+  local k = kind or "other"
+  local d = detail or DS.EXPENSE_LABEL[k] or "其他花费"
+  local zone = ZoneText(GetRealZoneText)
+  local z = zone ~= "" and zone or nil
+  local prev = data.expenses[#data.expenses]
+  if prev and prev.kind == k and prev.zone == z and math.abs(at - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
+    MergeExpenseInto(prev, amt, d, at)
+    return
+  end
+  data.expenses[#data.expenses + 1] = {
+    at = at,
+    amount = amt,
+    kind = k,
+    detail = d,
+    zone = z,
+  }
+  while #data.expenses > MAX_EXPENSES do
+    table.remove(data.expenses, 1)
+  end
+end
+
+-- 合并已有存档中 5 分钟内连续的同类花费（清理历史刷屏条目）
+function DS.MergeRecentExpenses()
+  local data = DS.data
+  if not data or type(data.expenses) ~= "table" or #data.expenses < 2 then
+    return 0
+  end
+  local out = { data.expenses[1] }
+  local merged = 0
+  for i = 2, #data.expenses do
+    local cur = data.expenses[i]
+    local prev = out[#out]
+    if prev and prev.kind == cur.kind and prev.zone == cur.zone and math.abs((cur.at or 0) - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
+      if type(cur.sub) == "table" then
+        for _, it in ipairs(cur.sub) do
+          MergeExpenseInto(prev, it.amount or 0, it.text or cur.detail, cur.at)
+          -- 保留原有笔数累计
+          if (it.count or 1) > 1 then
+            prev.count = (prev.count or 1) + (it.count - 1)
+          end
+        end
+      else
+        MergeExpenseInto(prev, cur.amount or 0, cur.detail or (DS.EXPENSE_LABEL[cur.kind] or "其他花费"), cur.at)
+      end
+      merged = merged + 1
+    else
+      out[#out + 1] = cur
+    end
+  end
+  if merged > 0 then
+    data.expenses = out
+  end
+  return merged
+end
+
+-- 取某天的背包真实金币台账；create 为真时不存在则按当前背包金币建一条
+function DS.LedgerDay(dayKey, create)
+  local data = DS.data
+  if not data then
+    return nil
+  end
+  dayKey = dayKey or DS.PeriodKey(time(), "day")
+  data.ledger = data.ledger or {}
+  local l = data.ledger[dayKey]
+  if not l and create then
+    local cur = GetMoneySafe()
+    l = {
+      startMoney = cur,
+      lastMoney = cur,
+      net = 0,
+      income = 0,
+      expense = 0,
+      loot = 0,
+      quest = 0,
+      vendor = 0,
+      repair = 0,
+      mail = 0,
+      trade = 0,
+    }
+    data.ledger[dayKey] = l
+  end
+  return l
+end
+
+-- 登录或新建当天台账时，把当前背包金币记为基准
+function DS.SyncLedgerStart(now)
+  local l = DS.LedgerDay(DS.PeriodKey(now or time(), "day"), true)
+  local cur = GetMoneySafe()
+  if l and cur ~= nil then
+    if l.startMoney == nil then
+      l.startMoney = cur
+    end
+    l.lastMoney = cur
+  end
+  return l
+end
+
+-- 清理太久的按天台账
+function DS.PurgeLedger(now)
+  local data = DS.data
+  if not data or type(data.ledger) ~= "table" then
+    return
+  end
+  local cutoff = DS.PeriodKey((now or time()) - LEDGER_KEEP_DAYS * 86400, "day")
+  for dayKey in pairs(data.ledger) do
+    if type(dayKey) == "string" and dayKey < cutoff then
+      data.ledger[dayKey] = nil
+    end
+  end
+end
+
+-- 校准单日台账，确保 income >= 0、expense >= 0 且 income - expense == net（兼容从 v0.7.2/v0.7.3 升级的当天数据）
+local function NormalizeLedgerDay(l)
+  if type(l) ~= "table" then
+    return
+  end
+  local net = l.net or 0
+  if l.income == nil and l.expense == nil then
+    l.income = math.max(0, net)
+    l.expense = math.max(0, -net)
+    return
+  end
+  l.income = l.income or 0
+  l.expense = l.expense or 0
+  local diff = (l.income - l.expense) - net
+  if diff > 0 then
+    -- 升级前有未记入 expense 的负 net，补到 expense 上使三者恒等
+    l.expense = l.expense + diff
+  elseif diff < 0 then
+    l.income = l.income + (-diff)
+  end
+end
+
+-- 某时段（today / week / month / all）的背包真实金币汇总：收支分离（income >= 0，expense >= 0，net = income - expense）
+-- 对于升级前还没有 ledger 台账的历史日期，用当天副本历史记录的现金收入自动补齐，保证切换本周/本月/合计有真实差异
+-- allChars 为真时汇总账号下全部角色
+function DS.BagLedger(which, now, allChars)
+  which = which or "today"
+  now = now or time()
+  local out = { net = 0, income = 0, expense = 0, loot = 0, quest = 0, vendor = 0, repair = 0, mail = 0, trade = 0, hasData = false }
+  local todayKey = DS.PeriodKey(now, "day")
+  local weekKey = DS.PeriodKey(now, "week")
+  local monthKey = DS.PeriodKey(now, "month")
+  local function matchDay(dayKey)
+    if which == "all" then
+      return true
+    elseif which == "today" then
+      return dayKey == todayKey
+    elseif which == "month" then
+      return dayKey:sub(1, 7) == monthKey
+    elseif which == "week" then
+      local y, m, d = dayKey:match("^(%d+)-(%d+)-(%d+)$")
+      if not y then
+        return false
+      end
+      local t = time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12, min = 0, sec = 0 })
+      return DS.PeriodKey(t, "week") == weekKey
+    end
+    return false
+  end
+  local function addChar(charData)
+    if type(charData) ~= "table" then
+      return
+    end
+    local seenDays = {}
+    local ledger = charData.ledger
+    if type(ledger) == "table" then
+      for dayKey, l in pairs(ledger) do
+        if type(l) == "table" and matchDay(dayKey) then
+          NormalizeLedgerDay(l)
+          seenDays[dayKey] = true
+          out.hasData = true
+          out.net = out.net + (l.net or 0)
+          out.income = out.income + (l.income or 0)
+          out.expense = out.expense + (l.expense or 0)
+          out.loot = out.loot + (l.loot or 0)
+          out.quest = out.quest + (l.quest or 0)
+          out.vendor = out.vendor + (l.vendor or 0)
+          out.repair = out.repair + (l.repair or 0)
+          out.mail = out.mail + (l.mail or 0)
+          out.trade = out.trade + (l.trade or 0)
+        end
+      end
+    end
+    -- 补齐升级前没有 ledger 台账的历史日期（仅对没有 ledger 的日期从 runs 补齐现金收入，绝不重复算）
+    for _, rec in ipairs(charData.runs or {}) do
+      local dayKey = DS.PeriodKey(rec.at, "day")
+      if not seenDays[dayKey] and matchDay(dayKey) then
+        local cash = (rec.coin or 0) + (rec.quest or 0)
+        if cash ~= 0 then
+          out.hasData = true
+          out.net = out.net + cash
+          if cash > 0 then
+            out.income = out.income + cash
+          else
+            out.expense = out.expense + (-cash)
+          end
+          out.loot = out.loot + (rec.coin or 0)
+          out.quest = out.quest + (rec.quest or 0)
+        end
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, charData in pairs(DS.db.chars) do
+      addChar(charData)
+    end
+  else
+    addChar(DS.data)
+  end
+  return out
+end
+
+-- 删除单条副本历史记录
+function DS.DeleteRun(rec)
+  local runs = DS.data and DS.data.runs
+  if not rec or type(runs) ~= "table" then
+    return false
+  end
+  for i = #runs, 1, -1 do
+    if runs[i] == rec then
+      table.remove(runs, i)
+      if DS.last == rec then
+        DS.last = runs[#runs]
+      end
+      DS.Refresh()
+      return true
+    end
+  end
+  return false
+end
+
+-- 删除单条花费明细（同时同步修正当天的台账 expense 和 net，保持账目一致）
+function DS.DeleteExpense(ex)
+  local list = DS.data and DS.data.expenses
+  if not ex or type(list) ~= "table" then
+    return false
+  end
+  for i = #list, 1, -1 do
+    if list[i] == ex then
+      table.remove(list, i)
+      local amt = tonumber(ex.amount) or 0
+      if amt > 0 and ex.at then
+        local l = DS.LedgerDay(DS.PeriodKey(ex.at, "day"), false)
+        if l then
+          NormalizeLedgerDay(l)
+          l.expense = math.max(0, (l.expense or 0) - amt)
+          l.net = (l.income or 0) - l.expense
+        end
+      end
+      DS.Refresh()
+      return true
+    end
+  end
+  return false
+end
+
+-- 删除单条高价值掉落记录
+function DS.DeleteValuable(v)
+  local list = DS.data and DS.data.valuables
+  if not v or type(list) ~= "table" then
+    return false
+  end
+  for i = #list, 1, -1 do
+    if list[i] == v then
+      table.remove(list, i)
+      DS.Refresh()
+      return true
+    end
+  end
+  return false
+end
+
+-- 获取花费明细列表（旧的在前）：支持当前角色 / 全部角色，以及按类别过滤（kindFilter 为 nil 或 "all" 表示全部）
+function DS.AllExpenses(allChars, kindFilter)
+  local out = {}
+  local wantAll = not kindFilter or kindFilter == "all"
+  local function collect(list, charName)
+    for _, ex in ipairs(list or {}) do
+      if wantAll or ex.kind == kindFilter then
+        if charName then
+          out[#out + 1] = { at = ex.at, amount = ex.amount, kind = ex.kind, detail = ex.detail, count = ex.count, sub = ex.sub, zone = ex.zone, char = charName }
+        else
+          out[#out + 1] = ex
+        end
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for key, charData in pairs(DS.db.chars) do
+      if type(charData) == "table" then
+        local shortChar = key:match("^([^%-]+)")
+        collect(charData.expenses, shortChar and DS.Trim(shortChar) or key)
+      end
+    end
+    table.sort(out, function(a, b)
+      return (a.at or 0) < (b.at or 0)
+    end)
+  else
+    collect(DS.data and DS.data.expenses, nil)
+  end
+  return out
+end
+
+-- 剥离魔兽颜色码与物品链接，保证复制到微信/QQ/论坛时是干净纯文本
+local function PlainText(s)
+  s = tostring(s or "")
+  s = s:gsub("|H[^|]*|h(.-)|h", "%1")
+  s = s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+  return s
+end
+
+-- 生成一段可复制的战报纯文本（支持 today / week / month，发群/记账用）
+function DS.TodayReport(allChars, now, scope)
+  now = now or time()
+  scope = (scope == "week" or scope == "month") and scope or "today"
+  local periodKind = scope == "today" and "day" or scope
+  local periodKey = DS.PeriodKey(now, periodKind)
+  local scopeLabel = scope == "week" and "本周" or (scope == "month" and "本月" or "今日")
+  local who = allChars and "全账号" or (DS.key or "当前角色")
+  local bag = DS.BagLedger(scope, now, allChars)
+  local periods = DS.Periods(periodKind, now, allChars)
+  local curRun
+  for _, p in ipairs(periods) do
+    if p.key == periodKey then
+      curRun = p
+      break
+    end
+  end
+  local lines = {
+    string.format("【CH 收支账本 · %s %s】%s", scopeLabel, periodKey, who),
+  }
+  if curRun and curRun.count > 0 then
+    lines[#lines + 1] = string.format("副本：%d 次，总用时 %s，效率 %s/小时",
+      curRun.count, DS.Clock(curRun.secs), curRun.rateSecs > 0 and DS.Gold(curRun.perHour) or "-")
+  else
+    lines[#lines + 1] = string.format("副本：%s暂无记录", scopeLabel)
+  end
+  lines[#lines + 1] = string.format("%s收入：%s  |  %s花费：%s  |  净盈余：%s",
+    scopeLabel, DS.Money(bag.income, true), scopeLabel, DS.Money(bag.expense), DS.Money(bag.net, true))
+  local incParts = {}
+  if (bag.loot or 0) > 0 then incParts[#incParts + 1] = "拾取 " .. DS.Money(bag.loot) end
+  if (bag.quest or 0) > 0 then incParts[#incParts + 1] = "任务 " .. DS.Money(bag.quest) end
+  if (bag.vendor or 0) > 0 then incParts[#incParts + 1] = "卖店 " .. DS.Money(bag.vendor) end
+  if (bag.mail or 0) > 0 then incParts[#incParts + 1] = "邮件/AH " .. DS.Money(bag.mail) end
+  if (bag.trade or 0) > 0 then incParts[#incParts + 1] = "玩家交易 " .. DS.Money(bag.trade) end
+  if #incParts > 0 then
+    lines[#lines + 1] = "收入构成：" .. table.concat(incParts, "，")
+  end
+  -- 统计该时段花费分类
+  local byKind = {}
+  local expList = DS.AllExpenses(allChars, nil)
+  for _, ex in ipairs(expList) do
+    if DS.PeriodKey(ex.at, periodKind) == periodKey then
+      byKind[ex.kind] = (byKind[ex.kind] or 0) + (ex.amount or 0)
+    end
+  end
+  local expParts = {}
+  for _, k in ipairs({ "repair", "auction", "merchant", "trade", "mail", "trainer", "taxi", "other" }) do
+    if (byKind[k] or 0) > 0 then
+      expParts[#expParts + 1] = (DS.EXPENSE_LABEL[k] or k) .. " " .. DS.Money(byKind[k])
+    end
+  end
+  if #expParts > 0 then
+    lines[#lines + 1] = "花费去向：" .. table.concat(expParts, "，")
+  end
+  return PlainText(table.concat(lines, "\n"))
+end
+
+function DS.OnMoney()
+  local now = GetMoneySafe()
+  local last = DS.lastMoney
+  DS.lastMoney = now
+  if not now then
+    return
+  end
+  local nowTime = time()
+  local dayKey = DS.PeriodKey(nowTime, "day")
+  local l = DS.LedgerDay(dayKey, true)
+  if not last then
+    if l then
+      l.lastMoney = now
+    end
+    return
+  end
+  local delta = now - last
+  if delta == 0 then
+    return
+  end
+  -- 如果刚收到过 QUEST_TURNED_IN 并已经记过账，这里只同步背包余额，避免任务金币双倍计算
+  local pq = DS.pendingQuest
+  if pq and nowTime - pq.at <= 2 and delta == pq.copper then
+    DS.pendingQuest = nil
+    if l then
+      l.lastMoney = now
+    end
+    return
+  end
+  local cat = MoneyCategory(delta)
+  -- 收支分离：delta > 0 记入收入（永远 >= 0），delta < 0 记入花费并记录明细
+  if l then
+    NormalizeLedgerDay(l)
+    l.net = (l.net or 0) + delta
+    if delta > 0 then
+      l.income = (l.income or 0) + delta
+    else
+      l.expense = (l.expense or 0) + (-delta)
+    end
+    l[cat] = (l[cat] or 0) + delta
+    l.lastMoney = now
+  end
+  if cat == "trade" and DS.pendingTrade then
+    DS.CommitPendingTrade(nowTime)
+  end
+  if delta < 0 then
+    local kind, detail = ClassifyExpense(nowTime)
+    DS.RecordExpense(-delta, kind, detail, nowTime)
+  end
+  -- 卖店/修装/邮件/交易只影响今日收支台账，不再塞进单趟副本效率，避免一次性卖存货拉爆每小时或重复计算
+  local run = DS.data and DS.data.current
+  if run and cat == "loot" and run.inside then
+    run.coin = (run.coin or 0) + delta
+    DS.lastLootMoney = { delta = delta, at = nowTime, dayKey = dayKey, run = run }
+  elseif not run and cat == "loot" then
+    DS.lastLootMoney = { delta = delta, at = nowTime, dayKey = dayKey, run = nil }
+  end
+  DS.Refresh()
+end
+
+-- 交任务给的钱。QUEST_TURNED_IN 的第 3 个返回值就是任务给了多少钱（铜）。
+-- 无论 PLAYER_MONEY 和 QUEST_TURNED_IN 谁先触发，都保证只记一次且准确归类到 quest
+function DS.OnQuestTurnedIn(_, _, money) -- 任务编号、经验、钱
+  -- 这个数有时是 secret（副本里受保护）：那就当没给钱，总比拿它去算、被游戏判违规强
+  if not DS.Usable(money) then
+    return
+  end
+  local copper = tonumber(money) or 0
+  if copper <= 0 then
+    return
+  end
+  local nowTime = time()
+  local dayKey = DS.PeriodKey(nowTime, "day")
+  -- 情况 1：PLAYER_MONEY 先到了，刚把这笔钱记成了 loot / run.coin -> 重分类到 quest，总金额不变
+  local lm = DS.lastLootMoney
+  if lm and nowTime - lm.at <= 2 and lm.delta == copper then
+    DS.lastLootMoney = nil
+    local l = DS.LedgerDay(lm.dayKey or dayKey, false)
+    if l then
+      l.loot = (l.loot or 0) - copper
+      l.quest = (l.quest or 0) + copper
+    end
+    if lm.run then
+      lm.run.coin = (lm.run.coin or 0) - copper
+      lm.run.quest = (lm.run.quest or 0) + copper
+    end
+    DS.Refresh()
+    return
+  end
+  -- 情况 2：QUEST_TURNED_IN 先到（或测试中直接触发）：记进台账和当前副本；
+  -- 如果背包金币还没更新，则挂上 pendingQuest，等紧接着的 PLAYER_MONEY 到来时抵消
+  local cur = GetMoneySafe()
+  local l = DS.LedgerDay(dayKey, true)
+  if cur ~= nil and DS.lastMoney ~= nil and cur - DS.lastMoney == copper then
+    DS.lastMoney = cur
+  else
+    DS.pendingQuest = { copper = copper, at = nowTime }
+  end
+  if l then
+    l.net = (l.net or 0) + copper
+    l.income = (l.income or 0) + copper
+    l.quest = (l.quest or 0) + copper
+    if cur ~= nil then
+      l.lastMoney = cur
+    end
+  end
+  local run = DS.data and DS.data.current
+  if run and run.inside then
+    run.quest = (run.quest or 0) + copper
+  end
+  DS.Refresh()
+end
+
+-- 拾取消息的前缀，用的是客户端自己的字符串，中英文客户端都能对上。
+-- 覆盖单件拾取、堆叠拾取与直接进包（箱子/任务/直给）；
+-- 排除 LOOT_ITEM_CREATED_SELF（“你制造了：...”），避免分解装备（大块魔光碎片等）或专业制造与原装备重复计算
+local LOOT_PREFIXES = {}
+for _, g in ipairs({
+  LOOT_ITEM,
+  LOOT_ITEM_SELF,
+  LOOT_ITEM_SELF_MULTIPLE,
+  LOOT_ITEM_PUSHED_SELF,
+  LOOT_ITEM_PUSHED_SELF_MULTIPLE,
+}) do
+  if type(g) == "string" then
+    local p = g:match("^(.-)%%s")
+    if p and p ~= "" then
+      local dup = false
+      for _, ep in ipairs(LOOT_PREFIXES) do
+        if ep == p then
+          dup = true
+          break
+        end
+      end
+      if not dup then
+        LOOT_PREFIXES[#LOOT_PREFIXES + 1] = p
+      end
+    end
+  end
+end
+
+local function IsPushedLoot(msg)
+  for _, g in ipairs({ LOOT_ITEM_PUSHED_SELF, LOOT_ITEM_PUSHED_SELF_MULTIPLE }) do
+    if type(g) == "string" then
+      local p = g:match("^(.-)%%s")
+      if p and p ~= "" and msg:sub(1, #p) == p then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+function DS.OnLoot(msg)
+  local run = DS.data and DS.data.current
+  -- 消息内容有时是 secret：不碰
+  if not run or not run.inside or not Text(msg) then
+    return
+  end
+  if #LOOT_PREFIXES > 0 then
+    local mine = false
+    for _, prefix in ipairs(LOOT_PREFIXES) do
+      if msg:sub(1, #prefix) == prefix then
+        mine = true
+      end
+    end
+    if not mine then
+      return
+    end
+  end
+  -- 刚刚在副本内施放了附魔“分解”(13262)：紧随其后进包的分解产物（大块魔光碎片等）不再重复计入拾取参考
+  if DS.lastDisenchantAt and time() - DS.lastDisenchantAt <= 2 and IsPushedLoot(msg) then
+    return
+  end
+  local itemID = tonumber(msg:match("|Hitem:(%-?%d+)"))
+  if not itemID then
+    return
+  end
+  -- 数量写在物品链接后面（“|h|rx3”），只在链接之后找，免得物品名里的数字被当成数量
+  local qty = 1
+  local tailAt = msg:match(".*|h|r()")
+  if tailAt then
+    qty = tonumber(msg:sub(tailAt):match("[xX](%d+)")) or 1
+  end
+  run.items[itemID] = (run.items[itemID] or 0) + qty
+end
+
+-- 这一趟拾到了几件东西（一叠 5 个算 5 件）。
+-- 正在打的：items 是 { [物品编号] = 数量 }；记进历史的：items 是 { { 物品, 数量, 值多少 }, ... }，
+-- 而且只留了最值钱的 10 样。所以历史记录另存一个 items 总数
+function DS.ItemCount(rec)
+  if not rec then
+    return 0
+  end
+  -- 历史记录：总数是记下来的
+  if rec.itemCount ~= nil then
+    return rec.itemCount
+  end
+  local n = 0
+  for _, v in pairs(rec.items or {}) do
+    if type(v) == "table" then
+      n = n + (v[2] or 0) -- { 物品, 数量, ... }
+    else
+      n = n + (v or 0) -- 数量
+    end
+  end
+  return n
+end
+
+-- 不到这么多分钟的一趟算“太短”（进去看一眼就出来、跑尸进来又出去）：
+-- 不计入平均用时、最快一次和每小时。次数、用时、钱的总数照算。设置成 0 是都算
+function DS.IsShort(secs)
+  local minutes = tonumber(DS.db and DS.db.settings.shortMinutes) or 3
+  return minutes > 0 and (tonumber(secs) or 0) < minutes * 60
+end
+
+-- 兼容 WoW 标准多返回值接口（C_Item.GetItemInfo / GetItemInfo）与表返回接口
+function DS.GetItemInfo(itemID)
+  local id = tonumber(itemID)
+  if not id then
+    return nil
+  end
+  local fn = (type(C_Item) == "table" and type(C_Item.GetItemInfo) == "function" and C_Item.GetItemInfo)
+    or (type(GetItemInfo) == "function" and GetItemInfo)
+  if not fn then
+    return nil
+  end
+  local ok, first, link, quality, _, _, _, _, _, _, _, sellPrice = pcall(fn, id)
+  if not ok or first == nil then
+    return nil
+  end
+  if type(first) == "table" then
+    local name = (Text(first.itemName) and first.itemName ~= "" and first.itemName ~= tostring(id)) and first.itemName or nil
+    local itemLink = (Text(first.itemLink) and first.itemLink ~= "") and first.itemLink or nil
+    return { itemName = name, itemLink = itemLink, quality = tonumber(first.quality), sellPrice = tonumber(first.sellPrice) }
+  elseif type(first) == "string" then
+    local name = (Text(first) and first ~= "" and first ~= tostring(id)) and first or nil
+    local itemLink = (Text(link) and link ~= "") and link or nil
+    return { itemName = name, itemLink = itemLink, quality = tonumber(quality), sellPrice = tonumber(sellPrice) }
+  end
+  return nil
+end
+
+-- 一件东西的 NPC 商人收购价（铜），没有返回 nil
+function DS.VendorPrice(itemID)
+  local info = DS.GetItemInfo(itemID)
+  local sell = tonumber(info and info.sellPrice)
+  if sell and sell > 0 then
+    return sell
+  end
+  return nil
+end
+
+-- 一趟拾到的所有东西按商人收购价折算的总价值（铜）：打到时就算进单趟效率，卖店时不再重复算
+function DS.VendorLootValue(rec)
+  if not rec then
+    return 0
+  end
+  if rec.vendorLoot ~= nil then
+    return rec.vendorLoot
+  end
+  local sum = 0
+  for k, v in pairs(rec.items or {}) do
+    local itemID, count
+    if type(v) == "table" then
+      itemID, count = v[1], tonumber(v[2]) or 0
+    else
+      itemID, count = k, tonumber(v) or 0
+    end
+    if itemID and count > 0 then
+      local p = DS.VendorPrice(itemID)
+      if p then
+        sum = sum + p * count
+      end
+    end
+  end
+  return math.floor(sum + 0.5)
+end
+
+-- 一趟的几个数：用时、首领、物品件数、直接拾取金币(coin)、任务金币(quest)、
+-- 掉落物商人收购价(vendorLoot)、单趟产出(yield = coin + quest + vendorLoot，用于计算每小时效率)、
+-- 现金收入(real = coin + quest)、拾取估价(loot，仅作参考)和每小时效率(perHour)
+--   卖店/交易/AH 不计入单趟效率，防止一次性卖存货拉爆每小时或重复计算
+function DS.Figures(rec, seconds)
+  if not rec then
+    return nil
+  end
+  local loot = rec.loot
+  if loot == nil then
+    loot = DS.ValueItems(rec)
+  end
+  local vendorLoot = DS.VendorLootValue(rec)
+  local secs = seconds or rec.secs or 0
+  local coin, quest = rec.coin or 0, rec.quest or 0
+  local real = coin + quest
+  local yield = real + vendorLoot
+  local estTotal = real + loot
+  local short = DS.IsShort(secs)
+  return {
+    secs = secs, bosses = rec.bosses or 0, items = DS.ItemCount(rec),
+    coin = coin, quest = quest, vendor = 0, repair = 0, vendorLoot = vendorLoot, loot = loot,
+    real = real,
+    yield = yield,
+    total = real,
+    estTotal = estTotal,
+    short = short,
+    perHour = (not short and secs > 0) and yield * 3600 / secs or 0,
+    estPerHour = (not short and secs > 0) and estTotal * 3600 / secs or 0,
+  }
+end
+
+-- ---------------------------------------------------------------------------
+-- 时段：日、周（周一到周日）、月
+-- ---------------------------------------------------------------------------
+
+local WEEKDAYS = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" }
+local PERIOD_KIND = { today = "day", week = "week", month = "month" }
+
+-- 某个时刻所在那一天的零点过了半天（中午 12 点，避开夏令时换时间的那一刻）
+local function NoonOf(at)
+  local d = date("*t", at)
+  return time({ year = d.year, month = d.month, day = d.day, hour = 12, min = 0, sec = 0 })
+end
+
+-- 一个时刻算在哪个时段里。kind 是 "day"、"week"、"month"。
+-- 返回时段的钥匙：日和周都是 “年-月-日”（周用周一那天的日期代表），月是 “年-月”
+function DS.PeriodKey(at, kind)
+  at = at or time()
+  if kind == "month" then
+    local d = date("*t", at)
+    return string.format("%04d-%02d", d.year, d.month)
+  end
+  -- wday：1 是周日。往回退到这一周的周一
+  local back = kind == "week" and ((date("*t", at).wday + 5) % 7) or 0
+  local m = date("*t", NoonOf(at) - back * 86400)
+  return string.format("%04d-%02d-%02d", m.year, m.month, m.day)
+end
+
+-- 时段从什么时候开始（用来排序）
+local function PeriodStart(key, kind)
+  local y, m, d = key:match("^(%d+)-(%d+)-(%d+)$")
+  if kind == "month" then
+    y, m = key:match("^(%d+)-(%d+)$")
+    d = 1
+  end
+  return time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12, min = 0, sec = 0 })
+end
+
+-- 时段的名字：日 “11-29 周日”，周 “11-23 ~ 11-29”，月 “2026-11”
+local function PeriodName(key, kind, startAt)
+  if kind == "month" then
+    return key
+  end
+  local short = key:sub(6)
+  if kind == "day" then
+    return string.format("%s %s", short, WEEKDAYS[date("*t", startAt).wday] or "")
+  end
+  local e = date("*t", startAt + 6 * 86400)
+  return string.format("%s ~ %02d-%02d", short, e.month, e.day)
+end
+
+-- 按时段汇总（kind 是 "day"、"week"、"month"），新的排前面。每一项：
+--   { key, name, count, secs, coin, quest, loot, total, bosses, items, partial,
+--     short（太短的有几趟）, rated, rateSecs, ratedTotal, perHour（每小时只按不太短的趟算） }
+-- 正在计时的那一趟算进它所在的时段（partial 为真）；现在这个时段就算没有记录也列一行
+-- 按时段汇总（kind 是 "day"、"week"、"month"），新的排前面。allChars 为真时汇总账号下全部角色
+function DS.Periods(kind, now, allChars)
+  now = now or time()
+  local data = DS.data or {}
+  local by, order = {}, {}
+  local function row(key)
+    local r = by[key]
+    if not r then
+      local startAt = PeriodStart(key, kind)
+      r = { key = key, name = PeriodName(key, kind, startAt), start = startAt, count = 0, secs = 0, coin = 0, quest = 0,
+        vendor = 0, repair = 0, vendorLoot = 0, loot = 0, bosses = 0, items = 0, partial = false, short = 0, rated = 0, rateSecs = 0,
+        ratedYield = 0, ratedReal = 0, ratedTotal = 0 }
+      by[key] = r
+      order[#order + 1] = r
+    end
+    return r
+  end
+  -- 次数、用时、钱都是全部加起来；每小时按单趟产出（coin + quest + vendorLoot）算，不受卖存货影响
+  local function add(r, f)
+    r.count, r.secs = r.count + 1, r.secs + f.secs
+    r.coin, r.quest = r.coin + f.coin, r.quest + f.quest
+    r.vendorLoot = r.vendorLoot + (f.vendorLoot or 0)
+    r.loot = r.loot + f.loot
+    r.bosses, r.items = r.bosses + f.bosses, r.items + f.items
+    if f.short then
+      r.short = r.short + 1
+    else
+      r.rated, r.rateSecs = r.rated + 1, r.rateSecs + f.secs
+      r.ratedYield = r.ratedYield + (f.yield or f.real)
+      r.ratedReal = r.ratedReal + f.real
+      r.ratedTotal = r.ratedTotal + f.estTotal
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, charData in pairs(DS.db.chars) do
+      if type(charData) == "table" then
+        for _, rec in ipairs(charData.runs or {}) do
+          add(row(DS.PeriodKey(rec.at, kind)), DS.Figures(rec))
+        end
+      end
+    end
+  else
+    for _, rec in ipairs(data.runs or {}) do
+      add(row(DS.PeriodKey(rec.at, kind)), DS.Figures(rec))
+    end
+  end
+  local run = data.current
+  if run then
+    local r = row(DS.PeriodKey(run.startedAt, kind))
+    add(r, DS.Figures(run, DS.Elapsed(run)))
+    r.partial = true
+  end
+  row(DS.PeriodKey(now, kind))
+  table.sort(order, function(a, b)
+    return a.start > b.start
+  end)
+  for _, r in ipairs(order) do
+    r.real = r.coin + r.quest
+    r.yield = r.real + r.vendorLoot
+    r.total = r.real
+    r.estTotal = r.real + r.loot
+    r.perHour = r.rateSecs > 0 and r.ratedYield * 3600 / r.rateSecs or 0
+    r.estPerHour = r.rateSecs > 0 and r.ratedTotal * 3600 / r.rateSecs or 0
+  end
+  return order
+end
+
+-- 几组汇总。which 是 "run"（这一趟）、"today"（今天）、"week"（本周，周一算起）、"month"（本月）、
+-- "dungeon"（当前这个副本的所有记录）、"all"（全部）
+-- 返回 { secs, bosses, items, coin, quest, loot, total, count, partial, short, rated, rateSecs, ratedTotal, perHour }，
+-- partial 为真表示这里面还包含着一趟没打完的；
+-- perHour（每小时）只按不太短的趟算：rated 是这样的趟数，rateSecs 是它们的用时，ratedTotal 是它们的预估收益
+function DS.Totals(which, now)
+  which = which or "run"
+  now = now or time()
+  local data = DS.data or {}
+  local run = data.current
+  local runs = data.runs or {}
+  -- “这个副本”：正在打的那个；没在打就看最后一次打完的是哪个
+  local last = runs[#runs]
+  local group = run and DS.Group(run.name) or (last and DS.Group(last.name)) or nil
+  local periodKind = PERIOD_KIND[which]
+  local periodNow = periodKind and DS.PeriodKey(now, periodKind) or nil
+  local t = { which = which, secs = 0, bosses = 0, items = 0, coin = 0, quest = 0, vendor = 0, repair = 0, vendorLoot = 0, loot = 0,
+    real = 0, yield = 0, total = 0, estTotal = 0, perHour = 0, estPerHour = 0, count = 0, partial = false,
+    short = 0, rated = 0, rateSecs = 0, ratedYield = 0, ratedReal = 0, ratedTotal = 0 }
+  local function add(f)
+    t.secs = t.secs + f.secs
+    t.bosses = t.bosses + f.bosses
+    t.items = t.items + f.items
+    t.coin = t.coin + f.coin
+    t.quest = t.quest + f.quest
+    t.vendorLoot = t.vendorLoot + (f.vendorLoot or 0)
+    t.loot = t.loot + f.loot
+    t.count = t.count + 1
+    -- 每小时只算不太短的趟（按打到时的保底产出 yield 计算）
+    if f.short then
+      t.short = t.short + 1
+    else
+      t.rated, t.rateSecs = t.rated + 1, t.rateSecs + f.secs
+      t.ratedYield = t.ratedYield + (f.yield or f.real)
+      t.ratedReal = t.ratedReal + f.real
+      t.ratedTotal = t.ratedTotal + f.estTotal
+    end
+  end
+  local function wanted(rec)
+    if which == "run" or which == "all" then
+      return true
+    end
+    if periodKind then
+      -- 记录的时刻在 at 里；正在计时的那一趟在 startedAt 里
+      return DS.PeriodKey(rec.at or rec.startedAt, periodKind) == periodNow
+    end
+    -- “dungeon”
+    return group ~= nil and DS.Group(rec.name) == group
+  end
+  if which == "run" then
+    -- 这一趟：正在计时的那趟；没在计时就看最后一次打完的
+    if run then
+      add(DS.Figures(run, DS.Elapsed(run)))
+      t.partial = true
+    elseif last then
+      add(DS.Figures(last))
+    end
+  else
+    for _, rec in ipairs(runs) do
+      if wanted(rec) then
+        add(DS.Figures(rec))
+      end
+    end
+    if run and wanted(run) then
+      add(DS.Figures(run, DS.Elapsed(run)))
+      t.partial = true
+    end
+  end
+  t.real = t.coin + t.quest
+  t.yield = t.real + t.vendorLoot
+  t.total = t.real
+  t.estTotal = t.real + t.loot
+  t.perHour = t.rateSecs > 0 and t.ratedYield * 3600 / t.rateSecs or 0
+  t.estPerHour = t.rateSecs > 0 and t.ratedTotal * 3600 / t.rateSecs or 0
+  return t
+end
+
+-- ---------------------------------------------------------------------------
+-- 高价值掉落：一件就值很多钱的东西，单独记下来
+-- ---------------------------------------------------------------------------
+-- 判断“值多少钱”用拍卖行的最低一口价（扣过手续费），没有就用保守估价（见 DS.ItemPrice）。
+-- 和“等价物”不一样：等价物宁可少算，挂得少的东西按商人价算；可稀罕的值钱东西恰恰挂得少，
+-- 按保守估价永远够不上“高价值”，所以这里看一口价
+local MAX_VALUABLES = 500
+
+-- 不依赖 GoldPerHour 时，直接兼容读取 Auctionator / TSM 的标准价格接口（扣 5% 拍卖行手续费）
+local function DirectAuctionPrice(itemID)
+  local auc = rawget(_G, "Auctionator")
+  if type(auc) == "table" and type(auc.API) == "table" and type(auc.API.v1) == "table"
+    and type(auc.API.v1.GetAuctionPriceByItemID) == "function" then
+    local ok, p = pcall(auc.API.v1.GetAuctionPriceByItemID, ADDON, itemID)
+    if ok and type(p) == "number" and p > 0 then
+      return math.floor(p * 0.95 + 0.5), "auctionator"
+    end
+  end
+  local tsm = rawget(_G, "TSM_API")
+  if type(tsm) == "table" and type(tsm.ToItemString) == "function" and type(tsm.GetCustomPriceValue) == "function" then
+    local okS, itemStr = pcall(tsm.ToItemString, "item:" .. tostring(itemID))
+    if okS and type(itemStr) == "string" then
+      local okP, p = pcall(tsm.GetCustomPriceValue, "DBMarket", itemStr)
+      if okP and type(p) == "number" and p > 0 then
+        return math.floor(p * 0.95 + 0.5), "tsm"
+      end
+    end
+  end
+  return nil, nil
+end
+
+-- 一件东西“大概能卖多少”（铜）：拍卖行的一口价和保守估价里取高的。没有价格返回 nil
+function DS.MarketPrice(itemID)
+  if DS.marketCache[itemID] ~= nil then
+    return DS.marketCache[itemID] or nil
+  end
+  local settings = DS.db and DS.db.settings
+  local byAuction = not settings or settings.lootByAuction ~= false
+  local gph = rawget(_G, "GoldPerHour")
+  local price, source
+  if byAuction and type(gph) == "table" and type(gph.GetNetPrice) == "function" then
+    local ok, p, from = pcall(gph.GetNetPrice, itemID)
+    if ok and type(p) == "number" and p > 0 then
+      price, source = p, type(from) == "string" and from or nil
+    end
+  end
+  if not price and byAuction and type(gph) ~= "table" then
+    price, source = DirectAuctionPrice(itemID)
+  end
+  local safe = DS.ItemPrice(itemID)
+  if not price or (safe and safe > price) then
+    price, source = safe, DS.priceSource[itemID]
+  end
+  DS.marketCache[itemID] = price or false
+  DS.marketFrom[itemID] = source
+  return price
+end
+
+-- 门槛（铜）：一件东西的估价超过它才算高价值
+function DS.ValuableLine()
+  return math.max(1, tonumber(DS.db and DS.db.settings.valuableGold) or 50) * 10000
+end
+
+-- 判断一件物品是否达到“高价值掉落”标准：估价超过门槛，或开启了“紫装默认高价值”且品质 >= 4（史诗/传说）
+function DS.IsValuableItem(itemID, line)
+  line = line or DS.ValuableLine()
+  local price = DS.MarketPrice(itemID)
+  if price and price > line then
+    return true, price, DS.marketFrom[itemID]
+  end
+  if not DS.db or DS.db.settings.epicValuable ~= false then
+    local info = DS.GetItemInfo(itemID)
+    if info and info.quality and info.quality >= 4 then
+      return true, (price or info.sellPrice or 0), "epic"
+    end
+  end
+  return false
+end
+
+-- 这一趟拾到的东西里，一件估价就超过门槛（或紫装）的：{ { item, n, price, v, from }, ... }，值钱的排前面。
+-- 第二个返回值是一共值多少（铜）
+function DS.ValuablesIn(run)
+  local out, total = {}, 0
+  if not run then
+    return out, 0
+  end
+  local line = DS.ValuableLine()
+  for itemID, count in pairs(run.items or {}) do
+    local ok, price, from = DS.IsValuableItem(itemID, line)
+    if ok then
+      local v = math.floor((price or 0) * count + 0.5)
+      out[#out + 1] = { item = itemID, n = count, price = price or 0, v = v, from = from }
+      total = total + v
+    end
+  end
+  table.sort(out, function(x, y)
+    if x.v ~= y.v then
+      return x.v > y.v
+    end
+    return x.item < y.item
+  end)
+  return out, total
+end
+
+-- 把这一趟的高价值掉落记进存档（新的排在后面）。at 是这一趟开始的时刻。返回和 DS.ValuablesIn 一样
+function DS.RecordValuables(run, at)
+  local list, total = DS.ValuablesIn(run)
+  local data = DS.data
+  if not data or #list == 0 then
+    return list, total
+  end
+  data.valuables = data.valuables or {}
+  run.valuablesRecorded = run.valuablesRecorded or {}
+  for _, it in ipairs(list) do
+    local prevN = run.valuablesRecorded[it.item] or 0
+    local addN = it.n - prevN
+    if addN > 0 then
+      run.valuablesRecorded[it.item] = it.n
+      local addV = math.floor(it.price * addN + 0.5)
+      data.valuables[#data.valuables + 1] = { at = at, name = run.name, item = it.item, n = addN, price = it.price, v = addV, from = it.from or DS.marketFrom[it.item] }
+    end
+  end
+  while #data.valuables > MAX_VALUABLES do
+    table.remove(data.valuables, 1)
+  end
+  return list, total
+end
+
+-- 合并历史记录中相近的同一副本记录（用于把之前拆开统计的同 CD 记录统一成一条）
+function DS.MergeSameCDRuns(maxGapMins)
+  local data = DS.data
+  if not data or type(data.runs) ~= "table" or #data.runs < 2 then
+    return 0
+  end
+  local maxGap = math.max(1, tonumber(maxGapMins) or tonumber(DS.db and DS.db.settings and DS.db.settings.resetMinutes) or 30) * 60
+  local merged = 0
+  local out = { data.runs[1] }
+  for i = 2, #data.runs do
+    local cur = data.runs[i]
+    local prev = out[#out]
+    local prevEnd = prev.endAt or ((prev.at or 0) + (prev.secs or 0))
+    local gap = (cur.at or 0) - prevEnd
+    local sameCDTag = prev.cdFirstAt and cur.cdFirstAt and prev.cdFirstAt == cur.cdFirstAt
+    local sameInstance = prev.name == cur.name and prev.type == cur.type and (prev.diff or "") == (cur.diff or "")
+    if sameInstance and (sameCDTag or (gap >= -60 and gap <= maxGap)) then
+      prev.secs = (prev.secs or 0) + (cur.secs or 0)
+      prev.endAt = math.max(prevEnd, cur.endAt or ((cur.at or 0) + (cur.secs or 0)))
+      prev.coin = (prev.coin or 0) + (cur.coin or 0)
+      prev.quest = (prev.quest or 0) + (cur.quest or 0)
+      prev.vendorLoot = (prev.vendorLoot or 0) + (cur.vendorLoot or 0)
+      prev.bosses = (prev.bosses or 0) + (cur.bosses or 0)
+      if type(cur.bossNames) == "table" then
+        prev.bossNames = prev.bossNames or {}
+        for _, bn in ipairs(cur.bossNames) do
+          prev.bossNames[#prev.bossNames + 1] = bn
+        end
+      end
+      local itemMap = {}
+      local function addItems(arr)
+        for _, it in ipairs(arr or {}) do
+          if type(it) == "table" and it[1] and (tonumber(it[2]) or 0) > 0 then
+            itemMap[it[1]] = (itemMap[it[1]] or 0) + (tonumber(it[2]) or 0)
+          end
+        end
+      end
+      addItems(prev.items)
+      addItems(cur.items)
+      local loot, items, unpriced = DS.ValueItems({ items = itemMap })
+      prev.items, prev.loot, prev.unpriced = items, loot, unpriced
+      prev.itemCount = DS.ItemCount(prev)
+      if cur.valuables then
+        prev.valuables = (prev.valuables or 0) + cur.valuables
+        prev.valuableGold = (prev.valuableGold or 0) + (cur.valuableGold or 0)
+      end
+      merged = merged + 1
+    else
+      out[#out + 1] = cur
+    end
+  end
+  if merged > 0 then
+    data.runs = out
+    DS.last = out[#out]
+    DS.Refresh()
+  end
+  return merged
+end
+
+-- 升级到有“高价值掉落”的版本以前打的那些记录里也有值钱的东西：按现在的价补记一次（只补一回）
+function DS.BackfillValuables()
+  local data = DS.data
+  if not data or data.valuablesDone then
+    return 0
+  end
+  data.valuablesDone = true
+  data.valuables = data.valuables or {}
+  local n, line = 0, DS.ValuableLine()
+  for _, rec in ipairs(data.runs or {}) do
+    for _, item in ipairs(rec.items or {}) do
+      local count = tonumber(item[2]) or 0
+      local price = item[1] and DS.MarketPrice(item[1]) or nil
+      if price and price > line and count > 0 then
+        data.valuables[#data.valuables + 1] = { at = rec.at, name = rec.name, item = item[1], n = count, price = price,
+          v = math.floor(price * count + 0.5), from = DS.marketFrom[item[1]], old = true }
+        n = n + 1
+      end
+    end
+  end
+  table.sort(data.valuables, function(x, y)
+    return x.at < y.at
+  end)
+  return n
+end
+
+-- 某一组数字（这一趟、今天、这个副本……）里的高价值掉落：几件、一共值多少（铜）。
+-- 正在打的那一趟按它到现在拾到的东西算；这一组里一件也没有，就是 0, 0
+function DS.ValuableTotal(which, now)
+  which = which or "run"
+  now = now or time()
+  local data = DS.data or {}
+  local run = data.current
+  local runs = data.runs or {}
+  local last = runs[#runs]
+  if which == "run" then
+    if run then
+      local list, total = DS.ValuablesIn(run)
+      return #list, total
+    end
+    return (last and last.valuables) or 0, (last and last.valuableGold) or 0
+  end
+  local group = run and DS.Group(run.name) or (last and DS.Group(last.name)) or nil
+  local periodKind = PERIOD_KIND[which]
+  local periodNow = periodKind and DS.PeriodKey(now, periodKind) or nil
+  local function wanted(rec)
+    if which == "all" then
+      return true
+    end
+    if periodKind then
+      return DS.PeriodKey(rec.at or rec.startedAt, periodKind) == periodNow
+    end
+    return group ~= nil and DS.Group(rec.name) == group
+  end
+  local n, total = 0, 0
+  for _, v in ipairs(data.valuables or {}) do
+    if wanted(v) then
+      n, total = n + 1, total + (v.v or 0)
+    end
+  end
+  if run and wanted(run) then
+    local list, sum = DS.ValuablesIn(run)
+    n, total = n + #list, total + sum
+  end
+  return n, total
+end
+
+-- 每组汇总的名字
+DS.SCOPE_LABEL = { run = "本次", today = "今天", week = "本周", month = "本月", dungeon = "这个副本", all = "合计" }
+DS.SCOPE_ORDER = { "run", "today", "week", "month", "dungeon", "all" }
+
+-- 一件东西值多少钱（铜）：装了打金计算器就用它的拍卖行价，否则用商人收购价。没有价格返回 nil
+function DS.ItemPrice(itemID)
+  if DS.priceCache[itemID] ~= nil then
+    return DS.priceCache[itemID] or nil
+  end
+  local price, source
+  local settings = DS.db and DS.db.settings
+  local byAuction = not settings or settings.lootByAuction ~= false
+  local gph = rawget(_G, "GoldPerHour")
+  -- 用打金计算器“卖得掉的估价”（挂得少的不算、和最近几天的最低价比、不低于商人价），老版本的打金计算器没有这个函数就用它的净价
+  local sale = byAuction and type(gph) == "table" and (type(gph.GetSalePrice) == "function" and gph.GetSalePrice or gph.GetNetPrice) or nil
+  if type(sale) == "function" then
+    local ok, p, from = pcall(sale, itemID)
+    if ok and type(p) == "number" and p > 0 then
+      price, source = p, type(from) == "string" and from or nil
+    end
+  end
+  if not price and byAuction and type(gph) ~= "table" then
+    price, source = DirectAuctionPrice(itemID)
+  end
+  if not price then
+    local sell = DS.VendorPrice(itemID)
+    if sell then
+      price, source = sell, "vendor"
+    end
+  end
+  DS.priceCache[itemID] = price or false
+  DS.priceSource[itemID] = source
+  return price
+end
+
+DS.pendingItems = {}
+
+function DS.ItemName(itemID)
+  local id = tonumber(itemID)
+  if not id then
+    return "物品" .. tostring(itemID)
+  end
+  local info = DS.GetItemInfo(id)
+  if info and info.itemLink then
+    DS.pendingItems[id] = nil
+    return info.itemLink
+  end
+  if info and info.itemName then
+    DS.pendingItems[id] = nil
+    return info.itemName
+  end
+  if type(C_Item) == "table" and type(C_Item.GetItemNameByID) == "function" then
+    local ok, n = pcall(C_Item.GetItemNameByID, id)
+    if ok and Text(n) and n ~= "" and n ~= tostring(id) then
+      DS.pendingItems[id] = nil
+      return n
+    end
+  end
+  DS.pendingItems[id] = true
+  if type(C_Item) == "table" and type(C_Item.RequestLoadItemDataByID) == "function" then
+    pcall(C_Item.RequestLoadItemDataByID, id)
+  end
+  return "物品" .. tostring(id)
+end
+
+-- 将历史文本中的“物品12810”替换为真实物品名称（若客户端已缓存）
+function DS.ResolveItemText(text)
+  if type(text) ~= "string" or not text:find("物品%d+") then
+    return text
+  end
+  return (text:gsub("物品(%d+)", function(idStr)
+    local id = tonumber(idStr)
+    return id and DS.ItemName(id) or ("物品" .. idStr)
+  end))
+end
+
+-- 价钱是按什么算的（/chgs diag 里写给人看的）
+DS.PRICE_LABEL = { manual = "手动价", auction = "拍卖行", auctionator = "拍卖行", tsm = "TSM", vendor = "商人", epic = "紫装" }
+
+-- 返回当前“拾取参考”的估价来源说明，避免玩家误解
+function DS.PriceSourceStatus()
+  if DS.db and DS.db.settings and DS.db.settings.lootByAuction == false then
+    return "估价来源：已关闭拍卖行估价，仅按 NPC 商人收购价计算（不计入真实收入）"
+  end
+  local gph = rawget(_G, "GoldPerHour")
+  if type(gph) == "table" and type(gph.GetNetPrice) == "function" then
+    return "估价来源：打金计算器 / 拍卖行扫描数据（扣 5% 手续费，仅供参考）"
+  end
+  local auc = rawget(_G, "Auctionator")
+  local tsm = rawget(_G, "TSM_API")
+  if (type(auc) == "table" and type(auc.API) == "table") or (type(tsm) == "table" and type(tsm.GetCustomPriceValue) == "function") then
+    return "估价来源：Auctionator / TSM 本地拍卖行扫描数据（需定期扫拍卖行，仅供参考）"
+  end
+  return "未检测到 Auctionator / TSM 等拍卖行插件，当前仅按 NPC 商人保底价估算"
+end
+
+-- 这一趟（或者记进历史的某一次）拾到的东西里最值钱的几样各值多少、按什么价算的。
+-- 给 /chgs diag 用：等价物的数看着不对时，一眼能看出是哪一样东西撑起来的
+-- what：“这一趟”还是“上一趟”。返回 { 一行字, ... }，什么都没拾到就是空表
+function DS.LootLines(rec, what)
+  local lines = {}
+  if not rec then
+    return lines
+  end
+  local loot, top, unpriced
+  if rec.loot ~= nil then
+    loot, top, unpriced = rec.loot, rec.items or {}, rec.unpriced or 0
+  else
+    loot, top, unpriced = DS.ValueItems(rec)
+  end
+  if (loot or 0) <= 0 and (unpriced or 0) <= 0 then
+    return lines
+  end
+  local tail = unpriced > 0 and string.format("，还有 %d 件没有价格", unpriced) or ""
+  lines[1] = string.format("%s拾取估价 %s%s，最值钱的几样：", what or "", DS.Money(loot or 0), tail)
+  for i, item in ipairs(top) do
+    if i > 5 then
+      lines[#lines + 1] = string.format("  ……另外 %d 样", #top - 5)
+      break
+    end
+    DS.ItemPrice(item[1]) -- 取一次价，来源就记下了
+    local each = math.floor(item[3] / item[2] + 0.5)
+    lines[#lines + 1] = string.format("  %s%s  %s（每个 %s，按%s）", DS.ItemName(item[1]),
+      item[2] > 1 and string.format(" ×%d", item[2]) or "", DS.Money(item[3]), DS.Money(each), DS.PRICE_LABEL[DS.priceSource[item[1]]] or "估价")
+  end
+  return lines
+end
+
+-- 这次拾到的东西一共值多少。返回 铜币数, 最值钱的几样 { { 物品编号, 数量, 值多少 }, ... }, 没有价格的件数
+function DS.ValueItems(run)
+  local total, unpriced, list = 0, 0, {}
+  for itemID, count in pairs(run.items or {}) do
+    local price = DS.ItemPrice(itemID)
+    if price then
+      total = total + price * count
+      list[#list + 1] = { id = itemID, n = count, v = price * count }
+    else
+      unpriced = unpriced + count
+    end
+  end
+  table.sort(list, function(x, y)
+    if x.v ~= y.v then
+      return x.v > y.v
+    end
+    return x.id < y.id
+  end)
+  local top = {}
+  for i = 1, math.min(10, #list) do
+    top[i] = { list[i].id, list[i].n, math.floor(list[i].v + 0.5) }
+  end
+  return math.floor(total + 0.5), top, unpriced
+end
+
+-- ---------------------------------------------------------------------------
+-- 首领
+-- ---------------------------------------------------------------------------
+-- 击杀在这个客户端的副本里数不了（战斗日志里没有敌人的死亡，UNIT_DIED 事件也不发），所以只记首领：
+-- 首领单位（boss1 到 boss5）出现的时候记下时刻和名字，服务器报告打赢了（ENCOUNTER_END）算一次；
+-- 首领单位死的时候有的客户端会发 UNIT_DIED（带着单位标签 boss 几），也当一条线索
+
+-- 同一场首领战可能来两条消息：首领单位死了、服务器报告打赢了。隔着不到这么多秒的算同一场
+local BOSS_MERGE = 10
+
+-- 这趟用的几张表（旧版本的存档里正在计时的那一趟没有后两张）
+local function BossTables(run)
+  run.bossSeen, run.bossAt, run.bossName = run.bossSeen or {}, run.bossAt or {}, run.bossName or {}
+  run.bossNames, run.bossDone = run.bossNames or {}, run.bossDone or {}
+end
+
+-- 这一场打了多久：给了首领单位就从它出现算，没给就从最早出现的那个首领单位算
+local function BossFight(run, unit)
+  local at = unit and run.bossAt and run.bossAt[unit] or nil
+  if unit then
+    return at and math.max(0, time() - at) or nil
+  end
+  for i = 1, 5 do
+    local t = run.bossAt and run.bossAt["boss" .. i]
+    if t and (not at or t < at) then
+      at = t
+    end
+  end
+  return at and math.max(0, time() - at) or nil
+end
+
+-- 这一场结束了：首领单位忘掉，下一次开打重新记
+local function ForgetBosses(run)
+  for i = 1, 5 do
+    local unit = "boss" .. i
+    run.bossSeen[unit], run.bossAt[unit], run.bossName[unit] = nil, nil, nil
+  end
+end
+
+-- 记一次首领击杀。按名字认首领。不知道名字的那条（只有单位标签）在 bossNames 里先记成“首领”，
+-- 等知道名字的那条来了再补上
+local function NoteBossKill(run, name, fight)
+  local named = Text(name) and name ~= ""
+  if named and run.bossDone[name] then
+    return
+  end
+  local now = time()
+  local lastNamed = run.lastName ~= nil
+  if run.lastBossAt and now - run.lastBossAt <= BOSS_MERGE then
+    -- 10 秒内刚记过一场。只有一条知道名字、另一条不知道：说的是同一场（首领单位死了 + 服务器报告打赢了）。
+    -- 这一条知道名字、上一条不知道：把名字补上。两条都知道名字、名字又不一样：那是真的连着打了两个，照记
+    if named ~= lastNamed then
+      if named then
+        run.bossNames[#run.bossNames] = name
+        run.lastName, run.bossDone[name] = name, true
+      end
+      return
+    end
+    if not named then
+      return
+    end
+  end
+  run.bosses = run.bosses + 1
+  run.bossNames[#run.bossNames + 1] = named and name or "首领"
+  if named then
+    run.bossDone[name] = true
+  end
+  run.lastName, run.lastBossAt = named and name or nil, now
+  DS.Print("击杀首领：" .. (named and name or "首领") .. (fight and string.format("（用了 %s）", DS.Clock(fight)) or ""))
+  DS.Refresh()
+end
+
+-- UNIT_DIED：一个单位死了。参数是单位标签、编号。编号在这个客户端里是 secret，用不着也不碰：
+-- 只看单位标签是不是 boss1 到 boss5（是：首领单位死了），别的一概不管
+function DS.OnUnitDied(tag, guid)
+  local run = DS.data and DS.data.current
+  if not run or not run.inside then
+    return
+  end
+  local unit = Text(tag) and tag:match("^boss%d+$") or nil
+  if not unit or not run.bossAt or not run.bossAt[unit] then
+    return
+  end
+  BossTables(run)
+  NoteBossKill(run, run.bossName and run.bossName[unit] or nil, BossFight(run, unit))
+end
+
+-- 首领在客户端里是 boss1 到 boss5 这几个单位。出现的时候记下时刻和名字——按单位标签记，不靠编号
+function DS.ScanBosses()
+  local run = DS.data and DS.data.current
+  if not run or not run.inside then
+    return
+  end
+  BossTables(run)
+  for i = 1, 5 do
+    local unit = "boss" .. i
+    local ok, exists = pcall(UnitExists, unit)
+    if not ok or not DS.Usable(exists) then
+      exists = false
+    end
+    if exists then
+      if not run.bossSeen[unit] then
+        run.bossSeen[unit] = true
+        run.bossAt[unit] = time()
+        local okN, name = pcall(UnitName, unit)
+        if okN and Text(name) and name ~= "" then
+          run.bossName[unit] = name
+        end
+      end
+    else
+      -- 这个位置上没有首领了（打完了、灭团了）：下一次再有首领时重新记
+      run.bossSeen[unit], run.bossAt[unit], run.bossName[unit] = nil, nil, nil
+    end
+  end
+end
+
+-- 服务器报告一场首领战结束了（success 为真是打赢了）
+function DS.OnEncounterEnd(name, success)
+  local run = DS.data and DS.data.current
+  if not run or not run.inside then
+    return
+  end
+  BossTables(run)
+  if not DS.Usable(success) or not success then
+    -- 灭团了（或者不知道结果）：下一次开打重新记
+    ForgetBosses(run)
+    return
+  end
+  NoteBossKill(run, name, BossFight(run, nil))
+  ForgetBosses(run)
+end
+
+-- ---------------------------------------------------------------------------
+-- 爆本提示
+-- ---------------------------------------------------------------------------
+
+local BLOCK_WORDS = { "instances recently", "进入副本次数", "进入副本的次数", "短时间内进入副本" }
+local lastBlocked = 0
+
+function DS.IsBlockedMessage(text)
+  -- 消息内容有时是 secret：不碰
+  if not Text(text) or text == "" then
+    return false
+  end
+  local exact = ERR_TOO_MANY_INSTANCES
+  if type(exact) == "string" and exact ~= "" and text:find(exact, 1, true) then
+    return true
+  end
+  for _, word in ipairs(BLOCK_WORDS) do
+    if text:find(word, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+function DS.OnBlocked()
+  local now = time()
+  if now - lastBlocked < 5 then
+    return
+  end
+  lastBlocked = now
+  local data = DS.data
+  if not data then
+    return
+  end
+  local zone = ZoneText(GetRealZoneText)
+  local sub = ZoneText(GetSubZoneText)
+  local where = zone
+  if sub ~= "" and sub ~= zone then
+    where = zone .. "·" .. sub
+  end
+  local group = DS.LastGroup()
+  data.blocked[#data.blocked + 1] = { at = now, where = where, group = group }
+  while #data.blocked > 20 do
+    table.remove(data.blocked, 1)
+  end
+  local text = string.format("进不了副本（爆本了），%s，在%s。", date("%H:%M", now), where)
+  if group then
+    local status = DS.LockStatus(group, now)
+    text = text .. string.format("最近进的是%s：按现在的规则（%d 分钟内 %d 次）已经进了 %d 次，", group, DS.db.settings.window, status.limit, status.used)
+    if status.blocked and status.nextAt then
+      text = text .. string.format("预计 %s 能再进（还有 %s）。", ClockText(status.nextAt), DS.Clock(status.nextAt - now))
+    else
+      text = text .. "按规则现在应该能进。规则可能和实际不一样，可以用 /chgs rule 改。"
+    end
+  else
+    text = text .. "没有查到最近进过哪个副本。"
+  end
+  DS.Print(text)
+  DS.Refresh()
+end
+
+-- 服务器说“某某副本已重置”（英文是 “… has been reset”）：这个副本自动重置了。
+-- 把时刻记下来，面板上这个副本那一行就变成“已重置”。是这句话返回 true
+function DS.OnResetMessage(text)
+  if not DS.ready or not Text(text) then
+    return false
+  end
+  local msg = tostring(text)
+  local name = msg:match("^(.-)%s*已被重置") or msg:match("^(.-)%s*已重置") or msg:match("^(.-)%s+has been reset")
+  if not name then
+    return false
+  end
+  name = DS.Trim(name)
+  if name == "" then
+    return false
+  end
+  local data = DS.data or DS.Data()
+  local group = DS.Group(name)
+  data.resetAt = data.resetAt or {}
+  data.resetAt[group] = time()
+  if type(data.activeCD) == "table" then
+    data.activeCD[group] = nil
+  end
+  DS.Refresh()
+  return true
+end
+
+function DS.OnMessage(text)
+  if DS.OnResetMessage(text) then
+    return
+  end
+  if DS.ready and Text(text) then
+    local msg = tostring(text)
+    if (type(ERR_TRADE_COMPLETE) == "string" and msg == ERR_TRADE_COMPLETE)
+      or msg:find("交易完成", 1, true) or msg:find("Trade complete", 1, true) then
+      DS.CommitPendingTrade()
+      return
+    end
+  end
+  if DS.ready and DS.IsBlockedMessage(text) then
+    DS.OnBlocked()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- 每秒一次
+-- ---------------------------------------------------------------------------
+
+function DS.Tick()
+  if not DS.ready then
+    return
+  end
+  local now = time()
+  local run = DS.data and DS.data.current
+  if run then
+    if run.inside then
+      Sync(run, now)
+      DS.ScanBosses()
+    elseif not DS.manual and run.outsideSince then
+      local wait = run.corpseRun and math.max(CORPSE_FINALIZE, DS.db.settings.finalize) or DS.db.settings.finalize
+      if now - run.outsideSince >= wait then
+        DS.Finish(run)
+      end
+    end
+  end
+  for group, at in pairs(DS.alerted) do
+    if now >= at then
+      DS.alerted[group] = nil
+      if not (run and DS.Group(run.name) == group) then -- 人已经在这个副本里了就不用提醒
+        DS.Print(string.format("%s 过了计时窗口，现在可以再进了。", group))
+        if DS.db.settings.soundAlert ~= false and type(PlaySound) == "function" then
+          local kit = (type(SOUNDKIT) == "table" and (SOUNDKIT.RAID_WARNING or SOUNDKIT.IG_MAINMENU_OPEN)) or 8959
+          pcall(PlaySound, kit)
+        end
+      end
+    end
+  end
+  if DS.data then
+    DS.PurgeEntries(now) -- 过了很久的进本记录不再留着
+  end
+  DS.Refresh()
+end
+
+-- ---------------------------------------------------------------------------
+-- 给玩家看的汇总
+-- ---------------------------------------------------------------------------
+
+-- 打完一趟在聊天栏报的那一句：现金收入与按保底产出算的每小时效率；拾取估价只做参考
+function DS.RunLine(rec)
+  local coin, quest = rec.coin or 0, rec.quest or 0
+  local vendorLoot = DS.VendorLootValue(rec)
+  local loot = rec.loot or 0
+  local real = coin + quest
+  local yield = real + vendorLoot
+  local parts = { string.format("%s 用时 %s", RunTitle(rec), DS.Clock(rec.secs)),
+    string.format("收入 %s", DS.Money(real, true)) }
+  local fromParts = { string.format("拾取 %s", DS.Money(coin, true)) }
+  if quest ~= 0 then
+    fromParts[#fromParts + 1] = string.format("任务 %s", DS.Money(quest, true))
+  end
+  local from = table.concat(fromParts, "，")
+  if DS.IsShort(rec.secs) then
+    parts[#parts + 1] = string.format("（%s）", from)
+    parts[#parts + 1] = string.format("不到 %d 分钟，不计入平均用时和每小时", tonumber(DS.db.settings.shortMinutes) or 3)
+  elseif rec.secs > 0 then
+    parts[#parts + 1] = string.format("%s/小时（%s）", DS.Gold(yield * 3600 / rec.secs), from)
+  else
+    parts[#parts + 1] = string.format("（%s）", from)
+  end
+  if loot > 0 then
+    parts[#parts + 1] = string.format("拾取参考 %s", DS.Money(loot, true))
+  end
+  if (rec.bosses or 0) > 0 then
+    parts[#parts + 1] = string.format("首领 %d", rec.bosses)
+  end
+  if (rec.valuables or 0) > 0 then
+    parts[#parts + 1] = string.format("高价值掉落 %d 件（%s）", rec.valuables, DS.Gold(rec.valuableGold or 0))
+  end
+  return table.concat(parts, "，") .. "。"
+end
+
+-- 按副本汇总，次数多的排前面。共用爆本计时的几个分区合成一行。
+function DS.Summary()
+  local by, order = {}, {}
+  local runs = (DS.data and DS.data.runs) or {}
+  for i = #runs, 1, -1 do
+    local r = runs[i]
+    local group = DS.Group(r.name)
+    local key = r.type .. ":" .. group
+    local s = by[key]
+    if not s then
+      s = { name = group, type = r.type, count = 0, secs = 0, coin = 0, quest = 0, vendor = 0, repair = 0, vendorLoot = 0, loot = 0,
+        bosses = 0, items = 0, best = nil, bestAt = nil, last = r.at,
+        short = 0, rated = 0, rateSecs = 0, ratedYield = 0, ratedReal = 0, ratedTotal = 0 }
+      by[key] = s
+      order[#order + 1] = s
+    end
+    local rReal = (r.coin or 0) + (r.quest or 0)
+    local rVendorLoot = DS.VendorLootValue(r)
+    local rYield = rReal + rVendorLoot
+    s.count = s.count + 1
+    s.secs = s.secs + (r.secs or 0)
+    s.coin = s.coin + (r.coin or 0)
+    s.quest = s.quest + (r.quest or 0)
+    s.vendorLoot = s.vendorLoot + rVendorLoot
+    s.loot = s.loot + (r.loot or 0)
+    s.bosses = s.bosses + (r.bosses or 0)
+    s.items = s.items + DS.ItemCount(r)
+    -- 平均用时、最快一次、每小时只算不太短的趟
+    if DS.IsShort(r.secs) then
+      s.short = s.short + 1
+    else
+      s.rated, s.rateSecs = s.rated + 1, s.rateSecs + (r.secs or 0)
+      s.ratedYield = s.ratedYield + rYield
+      s.ratedReal = s.ratedReal + rReal
+      s.ratedTotal = s.ratedTotal + rReal + (r.loot or 0)
+      if not s.best or (r.secs or 0) < s.best then
+        s.best, s.bestAt = r.secs or 0, r.at
+      end
+    end
+  end
+  table.sort(order, function(x, y)
+    if x.count ~= y.count then
+      return x.count > y.count
+    end
+    return x.last > y.last
+  end)
+  for _, s in ipairs(order) do
+    s.real = s.coin + s.quest
+    s.yield = s.real + s.vendorLoot
+    s.total = s.real
+    s.estTotal = s.real + s.loot
+    s.avg = s.rated > 0 and s.rateSecs / s.rated or nil
+    s.perHour = s.rateSecs > 0 and s.ratedYield * 3600 / s.rateSecs or 0
+    s.estPerHour = s.rateSecs > 0 and s.ratedTotal * 3600 / s.rateSecs or 0
+  end
+  return order
+end
+
+-- 现在还在计时窗口里的副本，最早能进的那个排前面
+-- onlyBusy 为真时只要正在冷却的（现在进不了、或者再进一次就要等的）。
+-- 常驻面板用这个：窗口早就过了的副本不在上面占地方。
+-- 只列副本：野外区域（贫瘠之地这种）老版本记过的、以后误记的，都不在这里
+function DS.LockList(onlyBusy)
+  local out = {}
+  local now = time()
+  for group in pairs((DS.data and DS.data.entries) or {}) do
+    local status = DS.LockStatus(group, now)
+    if status.last and status.dungeon and (not onlyBusy or status.used > 0) then
+      out[#out + 1] = status
+    end
+  end
+  table.sort(out, function(x, y)
+    local nx, ny = x.nextAt or 0, y.nextAt or 0
+    if nx ~= ny then
+      return nx < ny
+    end
+    return x.group < y.group
+  end)
+  return out
+end
+
+-- 一行爆本状态的文字，带颜色
+function DS.LockText(status, now)
+  now = now or time()
+  local text = string.format("%s  %d 分钟内已进 %d/%d 次", DS.Cut(status.group, 14), DS.db.settings.window, status.used, status.limit)
+  if status.used == 0 then
+    text = text .. "  |cff33dd33现在可以进|r"
+    if status.last then
+      text = text .. string.format("  |cff888888上一回 %s 进的|r", ClockText(status.last))
+    end
+  elseif status.blocked and status.nextAt then
+    text = text .. string.format("  |cffff5050%s 后能再进（%s）|r", DS.Clock(status.nextAt - now), ClockText(status.nextAt))
+  else
+    text = text .. string.format("  |cff33dd33现在可以进|r  |cff888888%s 后空出一次|r", DS.Clock(status.nextAt - now))
+  end
+  return text
+end
+
+function DS.Refresh()
+  if DS.UI and DS.UI.Refresh then
+    DS.UI.Refresh()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- 事件
+-- ---------------------------------------------------------------------------
+
+-- 不要注册 ADDON_ACTION_BLOCKED / ADDON_ACTION_FORBIDDEN（“插件导致界面行为失效”那两个事件）：
+-- 它们只给暴雪的界面，插件一注册，游戏就判这个插件违规，弹的正是“已被禁用”那个弹窗。
+-- v0.4.0 到 v0.5.0 拿它们当诊断，结果自己成了报错源
+events = CreateFrame("Frame")
+for _, name in ipairs({
+  "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "ZONE_CHANGED_NEW_AREA", "PLAYER_MONEY", "CHAT_MSG_LOOT",
+  "CHAT_MSG_SYSTEM", "UI_ERROR_MESSAGE", "UI_INFO_MESSAGE", "PLAYER_LEAVING_WORLD", "PLAYER_REGEN_ENABLED",
+  "QUEST_TURNED_IN", "GET_ITEM_INFO_RECEIVED", "PLAYER_DEAD", "GROUP_ROSTER_UPDATE",
+  "TRADE_SHOW", "TRADE_PLAYER_ITEM_CHANGED", "TRADE_TARGET_ITEM_CHANGED", "TRADE_MONEY_CHANGED", "TRADE_ACCEPT_UPDATE", "TRADE_CLOSED",
+}) do
+  events:RegisterEvent(name)
+end
+-- 这两个在有的版本里没有，注册不上也不碍事
+for _, name in ipairs({ "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_SUCCEEDED" }) do
+  pcall(events.RegisterEvent, events, name)
+end
+-- UNIT_DIED：首领单位死的时候带着单位标签来一条（Forever、12.0 起的客户端才有这个事件）。
+-- 老客户端注册不上，不算错，首领靠 ENCOUNTER_END 也记得上
+pcall(events.RegisterEvent, events, "UNIT_DIED")
+
+events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3, arg4)
+  if event == "ADDON_LOADED" then
+    if arg1 == ADDON then
+      DS.OnLoaded()
+    end
+  elseif not DS.ready then
+    return
+  elseif event == "PLAYER_LOGIN" then
+    DS.OnLogin()
+  elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+    DS.CheckZone()
+  elseif event == "PLAYER_REGEN_ENABLED" then
+    -- 出战斗了。战斗里面板不改大小和位置（游戏的限制），现在补上
+    DS.Refresh()
+  elseif event == "QUEST_TURNED_IN" then
+    -- 三个参数：任务编号、给的经验、给的钱（铜）
+    DS.OnQuestTurnedIn(arg1, arg2, arg3)
+  elseif event == "GET_ITEM_INFO_RECEIVED" then
+    -- 这件东西的资料到了（名字、商人收购价）：刚才没取到价或名字的，重新取一次并刷新界面
+    local itemID = DS.Usable(arg1) and tonumber(arg1) or nil
+    if itemID and (DS.priceCache[itemID] == false or DS.pendingItems[itemID]) then
+      DS.priceCache[itemID], DS.priceSource[itemID], DS.marketCache[itemID], DS.marketFrom[itemID] = nil, nil, nil, nil
+      DS.pendingItems[itemID] = nil
+      DS.Refresh()
+    end
+  elseif event == "PLAYER_MONEY" then
+    DS.OnMoney()
+  elseif event == "CHAT_MSG_LOOT" then
+    DS.OnLoot(arg1)
+  elseif event == "UI_ERROR_MESSAGE" then
+    DS.OnMessage(arg2)
+  elseif event == "UI_INFO_MESSAGE" or event == "CHAT_MSG_SYSTEM" then
+    DS.OnMessage(arg1)
+  elseif event == "UNIT_DIED" then
+    -- 两个参数：单位标签、编号（编号是 secret，OnUnitDied 里只看单位标签）
+    DS.OnUnitDied(arg1, arg2)
+  elseif event == "INSTANCE_ENCOUNTER_ENGAGE_UNIT" then
+    DS.ScanBosses()
+  elseif event == "ENCOUNTER_END" then
+    DS.OnEncounterEnd(arg2, arg4)
+  elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+    if DS.Usable(arg1) and arg1 == "player" and DS.Usable(arg3) and tonumber(arg3) == 13262 then
+      DS.lastDisenchantAt = time()
+    end
+  elseif event == "PLAYER_DEAD" then
+    DS.OnPlayerDead()
+  elseif event == "GROUP_ROSTER_UPDATE" then
+    DS.OnGroupChanged()
+  elseif event == "TRADE_SHOW" or event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
+    or event == "TRADE_MONEY_CHANGED" or event == "TRADE_ACCEPT_UPDATE" then
+    DS.UpdateTradeSnapshot()
+  elseif event == "TRADE_CLOSED" then
+    DS.UpdateTradeSnapshot()
+  elseif event == "PLAYER_LEAVING_WORLD" then
+    DS.OnLeaving()
+  end
+end))
+
+if C_Timer and C_Timer.NewTicker then
+  C_Timer.NewTicker(1, DS.Try("每秒", DS.Tick))
+end
+
+-- ---------------------------------------------------------------------------
+-- 命令
+-- ---------------------------------------------------------------------------
+
+local HELP = {
+  "/chgs  打开或关闭窗口",
+  "/chgs hud [常驻|副本内|隐藏]  面板的显示方式，默认常驻；不带参数是轮着切",
+  "/chgs rule [次数 [分钟]]  爆本规则：同一个副本几分钟内最多进几次。不带数字是查看，默认 5 次 60 分钟",
+  "/chgs autoreset [分钟]  副本进去以后多久自动重置，默认 30 分钟。面板上“副本计时”每一行按它倒着数",
+  "/chgs share 关键词  名字里带这个词的副本共用一个爆本计时（默认只有“血色修道院”）",
+  "/chgs merge  合并历史记录中相近的同 CD 副本记录",
+  "/chgs center  将面板和主窗口重置到屏幕中央",
+  "/chgs cd  在聊天栏列出各副本的爆本计时",
+  "/chgs last  上一次的统计",
+  "/chgs start [副本名] / stop  没有自动开始计时时手动开始、结束",
+  "/chgs announce  打完后要不要在聊天栏报一次",
+  "/chgs raids  团队副本的进本次数算不算爆本",
+  "/chgs short [分钟]  不到这么多分钟的一趟算“太短”：不计入平均用时、最快一次和每小时。默认 3；0 是都算",
+  "/chgs valuable [金]  一件东西估价超过这么多金的记进“高价值掉落”，默认 50。清单在主窗口的页签里",
+  "/chgs reset 确认  清空这个角色的历史记录、爆本计时和高价值掉落",
+  "/chgs diag  最近的出错记录；这一趟拾到的东西各值多少、按什么价算的",
+}
+
+function DS.Slash(input)
+  if not DS.ready then
+    DS.OnLoaded()
+    if not DS.ready then
+      return
+    end
+  end
+  DS.data = DS.data or DS.Data()
+  local cmd, rest = tostring(input or ""):match("^(%S*)%s*(.-)$")
+  cmd = (cmd or ""):lower()
+  rest = DS.Trim(rest or "")
+  local s = DS.db.settings
+  if cmd == "" then
+    DS.UI.Toggle()
+  elseif cmd == "help" or cmd == "?" then
+    for _, line in ipairs(HELP) do
+      DS.Print(line)
+    end
+  elseif cmd == "hud" then
+    -- /chgs hud            常驻 → 只在副本里 → 不显示，轮着切
+    -- /chgs hud 常驻       直接指定：常驻、副本内、隐藏（英文也认：always / instance / off）
+    local modes = { "always", "instance", "off" }
+    local names = { instance = "只在副本里显示", always = "一直显示（常驻）", off = "不显示" }
+    local words = { ["常驻"] = "always", ["一直"] = "always", always = "always", ["副本内"] = "instance", instance = "instance",
+      ["隐藏"] = "off", ["不显示"] = "off", off = "off" }
+    if rest ~= "" then
+      local want = words[rest:lower()] or words[rest]
+      if not want then
+        DS.Print("不认识：" .. rest .. "。可以填：常驻、副本内、隐藏。")
+        return
+      end
+      s.hud = want
+    else
+      for i, mode in ipairs(modes) do
+        if mode == s.hud then
+          s.hud = modes[i % 3 + 1]
+          break
+        end
+      end
+    end
+    s.hudSet = true -- 玩家自己选的，以后改默认值也不动它
+    DS.Print("面板：" .. (names[s.hud] or s.hud) .. "。点面板打开主窗口，可以拖着走。")
+    DS.Refresh()
+  elseif cmd == "rule" then
+    local count, minutes = rest:match("^(%d+)%s+(%d+)$")
+    if rest == "" then
+      DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟", s.window, s.limit))
+    elseif count then
+      s.limit = math.max(1, tonumber(count))
+      s.window = math.max(1, tonumber(minutes))
+      s.ruleSet = true -- 自己改过，以后默认值变了也不动它
+      DS.Print(string.format("爆本规则改成：同一个副本 %d 分钟内最多进 %d 次。", s.window, s.limit))
+      DS.Refresh()
+    else
+      DS.Print("用法：/chgs rule 次数 分钟，例如 /chgs rule 5 60。")
+    end
+  elseif cmd == "share" then
+    if rest == "" then
+      local words = {}
+      for _, word in ipairs(s.shares) do
+        words[#words + 1] = word
+      end
+      DS.Print("共用爆本计时的关键词：" .. (#words > 0 and table.concat(words, "、") or "没有") .. "。用法：/chgs share 关键词（再输一次取消）")
+    else
+      for i, word in ipairs(s.shares) do
+        if word == rest then
+          table.remove(s.shares, i)
+          DS.Print(string.format("名字里带“%s”的副本不再共用爆本计时。", rest))
+          DS.Refresh()
+          return
+        end
+      end
+      s.shares[#s.shares + 1] = rest
+      DS.Print(string.format("以后名字里带“%s”的副本共用一个爆本计时。", rest))
+      DS.Refresh()
+    end
+  elseif cmd == "cd" then
+    local list = DS.LockList()
+    if #list == 0 then
+      DS.Print("还没有进过副本的记录。进本时会自动记下时间。")
+    end
+    for _, status in ipairs(list) do
+      local plain = DS.LockText(status):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+      DS.Print(plain)
+    end
+  elseif cmd == "last" then
+    local rec = DS.last or (DS.data.runs[#DS.data.runs])
+    if rec then
+      DS.Print("上一次：" .. DS.RunLine(rec) .. string.format("（%s）", date("%m-%d %H:%M", rec.at)))
+    else
+      DS.Print("还没有打完过一次副本。")
+    end
+  elseif cmd == "start" then
+    DS.ManualStart(rest)
+  elseif cmd == "stop" then
+    local run = DS.data.current
+    DS.manual = false
+    if run then
+      DS.FinishNow(run, time(), false, false)
+    else
+      DS.Print("现在没有在计时。")
+    end
+  elseif cmd == "drop" then
+    local run = DS.data.current
+    if run then
+      DS.data.current = nil
+      DS.manual = false
+          DS.Print(string.format("这一次（%s）没有记，丢弃了。", RunTitle(run)))
+      DS.Refresh()
+    end
+  elseif cmd == "announce" then
+    s.announce = not s.announce
+    DS.Print(s.announce and "打完后会在聊天栏报一次。" or "打完后不在聊天栏报了。")
+  elseif cmd == "raids" then
+    s.countRaids = not s.countRaids
+    DS.Print(s.countRaids and "团队副本的进本次数也记入爆本计时。" or "团队副本的进本次数不记入爆本计时。")
+  elseif cmd == "reset" then
+    if rest == "确认" then
+      DS.data.runs, DS.data.entries, DS.data.blocked, DS.data.resetAt, DS.data.activeCD = {}, {}, {}, {}, {}
+      DS.data.valuables = {}
+      DS.data.ledger = {}
+      DS.data.expenses = {}
+      DS.data.trades = {}
+      DS.last = nil
+      DS.lastMoney = GetMoneySafe()
+      DS.SyncLedgerStart(time())
+      DS.Print("这个角色的副本历史记录、爆本计时、高价值掉落和背包台账已经清空。")
+      DS.Refresh()
+    else
+      DS.Print("这会清空这个角色的全部历史记录、爆本计时和高价值掉落。确定的话输入 /chgs reset 确认")
+    end
+  elseif cmd == "autoreset" then
+    -- 副本进去以后多久自动重置：面板上“副本计时”每一行按它倒着数
+    local minutes = tonumber(rest)
+    if minutes then
+      s.resetMinutes = math.max(1, minutes)
+      DS.Print(string.format("副本自动重置的时间改成 %d 分钟。", s.resetMinutes))
+      DS.Refresh()
+    else
+      DS.Print(string.format("现在按 %d 分钟算（服务器自带的插件也是这么算的）。改：/chgs autoreset 分钟", tonumber(s.resetMinutes) or 30))
+    end
+  elseif cmd == "short" then
+    -- 不到多少分钟的一趟算“太短”：不计入平均用时、最快一次和每小时
+    local minutes = tonumber(rest)
+    if minutes then
+      s.shortMinutes = math.max(0, minutes)
+      DS.Print(s.shortMinutes > 0 and string.format("以后不到 %d 分钟的不计入平均用时、最快一次和每小时。", s.shortMinutes)
+        or "以后每一趟都计入平均用时、最快一次和每小时。")
+      DS.Refresh()
+    else
+      local current = tonumber(s.shortMinutes) or 3
+      DS.Print(current > 0 and string.format("现在不到 %d 分钟的算“太短”：不计入平均用时、最快一次和每小时（次数和钱的总数照算）。改：/chgs short 分钟，/chgs short 0 是都算", current)
+        or "现在每一趟都计入平均用时和每小时。改：/chgs short 分钟")
+    end
+  elseif cmd == "valuable" then
+    -- 一件东西的估价超过多少金，记进“高价值掉落”
+    local gold = tonumber(rest)
+    if gold then
+      s.valuableGold = math.max(1, gold)
+      DS.Print(string.format("以后一件东西估价超过 %d 金的，记进“高价值掉落”。", s.valuableGold))
+      DS.Refresh()
+    else
+      local n, total = 0, 0
+      for _, v in ipairs(DS.data.valuables or {}) do
+        n, total = n + 1, total + (v.v or 0)
+      end
+      DS.Print(string.format("现在一件东西估价超过 %d 金的记进“高价值掉落”，一共记了 %d 件，预估 %s。清单在主窗口的“高价值掉落”页签里。改：/chgs valuable 金",
+        tonumber(s.valuableGold) or 50, n, DS.Money(total)))
+    end
+  elseif cmd == "merge" then
+    local n = DS.MergeSameCDRuns(tonumber(rest))
+    DS.Print(n > 0 and string.format("已合并 %d 条相近的同副本记录。", n) or "没有发现需要合并的相近同副本记录。")
+  elseif cmd == "center" or cmd == "pos" then
+    if DS.UI and DS.UI.ResetPos then
+      DS.UI.ResetPos()
+    end
+    DS.Print("面板和主窗口位置已重置到屏幕中央，并设为常驻显示。")
+  elseif cmd == "diag" then
+    DS.Print(string.format("版本 %s，角色 %s，记录 %d 条", DS.VERSION, DS.key or "?", #DS.data.runs))
+    local bag = DS.BagLedger("today")
+    if bag.hasData then
+      DS.Print(string.format("今日收入 %s，今日花费 %s（净变化 %s；拾取 %s，任务 %s，卖店 %s，修理 %s，邮件/AH %s，交易 %s）",
+        DS.Money(bag.income, true), DS.Money(bag.expense), DS.Money(bag.net, true),
+        DS.Money(bag.loot, true), DS.Money(bag.quest, true), DS.Money(bag.vendor, true),
+        DS.Money(bag.repair, true), DS.Money(bag.mail, true), DS.Money(bag.trade, true)))
+    end
+    local live = DS.data.current
+    for _, line in ipairs(DS.LootLines(live or DS.last or DS.data.runs[#DS.data.runs], live and "这一趟" or "上一趟")) do
+      DS.Print(line)
+    end
+    for _, line in ipairs(errors) do
+      DS.Print(line)
+    end
+    if #errors == 0 then
+      DS.Print("没有出过错。")
+    end
+  else
+    DS.Print("不认识这个命令：" .. cmd .. "。输入 /chgs help 查看全部命令。")
+  end
+end
+
+-- 手动开始：自动计时不灵的时候用。人在副本里就按这个副本算（和自动计时一样记难度、分区编号）；
+-- 不在副本里就用所在区域的名字；都没有就叫“副本”。name 是自己起的名字（/chgs start 名字）
+function DS.ManualStart(name)
+  local run = DS.data.current
+  if run then
+    DS.FinishNow(run, time(), false, false)
+  end
+  local info = Where()
+  local inInstance = info ~= nil
+  local zone = DS.Trim(ZoneText(GetRealZoneText))
+  if not info then
+    -- 类型记成 none：按副本汇总、爆本计时都知道它不是副本
+    info = { name = (zone ~= "" and zone) or "副本", type = "none", diff = "" }
+  end
+  if name ~= "" then
+    info.name = name
+  end
+  DS.manual = true
+  if inInstance then
+    -- 在副本里手动开始：和自动开始一样，算一次进本（爆本要算）
+    Begin(info, false)
+  else
+    -- 在副本外面手动开始（比如给自己计时，看打个野外的点收益多少）：不算进本，也不进爆本计时
+    -- （爆本计时是给副本用的，把“贫瘠之地”列进去只会碍事）
+    Begin(info, false, true)
+    DS.Print(string.format("开始计时：%s（手动）。", RunTitle(DS.data.current)))
+  end
+  DS.data.current.manual = true
+  DS.Refresh()
+end
+
+SLASH_CHGOLDSTATS1 = "/chgs"
+SlashCmdList.CHGOLDSTATS = DS.Try("命令", function(msg)
+  DS.Slash(msg)
+end)
