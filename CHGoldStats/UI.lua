@@ -1,0 +1,2407 @@
+-- CH 收支账本 (CHGoldStats)
+-- UI.lua：常驻面板（一张小报表，右键有菜单）和主窗口（爆本计时、历史记录、按副本汇总）
+--
+-- 排版：字大、说明少。主窗口从上到下是
+--   顶部状态区（正在计时的，或者上一次的，大字）→ 爆本计时（三列）→ 历史记录 / 按副本汇总
+
+local DS = CHGoldStats
+local UI = {}
+DS.UI = UI
+
+local MAIN_W, MAIN_H = 680, 824
+local ROWS, ROW_H = 11, 30
+local LOCK_ROWS = 4
+
+-- 字号
+local FS_TITLE, FS_SECTION, FS_BIG, FS_TIME = 19, 16, 24, 36
+local FS_BODY, FS_CELL, FS_SMALL, FS_BTN = 15, 15, 13, 14
+
+-- 配色（深邃暗黑卡片 + 鎏金高光点缀）
+local C = {
+  bg = { 0.06, 0.07, 0.10, 0.96 },
+  headerBg = { 0.09, 0.11, 0.16, 0.98 },
+  box = { 0.10, 0.12, 0.18, 0.95 },
+  border = { 0.45, 0.52, 0.68, 0.9 },
+  accent = { 0.95, 0.78, 0.25, 0.9 }, -- 鎏金高光
+  gold = "|cffffd100",
+  green = "|cff33dd33",
+  red = "|cffff5050",
+  grey = "|cff9a9a9a",
+  dim = "|cff6f6f7a",
+  blue = "|cff7fd0ff",
+  orange = "|cffff9900",
+  white = "|cffe6e6e6",
+  header = "|cff8fb8e6",
+}
+
+local main, hud, minimapBtn, exportFrame, settingsFrame
+local exportScope = "today"
+local tab, page = "history", 1
+local allChars = false -- 主窗口视角：false 当前角色，true 全部角色
+local expenseFilter = "all" -- 花费明细筛选：all / repair / auction / merchant / trade / mail / other
+local EXPENSE_FILTERS = { "all", "repair", "auction", "merchant", "trade", "mail", "other" }
+local RULE_PRESETS = { { 5, 60 }, { 10, 60 }, { 3, 60 }, { 1, 60 } }
+local clearArmed = 0
+local rows = {}
+local B = {} -- 主窗口按钮集合（合表以控制 Lua 5.1 upvalue 数量远低于 60 上限）
+local tabButtons = {} -- 七个页签的按钮：[页签名] = 按钮
+
+-- 每一种页签的列：x 是左边缘（列表里的位置），w 是宽度，right 为真时靠右对齐
+-- 真实收入 = 直接拾取金币 + 任务金币 + 卖店收入 + 修理支出。拾取参考仅作参考。列表宽 640（窗口 680 两边各留 20）
+local PERIOD_COLS = {
+  { x = 0, w = 126, title = "时段" },
+  { x = 132, w = 44, title = "次数", right = true },
+  { x = 182, w = 96, title = "用时", right = true },
+  { x = 284, w = 130, title = "收入", right = true },
+  { x = 420, w = 96, title = "每小时", right = true },
+  { x = 522, w = 118, title = "拾取参考", right = true },
+}
+local COLS = {
+  history = {
+    { x = 0, w = 100, title = "时间" },
+    { x = 106, w = 140, title = "副本" },
+    { x = 252, w = 72, title = "用时", right = true },
+    { x = 330, w = 140, title = "收入", right = true },
+    { x = 476, w = 120, title = "拾取参考", right = true },
+    { x = 602, w = 38, title = "首领", right = true },
+  },
+  summary = {
+    { x = 0, w = 170, title = "副本" },
+    { x = 176, w = 44, title = "次数", right = true },
+    { x = 228, w = 96, title = "平均用时", right = true },
+    { x = 332, w = 76, title = "最快", right = true },
+    { x = 416, w = 96, title = "每小时", right = true },
+    { x = 520, w = 120, title = "收入", right = true },
+  },
+  day = PERIOD_COLS,
+  week = PERIOD_COLS,
+  month = PERIOD_COLS,
+  -- 花费明细（4 列）
+  expenses = {
+    { x = 0, w = 100, title = "时间" },
+    { x = 106, w = 90, title = "类别" },
+    { x = 202, w = 290, title = "明细" },
+    { x = 498, w = 142, title = "花费", right = true },
+  },
+  -- 玩家交易（4 列）
+  trades = {
+    { x = 0, w = 100, title = "时间" },
+    { x = 106, w = 104, title = "对象" },
+    { x = 216, w = 276, title = "交易物品" },
+    { x = 498, w = 142, title = "收支", right = true },
+  },
+  -- 高价值掉落只有 5 列
+  valuables = {
+    { x = 0, w = 100, title = "时间" },
+    { x = 106, w = 140, title = "副本" },
+    { x = 252, w = 200, title = "物品" },
+    { x = 458, w = 44, title = "数量", right = true },
+    { x = 508, w = 132, title = "参考价", right = true },
+  },
+}
+-- 按天、按周、按月的页签：页签上的字、列表第一列的标题
+local PERIOD_TABS = {
+  { key = "day", text = "按天", head = "日期", unit = "天" },
+  { key = "week", text = "按周", head = "周（周一起）", unit = "周" },
+  { key = "month", text = "按月", head = "月份", unit = "月" },
+}
+local PERIOD_HEAD = {}
+for _, t in ipairs(PERIOD_TABS) do
+  PERIOD_HEAD[t.key] = t.head
+end
+
+-- ---------------------------------------------------------------------------
+-- 小工具
+-- ---------------------------------------------------------------------------
+
+local function Panel(name, parent, width, height)
+  local frame, ok, created
+  ok, created = pcall(CreateFrame, "Frame", name, parent or UIParent, "BackdropTemplate")
+  if ok then
+    frame = created
+  else
+    frame = CreateFrame("Frame", name, parent or UIParent)
+  end
+  frame:SetSize(width, height)
+  frame:SetFrameStrata("DIALOG")
+  frame:SetClampedToScreen(true)
+  local hasBackdrop = false
+  if frame.SetBackdrop then
+    hasBackdrop = pcall(frame.SetBackdrop, frame, {
+      bgFile = "Interface\\Buttons\\WHITE8x8",
+      edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+      tile = false,
+      edgeSize = 12,
+      insets = { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    if hasBackdrop then
+      pcall(frame.SetBackdropColor, frame, C.bg[1], C.bg[2], C.bg[3], C.bg[4])
+      pcall(frame.SetBackdropBorderColor, frame, C.border[1], C.border[2], C.border[3], C.border[4])
+    end
+  end
+  if not hasBackdrop then
+    local bg = frame:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(frame)
+    bg:SetColorTexture(C.bg[1], C.bg[2], C.bg[3], C.bg[4])
+  end
+  frame:Hide()
+  return frame
+end
+
+local function Text(parent, size, justifyH)
+  local fs = parent:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  local font, _, flags = GameFontHighlight:GetFont()
+  fs:SetFont(font, size or FS_BODY, flags)
+  fs.justify = justifyH
+  if justifyH then
+    fs:SetJustifyH(justifyH)
+  else
+    fs:SetJustifyH("LEFT")
+  end
+  pcall(fs.SetWordWrap, fs, false)
+  return fs
+end
+
+-- 一个汉字大约一个字宽，字母数字大约半个多：这么宽的地方放得下几个字
+local function FitChars(width, size)
+  return math.max(2, math.floor(width / ((size or FS_BODY) * 0.55)))
+end
+
+-- 在窗口左上角坐标系里放一段文字（y 从顶部往下算）。放不下就在省略号处截断
+local function AddText(parent, text, x, y, width, height, size, justifyH)
+  local fs = Text(parent, size, justifyH)
+  fs:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
+  fs:SetWidth(width)
+  fs:SetHeight(height)
+  fs:SetText(DS.Cut(text, FitChars(width, size)))
+  return fs
+end
+
+-- 换一行字（按这一行的宽度截好）
+local function SetText(fs, text)
+  fs:SetText(DS.Cut(text, FitChars(fs:GetWidth(), select(2, fs:GetFont()))))
+end
+
+-- 一块单色的底，铺满 parent。用来做分区底色、斑马纹、按钮的底
+local function Shade(parent, r, g, b, a)
+  local t = parent:CreateTexture(nil, "BACKGROUND")
+  t:SetAllPoints(parent)
+  t:SetColorTexture(r, g, b, a)
+  return t
+end
+
+-- 一块单色的底，比 parent 四边各缩进 inset
+local function ShadeInset(parent, inset, r, g, b, a)
+  local t = parent:CreateTexture(nil, "BACKGROUND")
+  t:SetPoint("TOPLEFT", parent, "TOPLEFT", inset, -inset)
+  t:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -inset, inset)
+  t:SetColorTexture(r, g, b, a)
+  return t
+end
+
+-- 细横线（支持自定义颜色）
+local function Rule(parent, x, y, width, r, g, b, a)
+  local t = parent:CreateTexture(nil, "BORDER")
+  t:SetColorTexture(r or C.border[1], g or C.border[2], b or C.border[3], a or 0.45)
+  t:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
+  t:SetSize(width, 1)
+  return t
+end
+
+-- 给一个区域画 1px 精致细边框（返回 4 条边，方便按透明度或悬停改色）
+local function ThinBorder(parent, r, g, b, a)
+  r, g, b, a = r or C.border[1], g or C.border[2], b or C.border[3], a or 0.5
+  local edges = {}
+  local top = parent:CreateTexture(nil, "BORDER")
+  top:SetColorTexture(r, g, b, a)
+  top:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
+  top:SetPoint("TOPRIGHT", parent, "TOPRIGHT", 0, 0)
+  top:SetHeight(1)
+  edges[1] = top
+
+  local bot = parent:CreateTexture(nil, "BORDER")
+  bot:SetColorTexture(r, g, b, a)
+  bot:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", 0, 0)
+  bot:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", 0, 0)
+  bot:SetHeight(1)
+  edges[2] = bot
+
+  local left = parent:CreateTexture(nil, "BORDER")
+  left:SetColorTexture(r, g, b, a)
+  left:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
+  left:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", 0, 0)
+  left:SetWidth(1)
+  edges[3] = left
+
+  local right = parent:CreateTexture(nil, "BORDER")
+  right:SetColorTexture(r, g, b, a)
+  right:SetPoint("TOPRIGHT", parent, "TOPRIGHT", 0, 0)
+  right:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", 0, 0)
+  right:SetWidth(1)
+  edges[4] = right
+
+  return edges
+end
+
+local function SetBorderColor(edges, r, g, b, a)
+  if not edges then return end
+  for i = 1, #edges do
+    edges[i]:SetColorTexture(r, g, b, a)
+  end
+end
+
+-- 页签按钮：选中的那个用金色字 + 暖金底 + 底部 2px 鎏金高亮线，没选中的用白字暗底
+local function SetTabButton(b, active)
+  b.active = active
+  b:SetText((active and C.gold or C.white) .. b.plain .. "|r")
+  if b.bg then
+    if active then
+      b.bg:SetColorTexture(0.18, 0.15, 0.10, 0.96)
+    else
+      b.bg:SetColorTexture(0.10, 0.12, 0.18, 0.92)
+    end
+  end
+  if b.edges then
+    if active then
+      SetBorderColor(b.edges, 0.85, 0.70, 0.25, 0.85)
+    else
+      SetBorderColor(b.edges, 0.26, 0.31, 0.42, 0.60)
+    end
+  end
+  if b.accentBar then
+    if active then
+      b.accentBar:Show()
+    else
+      b.accentBar:Hide()
+    end
+  end
+end
+
+local function CoinText(copper)
+  if (tonumber(copper) or 0) < 0 then
+    return C.red .. DS.Money(copper, true) .. "|r"
+  end
+  return C.green .. DS.Money(copper, true) .. "|r"
+end
+
+-- 去掉颜色码
+local function Strip(text)
+  local plain = tostring(text or ""):gsub("|c%x%x%x%x%x%x%x%x", "")
+  plain = plain:gsub("|r", "")
+  return plain
+end
+
+-- 现代黑金极简按钮（替代暴雪原生暗红方块，带 1px 细边框与悬停鎏金高光）
+local function Button(parent, text, width, height, onClick)
+  local b = CreateFrame("Button", nil, parent)
+  b:SetSize(width, height)
+  b.plain = Strip(text)
+  b.bg = ShadeInset(b, 1, 0.10, 0.12, 0.18, 0.92)
+  b.edges = ThinBorder(b, 0.28, 0.34, 0.45, 0.65)
+  local fs = Text(b, FS_BTN, "CENTER")
+  fs:SetPoint("CENTER", 0, 0)
+  b.label = fs
+  if type(b.SetFontString) == "function" then
+    pcall(b.SetFontString, b, fs)
+  end
+  local origSetText = b.SetText
+  b.SetText = function(self, t)
+    local cut = DS.Cut(t, FitChars(width - 12, FS_BTN))
+    if origSetText then
+      pcall(origSetText, self, cut)
+    end
+    fs:SetText(cut)
+  end
+  b.onHover = function(self, enter)
+    if self.active then
+      return
+    end
+    if enter then
+      self.bg:SetColorTexture(0.16, 0.19, 0.27, 0.96)
+      SetBorderColor(self.edges, 0.85, 0.72, 0.32, 0.85)
+    else
+      self.bg:SetColorTexture(0.10, 0.12, 0.18, 0.92)
+      SetBorderColor(self.edges, 0.28, 0.34, 0.45, 0.65)
+    end
+  end
+  b:SetScript("OnEnter", function(self) self:onHover(true) end)
+  b:SetScript("OnLeave", function(self) self:onHover(false) end)
+  b:SetText(text)
+  b:SetScript("OnClick", DS.Try("按钮", onClick))
+  return b
+end
+
+-- 页签按钮的辅助在上面已统一定义（含底部 2px 鎏金高亮线）
+
+-- 悬停一个副本的爆本计时时的提示：每一次是几点进的本，最后一行是规则。
+-- 主窗口的爆本计时和常驻面板的冷却列表用的是同一个
+local function EntryTips(status, settings)
+  local tips = {}
+  for _, e in ipairs(DS.data.entries[status.group] or {}) do
+    local name = (type(e.name) == "string" and e.name ~= "") and (" " .. e.name) or ""
+    tips[#tips + 1] = string.format("%s 进的%s", date("%m-%d %H:%M", e.at), name)
+  end
+  tips[#tips + 1] = string.format("规则：%d 分钟内最多进 %d 次", settings.window, settings.limit)
+  return tips
+end
+
+-- 控件的 tip 是一个字符串数组，一行一项
+local function ShowTip(self)
+  if not GameTooltip or not self.tip or #self.tip == 0 then
+    return
+  end
+  GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+  GameTooltip:ClearLines()
+  for i = 1, #self.tip do
+    GameTooltip:AddLine(self.tip[i], 0.9, 0.9, 0.9, true)
+  end
+  GameTooltip:Show()
+end
+
+local function HideTip()
+  if GameTooltip then
+    GameTooltip:Hide()
+  end
+end
+
+-- 给按钮挂悬停提示（放在 ShowTip / HideTip 定义之后）
+local function AttachTip(btn, tipOrFn)
+  btn:SetScript("OnEnter", DS.Try("按钮提示", function(self)
+    if self.onHover then self:onHover(true) end
+    self.tip = type(tipOrFn) == "function" and tipOrFn() or tipOrFn
+    ShowTip(self)
+  end))
+  btn:SetScript("OnLeave", DS.Try("按钮提示", function(self)
+    if self.onHover then self:onHover(false) end
+    HideTip()
+  end))
+end
+
+-- 可以拖着走，松手时把位置记进设置。lockKey 指定时，该设置为 true 则禁止拖拽防误触
+local function MakeDraggable(frame, where, lockKey)
+  frame:SetMovable(true)
+  frame:EnableMouse(true)
+  frame:RegisterForDrag("LeftButton")
+  local function FinishMove(self)
+    if not self.isMoving then
+      return
+    end
+    self.isMoving = nil
+    self:StopMovingOrSizing()
+    local _, _, to, x, y = self:GetPoint(1)
+    if to and type(x) == "number" then
+      DS.db.settings[where] = { to = to, x = x, y = y }
+    end
+    -- 过一会儿再清掉“拖过”的标记：松开鼠标时紧接着的那次点击不算点
+    if C_Timer and C_Timer.After then
+      C_Timer.After(0.2, function()
+        self.moved = nil
+      end)
+    else
+      self.moved = nil
+    end
+  end
+  frame.finishMove = FinishMove
+  frame:SetScript("OnDragStart", function(self)
+    if lockKey and DS.db and DS.db.settings[lockKey] then
+      return
+    end
+    self.isMoving = true
+    self.moved = true
+    HideTip()
+    self:StartMoving()
+  end)
+  frame:SetScript("OnDragStop", FinishMove)
+  frame:SetScript("OnMouseUp", FinishMove)
+  frame:SetScript("OnHide", FinishMove)
+end
+
+local function RestorePos(frame, where, fallbackTo, fallbackX, fallbackY)
+  local saved = DS.db.settings[where]
+  if type(saved) == "table" and saved.to and type(saved.x) == "number" and type(saved.y) == "number" then
+    frame:SetPoint(saved.to, UIParent, saved.to, saved.x, saved.y)
+  else
+    frame:SetPoint(fallbackTo, UIParent, fallbackTo, fallbackX, fallbackY)
+  end
+end
+
+
+-- ---------------------------------------------------------------------------
+-- 常驻面板：一张小报表
+-- ---------------------------------------------------------------------------
+
+-- 常驻面板。它要小，不挡画面。是一张小报表，项目名靠左、数值靠右，样子照 KiwiFarm 的面板：
+--   第 1 行（绿色）  副本统计:                  今天      右边是时段名，或者正在打的副本
+--   第 2 行  用时:                         01:33:16    “本次”那一组时写“本次:”（红的）或“上次:”
+--   第 3 行  首领数:                             0
+--   第 4 行  金币:                        5g 95s 10c    拾到的钱
+--   第 5 行  等价物:                     20g 73s 42c    拾到的东西折算的钱
+--   第 6 行  高价值掉落:                 1 件 120.5金    一件估价超过 50 金的掉落；这一组里一件也没有时整行不出现
+--   第 7 行  金币/小时:                  17g 16s 70c    不满一分钟先不算；太短的趟（不到 3 分钟）不折算
+--   第 8 行  总金币:                     26g 68s 52c    金币 + 任务金币 + 等价物，就是预估收益
+--   再往下，最近进过的副本一个一行（副本计时），右边写“说明 + 倒计时”：
+--   第 9 行  厄运之槌                 00:29:48 后重置    白的：还有这么久自动重置
+--   第 10 行 血色修道院                       已重置    绿的：已经重置了，可以去打了（超过 4 个时最后一行是“还有 N 个副本”）
+--   进满了（爆本了）的副本是红的，写“00:10:00 后可进”
+-- “任务金币”“获取物品”两行默认不显示。哪几行显示，在右键菜单“设置 → 显示信息”里选。
+-- 右键菜单“统计”里能换成：本次、今天（默认）、本周、本月、这个副本、合计。面板的高度随行数变。
+-- 左键点面板打开主窗口，右键点面板出菜单
+local HUD_ROWS = 18 -- 行数：最多 14 行数字，加最多 4 行副本计时
+local MAX_LOCK = 4 -- 面板上最多列几个在爆本计时里的副本
+local HUD_FS = 13 -- 默认字号
+local HUD_PAD = 4 -- 上下留白
+local HUD_EDGE = 8 -- 左右留白
+
+-- 面板的大小跟着字号变：字大一点，行就高一点，面板也宽一点
+local function HudMetrics(font)
+  font = tonumber(font) or HUD_FS
+  return {
+    font = font,
+    row = font + 2,
+    w = 222 + (font - HUD_FS) * 12,
+    -- 项目名那一列：最长的是“金币/小时:”（四个汉字加两个符号）
+    labelW = math.ceil(font * 6.5),
+    -- 标题行左边只有“副本统计:”（四个汉字一个冒号），右边要写副本名，可能很长（“血色修道院：图书馆”有 9 个字）。
+    -- 所以这一行的项目名只留它自己要的宽度，多出来的都给副本名
+    titleW = math.ceil(font * 4.56) + 10,
+  }
+end
+
+-- 面板用的颜色
+local KC = {
+  title = "|cff33ff33", -- 标题行：绿
+  label = "|cffffffff", -- 项目名：白
+  timer = "|cffff0000", -- 本次：红
+  reset = "|cff33ff33", -- 重置：绿
+  gold = "|cffffd100", -- 金
+  silver = "|cffc7c7c7", -- 银
+  copper = "|cffefa25a", -- 铜
+  zero = "|cff9a9a9a", -- 值是 0 的时候：灰一点，让不是 0 的那几行显眼
+}
+
+-- 报表的行，从上到下。key 用在设置里（不显示哪一行）
+local HUD_LINES = {
+  -- 第二个是菜单“显示信息”里这一项叫什么。“副本计时”不和菜单里的“重置”重名
+  { "title", "标题" }, { "time", "本次用时" }, { "locks", "副本计时" }, { "bosses", "首领数" }, { "items", "获取物品" },
+  { "coin", "直接金币" }, { "quest", "任务金币" }, { "vendor", "卖店/修装" }, { "real", "今日收入" },
+  { "expense", "今日花费" }, { "hour", "每小时" }, { "bag", "背包净变" }, { "loot", "拾取参考" }, { "valuables", "高价值掉落" },
+}
+
+-- 钱写成“0g 0s 0c”，字母带颜色（和参考的面板一样）；是 0 的时候整体是灰的，让不是 0 的那几行显眼。
+-- 负数（花出去的比捡到的多）是红的，前面带负号
+local function MoneyText(copper)
+  copper = math.floor((tonumber(copper) or 0) + 0.5)
+  if copper == 0 then
+    return KC.zero .. "0g 0s 0c|r"
+  end
+  local sign, color = "", ""
+  if copper < 0 then
+    sign, color, copper = "-", KC.timer, -copper
+  end
+  local g, sl, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+  -- 字母后面的 |r 会把颜色还原成白的，所以负数在每一段前面重新上一次红色
+  return string.format("%s%s%d%sg|r%s %d%ss|r%s %d%sc|r%s", color, sign, g, KC.gold, color, sl, KC.silver, color, c, KC.copper,
+    color ~= "" and "|r" or "")
+end
+
+-- 面板上的计时都写成“时:分:秒”，小时不够两位补零（00:07:13），和参考的面板一样
+local function HudClock(secs)
+  secs = math.max(0, math.floor(tonumber(secs) or 0))
+  return string.format("%02d:%02d:%02d", math.floor(secs / 3600), math.floor(secs / 60) % 60, secs % 60)
+end
+
+-- 面板的三种显示方式，和它们在菜单里的叫法（最下面已经有一项“隐藏”，这里就不重名）
+local HUD_NAMES = { instance = "副本内", always = "常驻", off = "不显示" }
+
+-- 战斗中：WoW 不允许插件在这时候改界面的大小和位置。离线测试的环境里没有这个函数，那就当作不在战斗中
+local function InCombat()
+  local ok, locked = pcall(InCombatLockdown)
+  return ok and locked == true
+end
+
+-- 按字号排一遍：面板的宽、每一行两列的位置和大小。项目名靠左，数值靠右，中间不重叠。
+-- 标题行的两列和别的行不一样（见 HudMetrics）
+local function LayoutHud()
+  local m = HudMetrics(DS.db.settings.hudFont)
+  hud.metrics = m
+  hud:SetWidth(m.w)
+  local font, _, flags = GameFontHighlight:GetFont()
+  for i = 1, HUD_ROWS do
+    local y = HUD_PAD + (i - 1) * m.row
+    local label, value = hud.label[i], hud.value[i]
+    local labelW = i == 1 and m.titleW or m.labelW
+    local vx = HUD_EDGE + labelW
+    label:ClearAllPoints()
+    label:SetPoint("TOPLEFT", hud, "TOPLEFT", HUD_EDGE, -y)
+    label:SetSize(labelW, m.row)
+    value:ClearAllPoints()
+    value:SetPoint("TOPLEFT", hud, "TOPLEFT", vx, -y)
+    value:SetSize(m.w - vx - HUD_EDGE, m.row)
+    label:SetFont(font, m.font, flags)
+    value:SetFont(font, m.font, flags)
+  end
+end
+
+local function ApplyHudAlpha(hover)
+  if not hud or not DS.db then
+    return
+  end
+  local a = tonumber(DS.db.settings.hudAlpha)
+  if a == nil then
+    a = 0.82
+  end
+  if hud.SetBackdropColor and hud.hasBackdrop then
+    pcall(hud.SetBackdropColor, hud, 0.06, 0.07, 0.10, a)
+  elseif hud.bgTex then
+    hud.bgTex:SetColorTexture(0.06, 0.07, 0.10, a)
+  end
+  if hud.edges then
+    if a <= 0.01 and not hover then
+      SetBorderColor(hud.edges, 0, 0, 0, 0) -- 0% 无底色时隐藏边框，保持纯文字透明风
+    elseif hover then
+      SetBorderColor(hud.edges, C.accent[1], C.accent[2], C.accent[3], 0.75) -- 悬停时鎏金微亮
+    else
+      SetBorderColor(hud.edges, C.border[1], C.border[2], C.border[3], math.min(0.55, a * 0.7))
+    end
+  end
+  if hud.titleRule then
+    hud.titleRule:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], a <= 0.01 and 0 or 0.35)
+  end
+end
+
+-- 常驻面板悬停速览：不用打开主窗口就能看今日收支构成和最近 3 笔花费
+local function HudHoverLines()
+  local now = time()
+  local bag = DS.BagLedger("today", now)
+  local lines = { C.gold .. "今日收支速览|r" }
+  lines[#lines + 1] = string.format("今日收入：%s%s|r   今日花费：%s%s|r",
+    C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0))
+  lines[#lines + 1] = string.format("今日净余：%s", CoinText(bag.net or 0))
+  local parts = {}
+  if (bag.loot or 0) > 0 then parts[#parts + 1] = "拾取 " .. DS.Money(bag.loot) end
+  if (bag.quest or 0) > 0 then parts[#parts + 1] = "任务 " .. DS.Money(bag.quest) end
+  if (bag.vendor or 0) > 0 then parts[#parts + 1] = "卖店 " .. DS.Money(bag.vendor) end
+  if (bag.mail or 0) > 0 then parts[#parts + 1] = "邮件/AH " .. DS.Money(bag.mail) end
+  if #parts > 0 then
+    lines[#lines + 1] = C.grey .. "收入来源：" .. table.concat(parts, "，") .. "|r"
+  end
+  local exList = DS.data and DS.data.expenses or {}
+  if #exList > 0 then
+    lines[#lines + 1] = C.header .. "最近花费：|r"
+    local shown = 0
+    for i = #exList, 1, -1 do
+      local ex = exList[i]
+      lines[#lines + 1] = string.format("  %s  %s  %s-%s|r", date("%H:%M", ex.at), DS.ResolveItemText(ex.detail or (DS.EXPENSE_LABEL[ex.kind] or "花费")), C.red, DS.Money(ex.amount or 0))
+      shown = shown + 1
+      if shown >= 3 then
+        break
+      end
+    end
+  end
+  lines[#lines + 1] = C.dim .. "左键打开主窗口  ·  右键菜单" .. (DS.db.settings.hudLocked and "（已锁定）" or "  ·  可拖动") .. "|r"
+  return lines
+end
+
+local function EnsureHud()
+  if hud or not DS.db then
+    return
+  end
+  -- 不用 Panel()：它会画一圈边框，这块面板只要一层半透明的深色底
+  local ok, created = pcall(CreateFrame, "Frame", "CHGoldStatsHUD", UIParent, "BackdropTemplate")
+  hud = ok and created or CreateFrame("Frame", "CHGoldStatsHUD", UIParent)
+  hud:SetFrameStrata("DIALOG")
+  hud:SetClampedToScreen(true)
+  local backdrop = false
+  if hud.SetBackdrop then
+    backdrop = pcall(hud.SetBackdrop, hud, { bgFile = "Interface\\Buttons\\WHITE8x8", tile = false })
+    if backdrop then
+      hud.hasBackdrop = true
+    end
+  end
+  if not backdrop then
+    local bg = hud:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(hud)
+    hud.bgTex = bg
+  end
+  hud.edges = ThinBorder(hud, C.border[1], C.border[2], C.border[3], 0.5)
+  hud.titleRule = hud:CreateTexture(nil, "BORDER")
+  hud.titleRule:SetHeight(1)
+  hud.titleRule:Hide()
+  ApplyHudAlpha()
+  hud.label, hud.value = {}, {}
+  for i = 1, HUD_ROWS do
+    hud.label[i] = Text(hud, HUD_FS)
+    hud.label[i]:SetJustifyH("LEFT") -- 显式左对齐，避免客户端默认居中
+    hud.value[i] = Text(hud, HUD_FS, "RIGHT")
+  end
+  -- 先按最大的高度建出来，刷新的时候再按实际的行数收
+  hud:SetHeight(HUD_ROWS * (HUD_FS + 2) + 2 * HUD_PAD)
+  RestorePos(hud, "hudPos", "BOTTOM", 0, 250)
+  LayoutHud()
+  MakeDraggable(hud, "hudPos", "hudLocked")
+  -- 左键点一下：打开主窗口。右键：菜单；悬停显示今日收支速览并点亮微边框
+  hud:SetScript("OnMouseUp", DS.Try("小面板", function(self, button)
+    if self.finishMove then
+      self:finishMove()
+    end
+    if button == "RightButton" then
+      UI.ShowHudMenu()
+    elseif button == "LeftButton" and not self.moved then
+      UI.Toggle()
+    end
+  end))
+  hud:SetScript("OnEnter", DS.Try("小面板提示", function(self)
+    ApplyHudAlpha(true)
+    self.tip = HudHoverLines()
+    ShowTip(self)
+  end))
+  hud:SetScript("OnLeave", DS.Try("小面板提示", function()
+    ApplyHudAlpha(false)
+    HideTip()
+  end))
+  hud:Hide()
+end
+
+-- 小地图快捷按钮（带原生圆形金边与高光，无 Minimap 的离线环境自动跳过）
+local function PlaceMinimapBtn()
+  if not minimapBtn or not Minimap then
+    return
+  end
+  local angle = math.rad(tonumber(DS.db and DS.db.settings.minimapAngle) or 220)
+  local r = (Minimap:GetWidth() or 140) / 2 + 8
+  minimapBtn:ClearAllPoints()
+  minimapBtn:SetPoint("CENTER", Minimap, "CENTER", math.cos(angle) * r, math.sin(angle) * r)
+end
+
+local function EnsureMinimapBtn()
+  if minimapBtn or not Minimap or not DS.db then
+    return
+  end
+  local b = CreateFrame("Button", "CHGoldStatsMinimapButton", Minimap)
+  b:SetSize(31, 31)
+  b:SetFrameStrata("MEDIUM")
+  b:SetFrameLevel(8)
+  b:EnableMouse(true)
+  if b.RegisterForClicks then
+    b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  end
+  b:RegisterForDrag("LeftButton")
+  if b.SetHighlightTexture then
+    pcall(b.SetHighlightTexture, b, "Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+  end
+  local bg = b:CreateTexture(nil, "BACKGROUND")
+  bg:SetSize(20, 20)
+  bg:SetPoint("CENTER", 0, 0)
+  if bg.SetTexture then
+    pcall(bg.SetTexture, bg, "Interface\\AddOns\\CHGoldStats\\icon")
+    if bg.SetTexCoord then
+      pcall(bg.SetTexCoord, bg, 0.08, 0.92, 0.08, 0.92)
+    end
+  else
+    bg:SetColorTexture(0.08, 0.09, 0.14, 0.92)
+  end
+  local ring = b:CreateTexture(nil, "OVERLAY")
+  ring:SetSize(53, 53)
+  ring:SetPoint("TOPLEFT", 0, 0)
+  if ring.SetTexture then
+    pcall(ring.SetTexture, ring, "Interface\\Minimap\\MiniMap-TrackingBorder")
+  end
+  b:SetScript("OnDragStart", function(self)
+    self.dragging = true
+    self:SetScript("OnUpdate", function()
+      if not GetCursorPosition or not Minimap.GetCenter then
+        return
+      end
+      local cx, cy = Minimap:GetCenter()
+      local scale = Minimap:GetEffectiveScale() or 1
+      local mx, my = GetCursorPosition()
+      local deg = math.deg(math.atan2(my / scale - cy, mx / scale - cx))
+      DS.db.settings.minimapAngle = deg
+      PlaceMinimapBtn()
+    end)
+  end)
+  local function StopMinimapDrag(self)
+    self:SetScript("OnUpdate", nil)
+    if C_Timer and C_Timer.After then
+      C_Timer.After(0.15, function()
+        self.dragging = nil
+      end)
+    else
+      self.dragging = nil
+    end
+  end
+  b:SetScript("OnDragStop", StopMinimapDrag)
+  b:SetScript("OnMouseUp", StopMinimapDrag)
+  b:SetScript("OnHide", StopMinimapDrag)
+  b:SetScript("OnClick", DS.Try("小地图按钮", function(self, button)
+    if self.dragging then
+      return
+    end
+    if button == "RightButton" then
+      DS.db.settings.hud = DS.db.settings.hud == "off" and "always" or "off"
+      DS.db.settings.hudSet = true
+      DS.Refresh()
+    else
+      UI.Toggle()
+    end
+  end))
+  b:SetScript("OnEnter", DS.Try("小地图提示", function(self)
+    local bag = DS.BagLedger("today")
+    self.tip = {
+      C.gold .. "CH 收支账本 [/chgs]|r",
+      string.format("今日收入 %s%s|r  ·  今日花费 %s%s|r", C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0)),
+      C.dim .. "左键开关主窗口  ·  右键显示/隐藏面板  ·  拖动改位置|r",
+    }
+    ShowTip(self)
+  end))
+  b:SetScript("OnLeave", DS.Try("小地图提示", HideTip))
+  minimapBtn = b
+  PlaceMinimapBtn()
+end
+
+local function UpdateMinimapBtn()
+  EnsureMinimapBtn()
+  if not minimapBtn or not DS.db then
+    return
+  end
+  if DS.db.settings.minimapBtn == false then
+    minimapBtn:Hide()
+  else
+    minimapBtn:Show()
+  end
+end
+
+
+-- 面板的高度会随行数变。面板默认锚在屏幕底边，所以长高、变矮时都是上边在动，下边留在原地。
+-- 玩家把它拖到了靠上或者居中的位置时就不一样了：那时候锚点是从上边算的，长高会把下边往下推。
+-- 所以改成锚到下边：先把现在的左边缘和下边缘量出来，再换锚点、改高度，最后按量出来的数放回去。
+-- 战斗中不改（游戏的限制）；脱战的时候会补上
+local function ResizeHud(height)
+  if hud:GetHeight() == height then
+    return
+  end
+  if InCombat() then
+    return
+  end
+  local point = hud:GetPoint(1)
+  if point == "BOTTOM" or point == "BOTTOMLEFT" or point == "BOTTOMRIGHT" then
+    hud:SetHeight(height)
+    return
+  end
+  local left, bottom, width = hud:GetLeft(), hud:GetBottom(), hud:GetWidth()
+  if not left or not bottom then
+    hud:SetHeight(height)
+    return
+  end
+  hud:ClearAllPoints()
+  local centerX = left + width / 2 - UIParent:GetWidth() / 2
+  hud:SetPoint("BOTTOM", UIParent, "BOTTOM", centerX, bottom)
+  hud:SetHeight(height)
+  DS.db.settings.hudPos = { to = "BOTTOM", x = centerX, y = bottom }
+end
+
+-- 面板显示的是哪一组数字：本次、今天、这个副本、合计
+function UI.HudScope()
+  local key = DS.db.settings.hudScope
+  for _, k in ipairs(DS.SCOPE_ORDER) do
+    if k == key then
+      return k
+    end
+  end
+  return "run"
+end
+
+-- 这一行显示不显示（设置里可以关掉某几行；标题行总是显示）
+local function LineShown(key)
+  if key == "title" then
+    return true
+  end
+  local hidden = DS.db.settings.hudHidden
+  if not hidden then
+    return true
+  end
+  if key == "real" and hidden.total then
+    return false
+  end
+  return not hidden[key]
+end
+
+-- 参考价用淡灰色显示，避免和真实金币混淆
+local function RefMoneyText(copper)
+  copper = math.floor((tonumber(copper) or 0) + 0.5)
+  if copper == 0 then
+    return KC.zero .. "0g 0s 0c|r"
+  end
+  local g, sl, c = math.floor(math.abs(copper) / 10000), math.floor(math.abs(copper) / 100) % 100, math.abs(copper) % 100
+  local sign = copper < 0 and "-" or ""
+  return string.format("%s%s%dg %ds %dc|r", KC.zero, sign, g, sl, c)
+end
+
+-- 报表每一行的内容：项目名（带颜色）、值（带颜色）。没有内容的行是 nil
+local function HudCells(scope, run, now)
+  local t = DS.Totals(scope, now)
+  local runs = DS.data.runs or {}
+  local last = runs[#runs]
+  -- 标题右边写哪个副本：正在打的；没在打就看最后一次打完的
+  local dungeon = run and DS.RunTitle(run) or (last and DS.RunTitle(last)) or nil
+  local titleRight = dungeon or "还没打过副本"
+  -- 今天、本周、本月、合计说的不是一个副本：标题右边写时段（每个副本一行的“副本计时”照样有，它说的是最近进过的副本）
+  local periodName = DS.SCOPE_LABEL[scope]
+  if scope ~= "run" and scope ~= "dungeon" and periodName then
+    titleRight = periodName
+  end
+  local function label(text)
+    return KC.label .. text .. ":|r"
+  end
+  local function refLabel(text)
+    return KC.zero .. text .. ":|r"
+  end
+  local function plain(n)
+    return (n > 0 and KC.label or KC.zero) .. tostring(n) .. "|r"
+  end
+  -- “本次”那一行：正在计时的时候是红的；没在计时的时候说的是上一次打完的那一趟，写“上次”
+  local timeName = "用时"
+  if scope == "run" then
+    timeName = run and "本次" or "上次"
+  end
+  -- 收支统计随右键菜单“统计”时段联动：today/run/dungeon 看今日，week 看本周，month 看本月，all 看累计
+  local bagScope = (scope == "today" or scope == "week" or scope == "month" or scope == "all") and scope or "today"
+  local scopePrefix = bagScope == "week" and "本周" or (bagScope == "month" and "本月" or (bagScope == "all" and "累计" or "今日"))
+  local bag = DS.BagLedger(bagScope, now)
+  local scopeIncome = bag.hasData and (bag.income or 0) or math.max(0, t.real)
+  local scopeExpense = bag.hasData and (bag.expense or 0) or 0
+  local bagCell = { label("背包净变"), MoneyText(bag.hasData and bag.net or 0) }
+  -- 高价值掉落：这一组里一件也没有时整行不出现，面板上不多出一行 0
+  local valuableN, valuableTotal = DS.ValuableTotal(scope, now)
+  local vendorNet = (bag.vendor or 0) + (bag.repair or 0)
+  local cells = {
+    title = { KC.title .. "CH账本:|r", KC.title .. titleRight .. "|r" },
+    time = { label(timeName), (run and scope == "run") and (KC.timer .. HudClock(t.secs) .. "|r") or (KC.label .. HudClock(t.secs) .. "|r") },
+    bosses = { label("首领数"), plain(t.bosses) },
+    items = { label("获取物品"), plain(t.items) },
+    coin = { label("直接金币"), MoneyText(t.coin) },
+    quest = { label("任务金币"), MoneyText(t.quest) },
+    vendor = { label("卖店/修装"), MoneyText(vendorNet) },
+    real = { label(scopePrefix .. "收入"), MoneyText(scopeIncome) },
+    expense = { label(scopePrefix .. "花费"), scopeExpense > 0 and MoneyText(-scopeExpense) or MoneyText(0) },
+    -- 不足一分钟不算每小时：刚进本那几十秒，按比例换算出来的数会大得离谱
+    hour = t.secs >= 60 and { label("每小时"), MoneyText(t.perHour) } or nil,
+    bag = bagCell,
+    loot = { refLabel("拾取参考"), RefMoneyText(t.loot) },
+    valuables = valuableN > 0 and { refLabel("高价值掉落"), KC.gold .. string.format("%d 件 %s", valuableN, DS.Gold(valuableTotal)) .. "|r" } or nil,
+  }
+  -- 还什么都没有（没在打、一条记录也没有）：除标题外都先不显示，面板只留一行
+  if not run and not last then
+    for key in pairs(cells) do
+      if key ~= "title" then
+        cells[key] = nil
+      end
+    end
+  end
+  return cells
+end
+
+-- 最近这段时间进过的副本，每个一行：名字 | 这个副本现在怎么样。最快能再进的排前面。
+--   红的   “00:10:00 后可进”   进满了（爆本了），还要等多久才能再进
+--   白的   “00:29:48 后重置”   还有多久自动重置（从这一轮的第一次进本算起，默认 30 分钟）
+--   绿的“已重置” 副本已经重置了，可以去打了（服务器说过“已重置”，或者时间早过了）
+-- 最多列 MAX_LOCK 个，多出来的并在最后一行
+local function LockRows(now)
+  local rows = {}
+  local list = DS.LockList(true) or {} -- 这个窗口里进过的副本
+  local m = hud and hud.metrics or HudMetrics(HUD_FS)
+  for i, st in ipairs(list) do
+    if i == MAX_LOCK and #list > MAX_LOCK then
+      rows[#rows + 1] = { KC.label .. "还有|r", KC.label .. string.format("%d 个副本|r", #list - MAX_LOCK + 1) }
+      break
+    end
+    -- 右边写“说明 + 倒计时”：不用记颜色是什么意思
+    local value
+    if st.blocked and st.nextAt then
+      value = KC.timer .. HudClock(st.nextAt - now) .. " 后可进|r" -- 红的：进满了，还要等多久才能再进
+    elseif st.resetLeft and st.resetLeft > 0 then
+      value = KC.label .. HudClock(st.resetLeft) .. " 后重置|r" -- 白的：还有多久自动重置
+    else
+      value = KC.reset .. "已重置|r"
+    end
+    -- 名字不带冒号（6 个字的名字带冒号就放不进项目名那一列了），按那一列的宽度截断，免得压到右边的时间上
+    rows[#rows + 1] = { KC.label .. DS.Cut(st.group, m.labelW / m.font) .. "|r", value }
+  end
+  return rows
+end
+
+-- ---------------------------------------------------------------------------
+-- 面板的右键菜单
+-- ---------------------------------------------------------------------------
+
+-- 点了以后菜单怎么收：Refresh = 刷新菜单但不关（勾选项、单选项用），CloseAll = 关掉
+local function KeepOpen()
+  return MenuResponse.Refresh
+end
+
+-- 菜单项点了以后要“干活”的（开始、结束、打开窗口、重置、隐藏……）：不在点击函数里直接做，
+-- 挪到下一帧再做。点菜单项时，插件的代码是在暴雪菜单的点击过程里被执行的，在这种环境里做的事
+-- 游戏有时会判违规（“已被禁用”那个弹窗，v0.5 点“开始”“结束”时就弹过）。挪到计时器里做，
+-- 就和每秒刷新、事件处理是同一种环境，那边从来没弹过。
+-- 勾选项、单选项不挪：它们只是改个设置，而且菜单要马上按新设置重画
+local function Later(fn)
+  C_Timer.After(0, DS.Try("菜单", fn))
+end
+
+-- 设置 → 显示信息：报表的每一行一个开关（标题行总是显示）
+local function FillShowLines(menu)
+  for i = 2, #HUD_LINES do
+    local key, name = HUD_LINES[i][1], HUD_LINES[i][2]
+    menu:CreateCheckbox(name, function()
+      return LineShown(key)
+    end, function()
+      local hidden = DS.db.settings.hudHidden
+      if key == "real" then
+        hidden.total = nil
+      end
+      hidden[key] = not hidden[key] or nil
+      DS.db.settings.hudHiddenSet = true -- 记住玩家自己的显示选择，重载和升级都不再覆盖
+      DS.Refresh()
+      return KeepOpen()
+    end)
+  end
+end
+
+-- 设置 → 通知
+local function FillNotice(menu)
+  menu:CreateCheckbox("打完后在聊天栏报结果", function()
+    return DS.db.settings.announce == true
+  end, function()
+    DS.db.settings.announce = not DS.db.settings.announce
+    return KeepOpen()
+  end)
+  menu:CreateCheckbox("爆本解除时播放提示音", function()
+    return DS.db.settings.soundAlert ~= false
+  end, function()
+    DS.db.settings.soundAlert = DS.db.settings.soundAlert == false and true or false
+    return KeepOpen()
+  end)
+end
+
+-- 设置 → 外观：面板什么时候显示、锁定、透明度、小地图按钮、字的大小
+local ALPHA_CHOICES = {
+  { 0, "背景无底色 (0%)" },
+  { 0.5, "背景半透明 (50%)" },
+  { 0.82, "背景深色 (82%)" },
+  { 0.95, "背景不透明 (95%)" },
+}
+
+local function FillLook(menu)
+  for _, mode in ipairs({ "always", "instance", "off" }) do
+    menu:CreateRadio(HUD_NAMES[mode], function()
+      return DS.db.settings.hud == mode
+    end, function()
+      DS.db.settings.hud, DS.db.settings.hudSet = mode, true
+      DS.Refresh()
+      return KeepOpen()
+    end)
+  end
+  menu:CreateDivider()
+  menu:CreateCheckbox("锁定面板位置", function()
+    return DS.db.settings.hudLocked == true
+  end, function()
+    DS.db.settings.hudLocked = not DS.db.settings.hudLocked
+    return KeepOpen()
+  end)
+  menu:CreateCheckbox("显示小地图按钮", function()
+    return DS.db.settings.minimapBtn ~= false
+  end, function()
+    DS.db.settings.minimapBtn = DS.db.settings.minimapBtn == false and true or false
+    UpdateMinimapBtn()
+    return KeepOpen()
+  end)
+  menu:CreateDivider()
+  for _, pair in ipairs(ALPHA_CHOICES) do
+    local val, label = pair[1], pair[2]
+    menu:CreateRadio(label, function()
+      local cur = tonumber(DS.db.settings.hudAlpha)
+      if cur == nil then cur = 0.82 end
+      return math.abs(cur - val) < 0.02
+    end, function()
+      DS.db.settings.hudAlpha = val
+      ApplyHudAlpha()
+      return KeepOpen()
+    end)
+  end
+  menu:CreateDivider()
+  for _, size in ipairs({ 12, 13, 14, 15, 16 }) do
+    menu:CreateRadio(size .. " 号字", function()
+      return (DS.db.settings.hudFont or HUD_FS) == size
+    end, function()
+      -- 设置马上改（菜单按它重画，新字号那项变成选中）；面板重排挪到下一帧
+      DS.db.settings.hudFont = size
+      Later(UI.RebuildHud)
+      return KeepOpen()
+    end)
+  end
+end
+
+-- 设置 → 物品价格：“拾取参考”按什么价折算 + 高价值紫装开关
+local function FillPrices(menu)
+  menu:CreateCheckbox("拾到的东西按拍卖行价折算", function()
+    return DS.db.settings.lootByAuction ~= false
+  end, function()
+    DS.db.settings.lootByAuction = DS.db.settings.lootByAuction == false and true or false
+    DS.priceCache, DS.priceSource, DS.marketCache, DS.marketFrom = {}, {}, {}, {}
+    DS.Refresh()
+    return KeepOpen()
+  end)
+  menu:CreateCheckbox("紫色品质默认记入高价值掉落", function()
+    return DS.db.settings.epicValuable ~= false
+  end, function()
+    DS.db.settings.epicValuable = DS.db.settings.epicValuable == false and true or false
+    DS.Refresh()
+    return KeepOpen()
+  end)
+end
+
+-- 设置 → 其他
+local function FillOther(menu)
+  menu:CreateButton("可视化设置…", function()
+    Later(UI.ShowSettings)
+    return MenuResponse.CloseAll
+  end)
+  menu:CreateButton("爆本规则…", function()
+    Later(function()
+      DS.Print(string.format("现在的规则：%d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟，例如 /chgs rule 5 60", DS.db.settings.window, DS.db.settings.limit))
+    end)
+    return MenuResponse.CloseAll
+  end)
+  menu:CreateButton("诊断信息（/chgs diag）", function()
+    Later(function()
+      DS.Slash("diag")
+    end)
+    return MenuResponse.CloseAll
+  end)
+end
+
+-- 设置：五个子菜单
+local function FillSettings(menu)
+  FillShowLines(menu:CreateButton("显示信息"))
+  FillPrices(menu:CreateButton("物品价格"))
+  FillNotice(menu:CreateButton("通知"))
+  FillLook(menu:CreateButton("外观"))
+  FillOther(menu:CreateButton("其他"))
+end
+
+-- 右键菜单：精简清晰，去掉无用的开始/结束和意义不明的重置
+local function MenuReady()
+  return type(MenuUtil) == "table" and type(MenuUtil.CreateContextMenu) == "function"
+end
+
+function UI.ShowHudMenu()
+  if not DS.db or not hud then
+    return
+  end
+  if not MenuReady() and LoadAddOn then
+    pcall(LoadAddOn, "Blizzard_Menu")
+  end
+  if not MenuReady() then
+    DS.Print("这个客户端里没有右键菜单的接口。面板右键菜单能做的事，命令都能做：输入 /chgs help 查看。")
+    return
+  end
+  MenuUtil.CreateContextMenu(hud, function(_, root)
+    root:CreateTitle("CH 收支账本 [/chgs]")
+    root:CreateButton("打开主窗口", function()
+      Later(UI.Show)
+      return MenuResponse.CloseAll
+    end)
+    root:CreateDivider()
+    -- 统计：六组数字里选一组
+    local stat = root:CreateButton("统计")
+    for _, key in ipairs(DS.SCOPE_ORDER) do
+      stat:CreateRadio(DS.SCOPE_LABEL[key], function()
+        return UI.HudScope() == key
+      end, function()
+        DS.db.settings.hudScope, DS.db.settings.hudScopeSet = key, true -- 自己选过，以后不改默认值也不动它
+        DS.Refresh()
+        return KeepOpen()
+      end)
+    end
+    local settings = root:CreateButton("设置")
+    FillSettings(settings)
+    root:CreateButton("隐藏", function()
+      Later(function()
+        DS.db.settings.hud, DS.db.settings.hudSet = "off", true
+        DS.Refresh()
+        DS.Print("面板隐藏了。输入 /chgs hud 常驻 可以再显示。")
+      end)
+      return MenuResponse.CloseAll
+    end)
+  end)
+end
+
+-- 字号改了：面板要在下一次刷新时按新字号重排。战斗中游戏不让改大小和位置，那就等脱战
+local hudDirty = false
+
+function UI.RebuildHud()
+  hudDirty = true
+  DS.Refresh()
+end
+
+function UI.UpdateHud()
+  if not hud then
+    return
+  end
+  if hudDirty and not InCombat() then
+    LayoutHud()
+    hudDirty = false
+  end
+  local s = DS.db.settings
+  local run = DS.data and DS.data.current
+  if not (s.hud == "always" or (s.hud == "instance" and run)) then
+    hud:Hide()
+    return
+  end
+  hud:Show()
+  local m = hud.metrics
+  local cells = HudCells(UI.HudScope(), run, time())
+  -- 把要显示的行从上往下排；用不到的行藏起来
+  local n = 0
+  for i = 1, #HUD_LINES do
+    local key = HUD_LINES[i][1]
+    local cell = cells[key]
+    if cell and LineShown(key) then
+      n = n + 1
+      hud.label[n]:SetText(cell[1])
+      -- 太长的（比如副本名很长）在省略号处截断，不压到项目名上
+      hud.value[n]:SetText(DS.Cut(cell[2], FitChars(hud.value[n]:GetWidth(), m.font)))
+      hud.label[n]:Show()
+      hud.value[n]:Show()
+    end
+  end
+  -- 副本计时：每个在爆本计时里的副本一行，排在数字的下面
+  if LineShown("locks") then
+    for _, row in ipairs(LockRows(time())) do
+      if n < HUD_ROWS then
+        n = n + 1
+        hud.label[n]:SetText(row[1])
+        hud.value[n]:SetText(row[2])
+        hud.label[n]:Show()
+        hud.value[n]:Show()
+      end
+    end
+  end
+  for i = n + 1, HUD_ROWS do
+    hud.label[i]:Hide()
+    hud.value[i]:Hide()
+  end
+  if hud.titleRule then
+    if n >= 2 then
+      hud.titleRule:ClearAllPoints()
+      hud.titleRule:SetPoint("TOPLEFT", hud, "TOPLEFT", HUD_EDGE, -(HUD_PAD + m.row))
+      hud.titleRule:SetSize(m.w - 2 * HUD_EDGE, 1)
+      hud.titleRule:Show()
+    else
+      hud.titleRule:Hide()
+    end
+  end
+  ResizeHud(n * m.row + 2 * HUD_PAD)
+end
+-- ---------------------------------------------------------------------------
+-- 主窗口：列表
+-- ---------------------------------------------------------------------------
+
+-- 第 index 条记录，新的排前面
+local function RunAt(index)
+  local runs = DS.data.runs
+  return runs[#runs - index + 1]
+end
+
+-- 真实收入怎么来的，写成一句：“拾取 a，任务 b，卖店 c，修理 d”
+local function RealPartsLine(coin, quest, vendor, repair)
+  local parts = { string.format("拾取 %s", DS.Money(coin or 0, true)) }
+  if (quest or 0) ~= 0 then
+    parts[#parts + 1] = string.format("任务 %s", DS.Money(quest, true))
+  end
+  if (vendor or 0) ~= 0 then
+    parts[#parts + 1] = string.format("卖店 %s", DS.Money(vendor, true))
+  end
+  if (repair or 0) ~= 0 then
+    parts[#parts + 1] = string.format("修理 %s", DS.Money(repair, true))
+  end
+  return table.concat(parts, "，")
+end
+
+-- 参考价（灰字，不与真实金币混淆）
+local function RefCoinText(copper)
+  copper = tonumber(copper) or 0
+  if copper == 0 then
+    return C.dim .. "0铜|r"
+  end
+  return C.grey .. DS.Money(copper, true) .. "|r"
+end
+
+local function HistoryTip(rec)
+  local f = DS.Figures(rec)
+  local lines = { string.format("%s   %s", DS.RunTitle(rec), date("%Y-%m-%d %H:%M", rec.at)) }
+  lines[#lines + 1] = string.format("用时 %s（这一回进了 %d 次本）", DS.Clock(rec.secs), rec.entries or 1)
+  if f.short then
+    lines[#lines + 1] = string.format("收入 %s。不到 %d 分钟，不计入平均用时、最快一次和每小时", DS.Money(f.real, true), tonumber(DS.db.settings.shortMinutes) or 3)
+  else
+    lines[#lines + 1] = string.format("收入 %s，折合 %s/小时", DS.Money(f.real, true), rec.secs > 0 and DS.Gold(f.perHour) or "-")
+  end
+  lines[#lines + 1] = "明细：" .. RealPartsLine(f.coin, f.quest, f.vendor, f.repair)
+  if (rec.valuables or 0) > 0 then
+    lines[#lines + 1] = string.format("高价值掉落 %d 件，参考 %s（清单在“高价值掉落”页签里）", rec.valuables, DS.Money(rec.valuableGold or 0, true))
+  end
+  local bosses = table.concat(rec.bossNames or {}, "、")
+  lines[#lines + 1] = string.format("首领 %d%s，拾到 %d 件东西", rec.bosses or 0, bosses ~= "" and ("：" .. bosses) or "", f.items)
+  if (rec.loot or 0) > 0 or (rec.unpriced or 0) > 0 then
+    lines[#lines + 1] = string.format("拾取估价（仅供参考）%s%s", DS.Money(rec.loot or 0),
+      (rec.unpriced or 0) > 0 and string.format("（另有 %d 件没有价格，没算）", rec.unpriced) or "")
+    lines[#lines + 1] = C.dim .. DS.PriceSourceStatus() .. "|r"
+    for _, item in ipairs(rec.items or {}) do
+      lines[#lines + 1] = string.format("   %s ×%d   约 %s", DS.ItemName(item[1]), item[2], DS.Money(item[3]))
+    end
+  end
+  return lines
+end
+
+local function SummaryTip(s)
+  local lines = { string.format("%s   打了 %d 次", DS.RunTitle(s), s.count) }
+  if s.avg then
+    lines[#lines + 1] = string.format("一共 %s，平均 %s，最快 %s", DS.Clock(s.secs), DS.Clock(s.avg), DS.Clock(s.best))
+  else
+    lines[#lines + 1] = string.format("一共 %s", DS.Clock(s.secs))
+  end
+  if s.short > 0 then
+    lines[#lines + 1] = string.format("有 %d 趟不到 %d 分钟，不计入平均用时、最快一次和每小时", s.short, tonumber(DS.db.settings.shortMinutes) or 3)
+  end
+  if s.bestAt then
+    lines[#lines + 1] = "最快的一次：" .. date("%m-%d %H:%M", s.bestAt)
+  end
+  lines[#lines + 1] = string.format("收入 %s，折合 %s/小时", DS.Money(s.real, true), s.rateSecs > 0 and DS.Gold(s.perHour) or "-")
+  lines[#lines + 1] = "明细：" .. RealPartsLine(s.coin, s.quest, s.vendor, s.repair)
+  if (s.loot or 0) > 0 then
+    lines[#lines + 1] = string.format("拾取估价（仅供参考）%s", DS.Money(s.loot, true))
+    lines[#lines + 1] = C.dim .. DS.PriceSourceStatus() .. "|r"
+  end
+  lines[#lines + 1] = string.format("首领 %d，拾到 %d 件东西", s.bosses, s.items)
+  return lines
+end
+
+local function PeriodTip(r, kind)
+  local lines = { string.format("%s   %d 次", r.name, r.count) }
+  lines[#lines + 1] = string.format("一共 %s，平均 %s", DS.Clock(r.secs), r.count > 0 and DS.Clock(r.secs / r.count) or "-")
+  if r.short > 0 then
+    lines[#lines + 1] = string.format("有 %d 趟不到 %d 分钟，不计入每小时", r.short, tonumber(DS.db.settings.shortMinutes) or 3)
+  end
+  lines[#lines + 1] = string.format("副本收入 %s，折合 %s/小时", DS.Money(r.real, true), r.rateSecs > 0 and DS.Gold(r.perHour) or "-")
+  lines[#lines + 1] = "明细：" .. RealPartsLine(r.coin, r.quest, r.vendor, r.repair)
+  if kind == "day" then
+    local bag = DS.BagLedger("today", now, allChars)
+    if r.key == DS.PeriodKey(time(), "day") and bag.hasData then
+      lines[#lines + 1] = string.format("当天收入 %s，花费 %s（净变化 %s）",
+        DS.Money(bag.income, true), DS.Money(bag.expense), DS.Money(bag.net, true))
+    elseif not allChars then
+      local l = DS.LedgerDay(r.key, false)
+      if l then
+        local inc = l.income ~= nil and l.income or math.max(0, l.net or 0)
+        local exp = l.expense ~= nil and l.expense or math.max(0, -(l.net or 0))
+        lines[#lines + 1] = string.format("当天收入 %s，花费 %s（净变化 %s）",
+          DS.Money(inc, true), DS.Money(exp), DS.Money(l.net or 0, true))
+      end
+    end
+  end
+  if (r.loot or 0) > 0 then
+    lines[#lines + 1] = string.format("拾取估价（仅供参考）%s", DS.Money(r.loot, true))
+    lines[#lines + 1] = C.dim .. DS.PriceSourceStatus() .. "|r"
+  end
+  lines[#lines + 1] = string.format("首领 %d，拾到 %d 件东西", r.bosses, r.items)
+  if r.partial then
+    lines[#lines + 1] = "这里面有还没打完的一趟"
+  end
+  return lines
+end
+
+local function SetRowBar(row, col, ratio, r, g, b, a)
+  if not row.bar then
+    return
+  end
+  if not col or not ratio or ratio <= 0 then
+    row.bar:Hide()
+    return
+  end
+  local w = math.max(2, math.floor(col.w * math.min(1, ratio) + 0.5))
+  row.bar:ClearAllPoints()
+  -- 贴在金额列底部的 2px 精致进度条，清晰对比不遮文字
+  row.bar:SetPoint("BOTTOMRIGHT", row, "BOTTOMLEFT", col.x + col.w, 2)
+  row.bar:SetSize(w, 2)
+  row.bar:SetColorTexture(r, g, b, math.min(0.85, (a or 0.5) * 4))
+  row.bar:Show()
+end
+
+local function FillHistory(row, rec)
+  local f = DS.Figures(rec)
+  row.cells[1]:SetText(date("%m-%d %H:%M", rec.at))
+  SetText(row.cells[2], DS.RunTitle(rec))
+  row.cells[3]:SetText(DS.Clock(rec.secs))
+  SetText(row.cells[4], CoinText(f.real))
+  SetText(row.cells[5], RefCoinText(f.loot))
+  row.cells[6]:SetText(tostring(rec.bosses or 0))
+  row.tip = HistoryTip(rec)
+  row.tip[#row.tip + 1] = C.dim .. "Shift + 右键：删除此条记录|r"
+  row.record, row.recordKind = rec, "run"
+  SetRowBar(row, nil)
+  row:Show()
+end
+
+local function FillSummary(row, s)
+  SetText(row.cells[1], s.name .. (s.type == "raid" and "（团队）" or ""))
+  row.cells[2]:SetText(s.count)
+  row.cells[3]:SetText(s.avg and DS.Clock(s.avg) or "--") -- 平均用时：不算太短的趟
+  row.cells[4]:SetText(s.best and DS.Clock(s.best) or "--")
+  row.cells[5]:SetText(s.rateSecs > 0 and DS.Gold(s.perHour) or "-")
+  SetText(row.cells[6], CoinText(s.real))
+  row.tip = SummaryTip(s)
+  row.record, row.recordKind = nil, nil
+  SetRowBar(row, nil)
+  row:Show()
+end
+
+local function FillPeriod(row, r, kind, maxReal)
+  SetText(row.cells[1], r.name .. (r.partial and (C.grey .. "  进行中|r") or ""))
+  row.cells[2]:SetText(r.count)
+  row.cells[3]:SetText(DS.Clock(r.secs))
+  SetText(row.cells[4], CoinText(r.real))
+  row.cells[5]:SetText(r.rateSecs > 0 and DS.Gold(r.perHour) or "-") -- 真实每小时：不算太短的趟
+  SetText(row.cells[6], RefCoinText(r.loot))
+  row.tip = PeriodTip(r, kind)
+  row.record, row.recordKind = nil, nil
+  if maxReal and maxReal > 0 and (r.real or 0) > 0 then
+    SetRowBar(row, PERIOD_COLS[4], r.real / maxReal, 0.18, 0.72, 0.28, 0.16)
+  else
+    SetRowBar(row, nil)
+  end
+  row:Show()
+end
+
+-- 花费明细的一行和它的提示
+local function ExpenseTip(ex)
+  local label = DS.EXPENSE_LABEL[ex.kind] or "其他花费"
+  local lines = { date("%Y-%m-%d %H:%M:%S", ex.at) .. (ex.char and ("   " .. ex.char) or "") .. (ex.zone and ("   " .. ex.zone) or "") }
+  lines[#lines + 1] = string.format("类别：%s", label)
+  if type(ex.sub) == "table" and #ex.sub > 0 then
+    lines[#lines + 1] = string.format("合并明细（共 %d 笔）：", ex.count or #ex.sub)
+    for _, it in ipairs(ex.sub) do
+      local cnt = (it.count or 1) > 1 and string.format(" ×%d笔", it.count) or ""
+      lines[#lines + 1] = string.format("  · %s%s   -%s", DS.ResolveItemText(it.text or label), cnt, DS.Money(it.amount or 0))
+    end
+  else
+    lines[#lines + 1] = string.format("明细：%s", DS.ResolveItemText(ex.detail or label))
+  end
+  lines[#lines + 1] = string.format("合计花费：%s", DS.Money(ex.amount or 0))
+  if not ex.char then
+    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条花费|r"
+  end
+  return lines
+end
+
+local function FillExpense(row, ex, maxAmt)
+  local label = DS.EXPENSE_LABEL[ex.kind] or "其他花费"
+  row.cells[1]:SetText(date("%m-%d %H:%M", ex.at))
+  SetText(row.cells[2], label)
+  local text = DS.ResolveItemText(ex.detail or label)
+  if ex.char then
+    text = "[" .. ex.char .. "] " .. text
+  end
+  row.cells[3]:SetText(text) -- 可能带物品链接，不截断以免破坏链接
+  SetText(row.cells[4], CoinText(-(ex.amount or 0)))
+  row.tip = ExpenseTip(ex)
+  if not ex.char then
+    row.record, row.recordKind = ex, "expense"
+  else
+    row.record, row.recordKind = nil, nil
+  end
+  if maxAmt and maxAmt > 0 and (ex.amount or 0) > 0 then
+    SetRowBar(row, COLS.expenses[4], ex.amount / maxAmt, 0.85, 0.25, 0.25, 0.16)
+  else
+    SetRowBar(row, nil)
+  end
+  row:Show()
+end
+
+-- 玩家交易的一行和它的提示
+local function TradeItemsText(tr)
+  local parts = {}
+  if tr.takeItems and #tr.takeItems > 0 then
+    parts[#parts + 1] = C.green .. "收|r " .. table.concat(tr.takeItems, " ")
+  end
+  if tr.giveItems and #tr.giveItems > 0 then
+    parts[#parts + 1] = C.orange .. "出|r " .. table.concat(tr.giveItems, " ")
+  end
+  if #parts == 0 then
+    return C.grey .. "仅金币交易|r"
+  end
+  return table.concat(parts, "  ")
+end
+
+local function TradeTip(tr)
+  local lines = { date("%Y-%m-%d %H:%M:%S", tr.at) .. (tr.char and ("   " .. tr.char) or "") .. (tr.zone and ("   " .. tr.zone) or "") }
+  lines[#lines + 1] = string.format("交易对象：%s", tr.target or "未知玩家")
+  local gm, tm = tr.giveMoney or 0, tr.takeMoney or 0
+  if tm > 0 then
+    lines[#lines + 1] = C.green .. "收到金币：" .. DS.Money(tm) .. "|r"
+  end
+  if gm > 0 then
+    lines[#lines + 1] = C.red .. "给出金币：" .. DS.Money(gm) .. "|r"
+  end
+  if tr.takeItems and #tr.takeItems > 0 then
+    lines[#lines + 1] = "收到物品：" .. table.concat(tr.takeItems, "、")
+  end
+  if tr.giveItems and #tr.giveItems > 0 then
+    lines[#lines + 1] = "给出物品：" .. table.concat(tr.giveItems, "、")
+  end
+  if not tr.char then
+    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条交易|r"
+  end
+  return lines
+end
+
+local function FillTrade(row, tr, maxAmt)
+  row.cells[1]:SetText(date("%m-%d %H:%M", tr.at))
+  local who = tr.target or "未知玩家"
+  if tr.char then
+    who = "[" .. tr.char .. "] " .. who
+  end
+  SetText(row.cells[2], who)
+  row.cells[3]:SetText(TradeItemsText(tr)) -- 可能带物品链接，不截断以免破坏链接
+  local net = (tr.takeMoney or 0) - (tr.giveMoney or 0)
+  if net ~= 0 then
+    SetText(row.cells[4], CoinText(net))
+  else
+    SetText(row.cells[4], C.grey .. "物品交换|r")
+  end
+  row.tip = TradeTip(tr)
+  if not tr.char then
+    row.record, row.recordKind = tr, "trade"
+  else
+    row.record, row.recordKind = nil, nil
+  end
+  local absNet = math.abs(net)
+  if maxAmt and maxAmt > 0 and absNet > 0 then
+    if net > 0 then
+      SetRowBar(row, COLS.trades[4], absNet / maxAmt, 0.25, 0.80, 0.35, 0.16)
+    else
+      SetRowBar(row, COLS.trades[4], absNet / maxAmt, 0.85, 0.25, 0.25, 0.16)
+    end
+  else
+    SetRowBar(row, nil)
+  end
+  row:Show()
+end
+
+-- 高价值掉落的一行和它的提示。估价用的是拍卖行的最低一口价（扣过手续费），和“等价物”用的保守价不一样
+local function ValuableTip(v)
+  local lines = { date("%Y-%m-%d %H:%M", v.at) }
+  lines[#lines + 1] = string.format("在%s拾到 %d 件", v.name or "副本", v.n or 1)
+  if v.from == "epic" then
+    lines[#lines + 1] = string.format("紫色品质默认收录（参考保底价 %s，可在设置中关闭）", DS.Money(v.price or 0))
+  else
+    lines[#lines + 1] = string.format("一件估价 %s（%s），一共 %s", DS.Money(v.price or 0), DS.PRICE_LABEL[v.from] or "估价", DS.Money(v.v or 0))
+    lines[#lines + 1] = "估价来源：Auctionator / TSM 拍卖行扫描价（仅供参考，不计入真实收入）"
+  end
+  lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条记录|r"
+  return lines
+end
+
+local function FillValuables(row, v)
+  row.cells[1]:SetText(date("%m-%d %H:%M", v.at))
+  SetText(row.cells[2], v.name or "")
+  row.cells[3]:SetText(DS.ItemName(v.item)) -- 物品链接不截断（截断了链接就坏了），太长的在格子的边上被裁掉
+  row.cells[4]:SetText(tostring(v.n or 1))
+  SetText(row.cells[5], CoinText(v.v or 0))
+  row.tip = ValuableTip(v)
+  row.record, row.recordKind = v, "valuable"
+  SetRowBar(row, nil)
+  row:Show()
+end
+
+-- 切换页签：列的位置和标题跟着换
+local function ApplyTab()
+  local cols = COLS[tab]
+  for i = 1, 6 do
+    local col = cols[i] -- 这个页签用不到的列（高价值掉落只有 5 列）：清空、缩到看不见
+    local title = col and ((i == 1 and PERIOD_HEAD[tab]) or col.title) or ""
+    main.headers[i]:SetText(C.header .. title .. "|r")
+    main.headers[i]:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+    for r = 1, ROWS do
+      local cell = rows[r].cells[i]
+      cell:ClearAllPoints()
+      cell:SetPoint("LEFT", rows[r], "LEFT", col and col.x or 0, 0)
+      cell:SetWidth(col and col.w or 0.01)
+      cell:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+      if not col then
+        cell:SetText("")
+      end
+    end
+  end
+  for key, b in pairs(tabButtons) do
+    SetTabButton(b, key == tab)
+  end
+  page = 1
+end
+
+local function RefreshList()
+  local data = DS.data
+  local total
+  if tab == "history" then
+    total = #data.runs
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    for i = 1, ROWS do
+      local rec = RunAt((page - 1) * ROWS + i)
+      rows[i].tip = nil
+      if rec then
+        FillHistory(rows[i], rec)
+      else
+        rows[i]:Hide()
+      end
+    end
+    local t = DS.Totals("all") -- 主窗口的合计是全部记录
+    -- 这一格只有 230 宽（左边是六个页签）：写全部收入合计
+    main.count:SetText(string.format("%d 次  %s", total, Strip(CoinText(t.real))))
+  elseif tab == "summary" then
+    local list = DS.Summary()
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    for i = 1, ROWS do
+      local item = list[(page - 1) * ROWS + i]
+      rows[i].tip = nil
+      if item then
+        FillSummary(rows[i], item)
+      else
+        rows[i]:Hide()
+      end
+    end
+    local t = DS.Totals("all")
+    main.count:SetText(string.format("%d 个副本  %s", total, Strip(CoinText(t.real))))
+  elseif tab == "expenses" then
+    local list = DS.AllExpenses(allChars, expenseFilter)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local sum, maxAmt = 0, 0
+    for _, ex in ipairs(list) do
+      local amt = ex.amount or 0
+      sum = sum + amt
+      if amt > maxAmt then maxAmt = amt end
+    end
+    for i = 1, ROWS do
+      local item = list[total - ((page - 1) * ROWS + i) + 1] -- 新的排在前面
+      rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
+      if item then
+        FillExpense(rows[i], item, maxAmt)
+      else
+        rows[i]:Hide()
+      end
+    end
+    main.count:SetText(string.format("%d 笔  花费 %s", total, DS.Money(sum)))
+  elseif tab == "trades" then
+    local list = DS.AllTrades(allChars)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local sumNet, maxAmt = 0, 0
+    for _, tr in ipairs(list) do
+      local net = (tr.takeMoney or 0) - (tr.giveMoney or 0)
+      sumNet = sumNet + net
+      local a = math.abs(net)
+      if a > maxAmt then maxAmt = a end
+    end
+    for i = 1, ROWS do
+      local item = list[(page - 1) * ROWS + i] -- AllTrades 已按时间倒序排列
+      rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
+      if item then
+        FillTrade(rows[i], item, maxAmt)
+      else
+        rows[i]:Hide()
+      end
+    end
+    main.count:SetText(string.format("%d 笔  净收支 %s", total, Strip(CoinText(sumNet))))
+  elseif tab == "valuables" then
+    local list = data.valuables or {}
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local sum = 0
+    for _, v in ipairs(list) do
+      sum = sum + (v.v or 0)
+    end
+    for i = 1, ROWS do
+      local item = list[total - ((page - 1) * ROWS + i) + 1] -- 新的排在前面
+      rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
+      if item then
+        FillValuables(rows[i], item)
+      else
+        rows[i]:Hide()
+      end
+    end
+    main.count:SetText(string.format("%d 件  参考 %s", total, Strip(CoinText(sum))))
+  else
+    local list = DS.Periods(tab, time(), allChars)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local sumReal, maxReal = 0, 0
+    for _, r in ipairs(list) do
+      local real = r.real or 0
+      sumReal = sumReal + real
+      if real > maxReal then maxReal = real end
+    end
+    for i = 1, ROWS do
+      local item = list[(page - 1) * ROWS + i]
+      rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
+      if item then
+        FillPeriod(rows[i], item, tab, maxReal)
+      else
+        rows[i]:Hide()
+      end
+    end
+    local unit = tab == "day" and "天" or (tab == "week" and "周" or "月")
+    main.count:SetText(string.format("%d %s  %s", total, unit, Strip(CoinText(sumReal))))
+  end
+  local totalPages = math.max(1, math.ceil(total / ROWS))
+  main.pageText:SetText(string.format("%d / %d", page, totalPages))
+  if B.prev and B.prev.SetEnabled then
+    pcall(B.prev.SetEnabled, B.prev, page > 1)
+  end
+  if B.next and B.next.SetEnabled then
+    pcall(B.next.SetEnabled, B.next, page < totalPages)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- 主窗口：顶部状态区和爆本计时
+-- ---------------------------------------------------------------------------
+
+-- 顶部那一块：正在计时的，或者上一次的
+local function RefreshTop(run)
+  local now = time()
+  local s = DS.db.settings
+  -- 右边的大字是真实收入（拾取 + 任务 + 卖店 + 修理），下面一行写真实明细和拾取参考
+  local function Info(f, bosses)
+    local parts = { string.format("拾取 %s", Strip(CoinText(f.coin))) }
+    if (f.quest or 0) ~= 0 then
+      parts[#parts + 1] = string.format("任务 %s", DS.Money(f.quest, true))
+    end
+    local vnet = (f.vendor or 0) + (f.repair or 0)
+    if vnet ~= 0 then
+      parts[#parts + 1] = string.format("卖店/修装 %s", DS.Money(vnet, true))
+    end
+    parts[#parts + 1] = string.format("参考 %s", DS.Money(f.loot))
+    parts[#parts + 1] = string.format("首领 %d", bosses or 0)
+    return table.concat(parts, "  ")
+  end
+  if run then
+    local f = DS.Figures(run, DS.Elapsed(run))
+    main.topName:SetText(DS.Cut(DS.RunTitle(run) .. (run.entries > 1 and string.format("  ·  第 %d 次进本", run.entries) or ""), FitChars(main.topName:GetWidth(), FS_SECTION)))
+    local waiting = (not run.inside) and run.outsideSince and math.max(0, s.finalize - (now - run.outsideSince)) or nil
+    -- 出本以后等的那 20 秒写在右上角的状态里（跑尸时缓冲延长到 10 分钟，显示“跑尸中 · 回本继续计时”）
+    if run.inside then
+      main.topState:SetText(C.green .. "计时中|r")
+    elseif run.corpseRun then
+      main.topState:SetText(C.orange .. "跑尸中 · 回本继续计时|r")
+    else
+      main.topState:SetText(C.orange .. string.format("已出本 · %d 秒后记录|r", waiting or 0))
+    end
+    if main.topAccent then
+      if run.inside then
+        main.topAccent:SetColorTexture(0.20, 0.85, 0.30, 0.95)
+      else
+        main.topAccent:SetColorTexture(1.00, 0.60, 0.10, 0.95)
+      end
+    end
+    main.topTime:SetText(C.gold .. DS.Clock(f.secs) .. "|r")
+    main.topCoin:SetText(CoinText(f.real))
+    main.topInfo:SetText(Info(f, run.bosses))
+  else
+    local rec = DS.last or DS.data.runs[#DS.data.runs]
+    if rec then
+      local f = DS.Figures(rec)
+      main.topName:SetText(DS.Cut("上一次  " .. DS.RunTitle(rec) .. "    " .. date("%m-%d %H:%M", rec.at), FitChars(main.topName:GetWidth(), FS_SECTION)))
+      main.topState:SetText(C.blue .. "已结束|r")
+      if main.topAccent then
+        main.topAccent:SetColorTexture(0.45, 0.72, 0.98, 0.85)
+      end
+      main.topTime:SetText(C.gold .. DS.Clock(rec.secs) .. "|r")
+      main.topCoin:SetText(CoinText(f.real))
+      main.topInfo:SetText(Info(f, rec.bosses))
+    else
+      main.topName:SetText(C.grey .. "还没有打过副本|r")
+      main.topState:SetText("")
+      if main.topAccent then
+        main.topAccent:SetColorTexture(0.40, 0.44, 0.52, 0.55)
+      end
+      main.topTime:SetText(C.dim .. "--:--|r")
+      main.topCoin:SetText("")
+      main.topInfo:SetText("进本后自动开始计时")
+    end
+  end
+end
+
+-- 爆本计时那几行：副本 / 倒计时 / 几点能进
+local function RefreshLock()
+  local list = DS.LockList()
+  local now = time()
+  local s = DS.db.settings
+  for i = 1, LOCK_ROWS do
+    local line = main.lock[i]
+    line.tip = nil
+    local status = list[i]
+    if i == LOCK_ROWS and #list > LOCK_ROWS then
+      line.name:SetText(C.grey .. string.format("还有 %d 个副本在冷却", #list - LOCK_ROWS + 1))
+      line.left:SetText("")
+      line.at:SetText("")
+      line.tip = { "输入 /chgs cd 在聊天栏看全部" }
+    elseif status then
+      line.tip = EntryTips(status, s)
+      SetText(line.name, status.group)
+      if status.blocked and status.nextAt then
+        line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. "|r")
+        line.at:SetText(C.grey .. date("%H:%M", status.nextAt) .. "|r")
+      elseif status.nextAt then
+        line.left:SetText(C.green .. "可进|r")
+        line.at:SetText(C.grey .. string.format("%s 后空出1次", DS.Clock(math.max(0, status.nextAt - now))) .. "|r")
+      else
+        line.left:SetText(C.green .. "可进|r")
+        line.at:SetText("")
+      end
+    elseif i == 1 and #list == 0 then
+      line.name:SetText(C.dim .. "还没有进过副本|r")
+      line.left:SetText("")
+      line.at:SetText("")
+    else
+      line.name:SetText("")
+      line.left:SetText("")
+      line.at:SetText("")
+    end
+  end
+  -- 最近一次真的被挡在外面（爆本）的时刻
+  local last = DS.data.blocked[#DS.data.blocked]
+  if last then
+    main.blocked:SetText(string.format("%s最近一次爆本  %s  %s|r", C.orange, date("%m-%d %H:%M", last.at), last.where or ""))
+    main.blocked:Show()
+  else
+    main.blocked:Hide()
+  end
+end
+
+-- 战报导出弹窗：支持今日 / 本周 / 本月纯文本战报，自动全选方便 Ctrl+C 复制
+local function RefreshExportBox()
+  if not exportFrame then return end
+  local report = DS.TodayReport(allChars, nil, exportScope)
+  exportFrame.text = report
+  if exportFrame.title then
+    local label = exportScope == "week" and "本周收支战报" or (exportScope == "month" and "本月收支战报" or "今日收支战报")
+    exportFrame.title:SetText(C.gold .. label .. "|r")
+  end
+  if exportFrame.scopeBtns then
+    for k, btn in pairs(exportFrame.scopeBtns) do
+      if k == exportScope then
+        btn:SetText(C.gold .. (k == "today" and "今日" or (k == "week" and "本周" or "本月")) .. "|r")
+      else
+        btn:SetText(k == "today" and "今日" or (k == "week" and "本周" or "本月"))
+      end
+    end
+  end
+  if exportFrame.box and exportFrame.box.SetText then
+    pcall(exportFrame.box.SetText, exportFrame.box, report)
+    if exportFrame.box.SetFocus then pcall(exportFrame.box.SetFocus, exportFrame.box) end
+    if exportFrame.box.HighlightText then
+      pcall(exportFrame.box.HighlightText, exportFrame.box)
+    end
+  end
+end
+
+function UI.ShowExport()
+  if not exportFrame then
+    exportFrame = Panel("CHGoldStatsExportFrame", UIParent, 460, 250)
+    exportFrame:SetFrameStrata("FULLSCREEN_DIALOG")
+    if exportFrame.SetFrameLevel then pcall(exportFrame.SetFrameLevel, exportFrame, 100) end
+    ShadeInset(exportFrame, 3, 0.05, 0.06, 0.09, 0.99)
+    exportFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+    MakeDraggable(exportFrame, "exportPos")
+    if type(UISpecialFrames) == "table" then
+      table.insert(UISpecialFrames, "CHGoldStatsExportFrame")
+    end
+    local hdr = exportFrame:CreateTexture(nil, "BACKGROUND")
+    hdr:SetColorTexture(C.headerBg[1], C.headerBg[2], C.headerBg[3], C.headerBg[4])
+    hdr:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 3, -3)
+    hdr:SetPoint("TOPRIGHT", exportFrame, "TOPRIGHT", -3, -3)
+    hdr:SetHeight(36)
+    Rule(exportFrame, 3, 39, 454, C.accent[1], C.accent[2], C.accent[3], 0.45)
+    exportFrame.title = AddText(exportFrame, C.gold .. "今日收支战报|r", 16, 11, 180, 22, FS_SECTION)
+    exportFrame.scopeBtns = {}
+    for i, item in ipairs({ { "today", "今日" }, { "week", "本周" }, { "month", "本月" } }) do
+      local key, label = item[1], item[2]
+      local sb = Button(exportFrame, label, 48, 24, function()
+        exportScope = key
+        RefreshExportBox()
+      end)
+      sb:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 206 + (i - 1) * 52, -9)
+      exportFrame.scopeBtns[key] = sb
+    end
+    local close = Button(exportFrame, "X", 30, 24, function()
+      exportFrame:Hide()
+    end)
+    close:SetPoint("TOPRIGHT", exportFrame, "TOPRIGHT", -12, -9)
+    local boxBg = CreateFrame("Frame", nil, exportFrame)
+    boxBg:SetSize(428, 152)
+    boxBg:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 16, -48)
+    Shade(boxBg, 0.04, 0.05, 0.08, 0.95)
+    ThinBorder(boxBg, C.border[1], C.border[2], C.border[3], 0.5)
+    local okE, box = pcall(CreateFrame, "EditBox", nil, boxBg)
+    if okE and box then
+      box:SetSize(412, 138)
+      box:SetPoint("TOPLEFT", boxBg, "TOPLEFT", 8, -7)
+      if box.SetMultiLine then pcall(box.SetMultiLine, box, true) end
+      if box.SetAutoFocus then pcall(box.SetAutoFocus, box, true) end
+      if box.SetFont then
+        local font, _, flags = GameFontHighlight:GetFont()
+        pcall(box.SetFont, box, font, FS_SMALL, flags)
+      end
+      if box.SetScript then
+        pcall(box.SetScript, box, "OnEscapePressed", function()
+          exportFrame:Hide()
+        end)
+      end
+      exportFrame.box = box
+    end
+    AddText(exportFrame, C.grey .. "按 Ctrl+C 复制，按 ESC 关闭|r", 16, 212, 260, 20, FS_SMALL)
+    local selectAll = Button(exportFrame, "全选文本", 86, 26, function()
+      if exportFrame.box then
+        if exportFrame.box.SetFocus then pcall(exportFrame.box.SetFocus, exportFrame.box) end
+        if exportFrame.box.HighlightText then pcall(exportFrame.box.HighlightText, exportFrame.box) end
+      end
+    end)
+    selectAll:SetPoint("BOTTOMRIGHT", exportFrame, "BOTTOMRIGHT", -16, 12)
+  end
+  RefreshExportBox()
+  exportFrame:Show()
+end
+
+-- 可视化设置窗口：把常用的爆本规则、估值、提醒和面板外观集中到一页，零命令上手
+local function RefreshSettingsUI()
+  if not settingsFrame or not DS.db then return end
+  local s = DS.db.settings
+  local c = settingsFrame.ctrls
+  c.rule5:SetText((s.limit == 5 and s.window == 60) and (C.gold .. "无限/怀旧 5次/60分|r") or "无限/怀旧 5次/60分")
+  c.rule10:SetText((s.limit == 10 and s.window == 60) and (C.gold .. "正式服 10次/60分|r") or "正式服 10次/60分")
+  c.rule1:SetText((s.limit == 1 and s.window == 60) and (C.gold .. "严格 1次/60分|r") or "严格 1次/60分")
+  for _, m in ipairs({ 15, 30, 60 }) do
+    local b = c["rst" .. m]
+    b:SetText((tonumber(s.resetMinutes) or 30) == m and (C.gold .. m .. "分钟|r") or (m .. "分钟"))
+  end
+  c.raids:SetText("团队本计入爆本：" .. (s.countRaids and (C.green .. "开|r") or (C.grey .. "关|r")))
+  c.auction:SetText("拾取按拍卖行价：" .. (s.lootByAuction ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
+  c.sound:SetText("爆本解除提示音：" .. (s.soundAlert ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
+  c.announce:SetText("打完聊天栏播报：" .. (s.announce ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
+  c.epic:SetText("紫装默认高价值：" .. (s.epicValuable ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
+  local vg = tonumber(s.valuableGold) or 50
+  for _, g in ipairs({ 30, 50, 100, 200 }) do
+    local b = c["val" .. g]
+    b:SetText(vg == g and (C.gold .. g .. "金|r") or (g .. "金"))
+  end
+  c.hudMode:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
+  c.hudLock:SetText("锁定位置：" .. (s.hudLocked and (C.green .. "已锁定|r") or (C.grey .. "可拖动|r")))
+  if c.clear then
+    c.clear:SetText(clearArmed > 0 and time() - clearArmed < 6 and (C.red .. "再点一次确认|r") or (C.red .. "清空历史|r"))
+  end
+end
+
+function UI.ShowSettings()
+  if not settingsFrame then
+    settingsFrame = Panel("CHGoldStatsSettingsFrame", UIParent, 460, 428)
+    settingsFrame:SetFrameStrata("FULLSCREEN_DIALOG")
+    if settingsFrame.SetFrameLevel then pcall(settingsFrame.SetFrameLevel, settingsFrame, 100) end
+    ShadeInset(settingsFrame, 3, 0.05, 0.06, 0.09, 0.99)
+    settingsFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+    MakeDraggable(settingsFrame, "settingsPos")
+    if type(UISpecialFrames) == "table" then
+      table.insert(UISpecialFrames, "CHGoldStatsSettingsFrame")
+    end
+    local hdr = settingsFrame:CreateTexture(nil, "BACKGROUND")
+    hdr:SetColorTexture(C.headerBg[1], C.headerBg[2], C.headerBg[3], C.headerBg[4])
+    hdr:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 3, -3)
+    hdr:SetPoint("TOPRIGHT", settingsFrame, "TOPRIGHT", -3, -3)
+    hdr:SetHeight(36)
+    Rule(settingsFrame, 3, 39, 454, C.accent[1], C.accent[2], C.accent[3], 0.45)
+    AddText(settingsFrame, C.gold .. "CH 收支账本 · 设置|r", 16, 11, 260, 22, FS_SECTION)
+    local close = Button(settingsFrame, "X", 30, 24, function()
+      settingsFrame:Hide()
+    end)
+    close:SetPoint("TOPRIGHT", settingsFrame, "TOPRIGHT", -12, -9)
+
+    local c = {}
+    settingsFrame.ctrls = c
+    local function PutBtn(key, text, x, y, w, fn)
+      local b = Button(settingsFrame, text, w, 26, function()
+        fn()
+        RefreshSettingsUI()
+        DS.Refresh()
+      end)
+      b:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", x, -y)
+      c[key] = b
+    end
+
+    AddText(settingsFrame, C.gold .. "爆本规则（按区服一键切换）|r", 18, 52, 420, 20, FS_SMALL)
+    PutBtn("rule5", "", 18, 76, 146, function()
+      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.ruleSet = 5, 60, true
+    end)
+    PutBtn("rule10", "", 170, 76, 136, function()
+      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.ruleSet = 10, 60, true
+    end)
+    PutBtn("rule1", "", 312, 76, 130, function()
+      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.ruleSet = 1, 60, true
+    end)
+
+    AddText(settingsFrame, C.grey .. "自动重置倒计时：|r", 18, 114, 140, 20, FS_SMALL)
+    for i, m in ipairs({ 15, 30, 60 }) do
+      PutBtn("rst" .. m, "", 162 + (i - 1) * 76, 110, 70, function()
+        DS.db.settings.resetMinutes = m
+      end)
+    end
+
+    Rule(settingsFrame, 18, 146, 424, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(settingsFrame, C.gold .. "统计与提醒|r", 18, 156, 420, 20, FS_SMALL)
+    PutBtn("raids", "", 18, 180, 206, function()
+      DS.db.settings.countRaids = not DS.db.settings.countRaids
+    end)
+    PutBtn("auction", "", 236, 180, 206, function()
+      DS.db.settings.lootByAuction = DS.db.settings.lootByAuction == false and true or false
+      DS.priceCache, DS.priceSource, DS.marketCache, DS.marketFrom = {}, {}, {}, {}
+    end)
+    AttachTip(c.auction, function()
+      return {
+        C.gold .. "拾取参考估价方式|r",
+        DS.PriceSourceStatus(),
+        "开启：优先读取 Auctionator / TSM / 打金计算器 拍卖行扫描价",
+        "关闭：全部按 NPC 商人收购价保守估算（仅作参考，不计入真实收入）",
+      }
+    end)
+    PutBtn("sound", "", 18, 212, 206, function()
+      DS.db.settings.soundAlert = DS.db.settings.soundAlert == false and true or false
+    end)
+    PutBtn("announce", "", 236, 212, 206, function()
+      DS.db.settings.announce = DS.db.settings.announce == false and true or false
+    end)
+    PutBtn("epic", "", 18, 244, 206, function()
+      DS.db.settings.epicValuable = DS.db.settings.epicValuable == false and true or false
+    end)
+    AttachTip(c.epic, { C.gold .. "紫装默认收录|r", "开启后，所有紫色及以上品质掉落均自动记入「高价值掉落」，不受金币阈值限制" })
+
+    AddText(settingsFrame, C.grey .. "高价值掉落阈值：|r", 18, 282, 140, 20, FS_SMALL)
+    for i, g in ipairs({ 30, 50, 100, 200 }) do
+      PutBtn("val" .. g, "", 162 + (i - 1) * 70, 278, 64, function()
+        DS.db.settings.valuableGold = g
+      end)
+    end
+
+    Rule(settingsFrame, 18, 314, 424, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(settingsFrame, C.gold .. "面板外观与位置|r", 18, 324, 420, 20, FS_SMALL)
+    PutBtn("hudMode", "", 18, 348, 136, function()
+      DS.Slash("hud")
+    end)
+    PutBtn("hudLock", "", 160, 348, 142, function()
+      DS.db.settings.hudLocked = not DS.db.settings.hudLocked
+    end)
+    PutBtn("resetPos", "重置面板位置", 308, 348, 134, function()
+      UI.ResetPos()
+    end)
+
+    Rule(settingsFrame, 18, 384, 424, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(settingsFrame, C.grey .. "危险操作：清空当前角色全部历史与台账|r", 18, 394, 300, 20, FS_SMALL)
+    PutBtn("clear", C.red .. "清空历史|r", 326, 390, 116, function()
+      if clearArmed > 0 and time() - clearArmed < 6 then
+        clearArmed = 0
+        DS.Slash("reset 确认")
+      else
+        clearArmed = time()
+        if C_Timer and C_Timer.After then
+          C_Timer.After(6, function()
+            if clearArmed > 0 and time() - clearArmed >= 6 then
+              clearArmed = 0
+              RefreshSettingsUI()
+            end
+          end)
+        end
+      end
+    end)
+    AttachTip(c.clear, { C.red .. "清空当前角色数据|r", "清空副本记录、爆本计时、高价值掉落与花费明细", "需在 6 秒内连续点击两次确认，防止误删" })
+  end
+  RefreshSettingsUI()
+  settingsFrame:Show()
+  return settingsFrame
+end
+
+function UI.RefreshMain()
+  if not main or not DS.data then
+    return
+  end
+  local s = DS.db.settings
+  -- 顶部今日收支概览条
+  if main.todayBar then
+    local bag = DS.BagLedger("today", time(), allChars)
+    local tag = allChars and "今日全账号" or "今日"
+    main.todayBar:SetText(string.format("%s%s  收入 %s%s|r  花费 %s%s|r  净余 %s",
+      C.grey, tag, C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0), CoinText(bag.net or 0)))
+  end
+  RefreshTop(DS.data.current)
+  RefreshLock()
+  RefreshList()
+  if B.hud then
+    B.hud:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
+  end
+  B.rule:SetText(string.format("规则 %d分钟 %d次", s.window, s.limit))
+  if settingsFrame and settingsFrame:IsShown() then
+    RefreshSettingsUI()
+  end
+  if B.charScope then
+    B.charScope:SetText(allChars and "全部角色" or "当前角色")
+  end
+  if B.filter then
+    if tab == "expenses" then
+      local label = expenseFilter == "all" and "全部" or (DS.EXPENSE_LABEL[expenseFilter] or expenseFilter)
+      B.filter:SetText("筛选：" .. label)
+      B.filter:Show()
+    else
+      B.filter:Hide()
+    end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- 主窗口：搭出来
+-- ---------------------------------------------------------------------------
+
+-- 纵向位置（窗口顶边往下算，收进表 Y 控制 Lua 5.1 upvalue 数量）
+local Y = {
+  TOP = 52, H_TOP = 100,
+  LOCK_TITLE = 166, LOCK_HEAD = 192,
+  LOCK = 214, LOCK_STEP = 28,
+  TAB = 358, H_TAB = 30,
+  LIST_HEAD = 394, LIST = 424,
+}
+Y.BLOCKED = Y.LOCK + LOCK_ROWS * Y.LOCK_STEP + 4
+Y.BOTTOM = Y.LIST + ROWS * ROW_H + 18
+Y.BOTTOM2 = Y.BOTTOM + Y.H_TAB + 8
+
+local function BuildMain()
+  main = Panel("CHGoldStatsFrame", UIParent, MAIN_W, MAIN_H)
+  if type(UISpecialFrames) == "table" then
+    table.insert(UISpecialFrames, "CHGoldStatsFrame")
+  end
+  RestorePos(main, "mainPos", "CENTER", 0, 40)
+  MakeDraggable(main, "mainPos")
+  -- 顶部标题栏淡金高光分割线
+  Rule(main, 20, 44, MAIN_W - 40, C.accent[1], C.accent[2], C.accent[3], 0.45)
+  AddText(main, C.gold .. "CH 收支账本", 20, 14, 130, 26, FS_TITLE)
+  main.todayBar = AddText(main, "", 154, 17, 420, 22, FS_SMALL, "RIGHT")
+  local btnSet = Button(main, "设置", 48, 26, function()
+    UI.ShowSettings()
+  end)
+  btnSet:SetPoint("TOPRIGHT", main, "TOPRIGHT", -52, -14)
+  AttachTip(btnSet, { C.gold .. "插件设置|r", "可视化调整爆本规则、高价值阈值、提醒与面板位置" })
+  local close = Button(main, "X", 32, 26, function()
+    main:Hide()
+  end)
+  close:SetPoint("TOPRIGHT", main, "TOPRIGHT", -16, -14)
+
+  -- 顶部状态区（卡片底 + 细边框 + 左侧 3px 状态竖条）
+  local top = CreateFrame("Frame", nil, main)
+  top:SetSize(MAIN_W - 40, Y.H_TOP)
+  top:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -Y.TOP)
+  Shade(top, C.box[1], C.box[2], C.box[3], C.box[4])
+  ThinBorder(top, C.border[1], C.border[2], C.border[3], 0.45)
+  main.topAccent = top:CreateTexture(nil, "OVERLAY")
+  main.topAccent:SetPoint("TOPLEFT", top, "TOPLEFT", 0, 0)
+  main.topAccent:SetPoint("BOTTOMLEFT", top, "BOTTOMLEFT", 0, 0)
+  main.topAccent:SetWidth(3)
+  main.topAccent:SetColorTexture(0.45, 0.72, 0.98, 0.85)
+  -- 这一块高 100。上面一行是副本名（6 到 28），下面左边是大号的计时（36 号字，30 到 72），
+  -- 右边是金币（24 号字，34 到 68）和它下面的一行说明（74 到 92）。上下都不挨着
+  main.topName = AddText(top, "", 16, 6, 400, 22, FS_SECTION)
+  main.topState = AddText(top, "", 420, 7, MAIN_W - 40 - 436, 22, FS_SECTION, "RIGHT")
+  main.topTime = AddText(top, "", 16, 30, 260, 42, FS_TIME)
+  main.topCoin = AddText(top, "", 280, 34, MAIN_W - 40 - 296, 34, FS_BIG, "RIGHT")
+  main.topInfo = AddText(top, "", 16, 74, MAIN_W - 40 - 32, 18, FS_SMALL, "RIGHT")
+
+  -- 爆本计时
+  AddText(main, C.gold .. "爆本计时", 20, Y.LOCK_TITLE, 200, 22, FS_SECTION)
+  Rule(main, 20, Y.LOCK_HEAD + 20, MAIN_W - 40, C.border[1], C.border[2], C.border[3], 0.35)
+  main.headers = {}
+  main.lockHead = {
+    AddText(main, C.header .. "副本|r", 28, Y.LOCK_HEAD, 300, 20, FS_SMALL),
+    AddText(main, C.header .. "倒计时|r", 336, Y.LOCK_HEAD, 140, 20, FS_SMALL, "RIGHT"),
+    AddText(main, C.header .. "几点能进|r", 486, Y.LOCK_HEAD, 154, 20, FS_SMALL, "RIGHT"),
+  }
+  main.lock = {}
+  for i = 1, LOCK_ROWS do
+    local line = CreateFrame("Frame", nil, main)
+    line:SetSize(MAIN_W - 40, 26)
+    line:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -(Y.LOCK + (i - 1) * Y.LOCK_STEP))
+    line:EnableMouse(true)
+    Shade(line, 1, 1, 1, i % 2 == 0 and 0.04 or 0)
+    line.name = AddText(line, "", 8, 1, 292, 24, FS_BODY)
+    line.left = AddText(line, "", 316, 1, 140, 24, FS_BODY, "RIGHT")
+    line.at = AddText(line, "", 466, 1, 174, 24, FS_BODY, "RIGHT")
+    line:SetScript("OnEnter", DS.Try("提示", ShowTip))
+    line:SetScript("OnLeave", DS.Try("提示", HideTip))
+    main.lock[i] = line
+  end
+  main.blocked = AddText(main, "", 28, Y.BLOCKED, MAIN_W - 56, 20, FS_SMALL)
+
+  -- 页签：历史记录、按副本、按天、按周、按月、花费明细、高价值掉落。从左边 20 起排到 450；
+  -- 右边的合计文字从 456 起、204 宽
+  local function AddTab(key, text, width, x)
+    local b = Button(main, text, width, Y.H_TAB, function()
+      if tab ~= key then
+        tab = key
+        ApplyTab()
+        UI.RefreshMain()
+      end
+    end)
+    b:SetPoint("TOPLEFT", main, "TOPLEFT", x, -Y.TAB)
+    local bar = b:CreateTexture(nil, "OVERLAY")
+    bar:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.95)
+    bar:SetPoint("BOTTOMLEFT", b, "BOTTOMLEFT", 4, 1)
+    bar:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", -4, 1)
+    bar:SetHeight(2)
+    bar:Hide()
+    b.accentBar = bar
+    tabButtons[key] = b
+    return b
+  end
+  B.tabHistory = AddTab("history", "历史记录", 68, 20)
+  B.tabSummary = AddTab("summary", "按副本", 54, 91)
+  AddTab("day", "按天", 40, 148)
+  AddTab("week", "按周", 40, 191)
+  AddTab("month", "按月", 40, 234)
+  AddTab("expenses", "花费明细", 68, 277)
+  AddTab("trades", "玩家交易", 68, 348)
+  AddTab("valuables", "高价值掉落", 82, 419)
+  main.count = AddText(main, "", 506, Y.TAB + 6, MAIN_W - 526, 20, FS_SMALL, "RIGHT")
+
+  -- 列表的表头和行。列表从窗口左边 20 的地方开始
+  local list = CreateFrame("Frame", nil, main)
+  list:SetSize(MAIN_W - 40, ROW_H)
+  list:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -Y.LIST_HEAD)
+  for i = 1, 6 do
+    local cols = COLS.history
+    local fs = Text(list, FS_SMALL, cols[i].right and "RIGHT" or "LEFT")
+    fs:SetPoint("LEFT", list, "LEFT", cols[i].x, 0)
+    fs:SetWidth(cols[i].w)
+    fs:SetHeight(ROW_H)
+    fs:SetText(C.header .. cols[i].title .. "|r")
+    main.headers[i] = fs
+  end
+  Rule(main, 20, Y.LIST_HEAD + ROW_H - 2, MAIN_W - 40)
+  for i = 1, ROWS do
+    local row = CreateFrame("Button", nil, main)
+    row:SetSize(MAIN_W - 40, ROW_H)
+    row:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -(Y.LIST + (i - 1) * ROW_H))
+    Shade(row, 1, 1, 1, i % 2 == 0 and 0.035 or 0)
+    row.bar = row:CreateTexture(nil, "BORDER")
+    row.bar:Hide()
+    row.hl = Shade(row, 1, 0.85, 0.35, 0.14)
+    row.hl:Hide()
+    if row.RegisterForClicks then
+      row:RegisterForClicks("RightButtonUp")
+    end
+    row:SetScript("OnClick", DS.Try("删除记录", function(self, button)
+      if button ~= "RightButton" or not self.record or not self.recordKind then
+        return
+      end
+      local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown()
+      if not shift then
+        DS.Print("按住 Shift + 右键可删除该条记录（防止误删）。")
+        return
+      end
+      local ok = false
+      if self.recordKind == "run" then
+        ok = DS.DeleteRun(self.record)
+      elseif self.recordKind == "expense" then
+        ok = DS.DeleteExpense(self.record)
+      elseif self.recordKind == "trade" then
+        ok = DS.DeleteTrade(self.record)
+      elseif self.recordKind == "valuable" then
+        ok = DS.DeleteValuable(self.record)
+      end
+      if ok then
+        HideTip()
+        DS.Print("已删除该条记录。")
+      end
+    end))
+    row.cells = {}
+    for c = 1, 6 do
+      row.cells[c] = Text(row, FS_CELL)
+      row.cells[c]:SetHeight(ROW_H)
+    end
+    row:SetScript("OnEnter", DS.Try("提示", function(self)
+      self.hl:Show()
+      ShowTip(self)
+    end))
+    row:SetScript("OnLeave", DS.Try("提示", function(self)
+      self.hl:Hide()
+      HideTip()
+    end))
+    rows[i] = row
+  end
+
+  -- 列表与底部操作栏之间的细分割线
+  Rule(main, 20, Y.BOTTOM - 9, MAIN_W - 40, C.border[1], C.border[2], C.border[3], 0.35)
+
+  -- 翻页与核心操作（精简单行底部栏：左边翻页，右边筛选 / 角色视角 / 导出战报 / 爆本规则）
+  B.prev = Button(main, "上一页", 76, 30, function()
+    page = page - 1
+    UI.RefreshMain()
+  end)
+  B.prev:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -Y.BOTTOM)
+  main.pageText = AddText(main, "", 100, Y.BOTTOM + 6, 52, 20, FS_SMALL, "CENTER")
+  B.next = Button(main, "下一页", 76, 30, function()
+    page = page + 1
+    UI.RefreshMain()
+  end)
+  B.next:SetPoint("TOPLEFT", main, "TOPLEFT", 156, -Y.BOTTOM)
+
+  B.filter = Button(main, "筛选：全部", 98, 30, function()
+    local nextIdx = 1
+    for i, k in ipairs(EXPENSE_FILTERS) do
+      if k == expenseFilter then
+        nextIdx = i % #EXPENSE_FILTERS + 1
+        break
+      end
+    end
+    expenseFilter = EXPENSE_FILTERS[nextIdx]
+    page = 1
+    UI.RefreshMain()
+  end)
+  B.filter:SetPoint("TOPLEFT", main, "TOPLEFT", 244, -Y.BOTTOM)
+  AttachTip(B.filter, { C.gold .. "按花费类别筛选|r", "点击在 全部 / 修理装备 / 拍卖行 / 商人购买 / 玩家交易 / 邮箱 / 其他花费 之间切换" })
+  B.filter:Hide()
+
+  B.charScope = Button(main, "当前角色", 86, 30, function()
+    allChars = not allChars
+    page = 1
+    UI.RefreshMain()
+  end)
+  B.charScope:SetPoint("TOPLEFT", main, "TOPLEFT", 350, -Y.BOTTOM)
+  AttachTip(B.charScope, { C.gold .. "切换角色视角|r", "在“当前角色”和“全部角色（全账号）”之间切换", "影响顶部今日概览、按天/周/月、花费明细与战报导出" })
+
+  B.export = Button(main, "导出战报", 82, 30, function()
+    UI.ShowExport()
+  end)
+  B.export:SetPoint("TOPLEFT", main, "TOPLEFT", 444, -Y.BOTTOM)
+  AttachTip(B.export, { C.gold .. "导出收支战报|r", "支持今日 / 本周 / 本月纯文本战报，Ctrl+C 一键复制" })
+
+  B.rule = Button(main, "", 126, 30, function()
+    local curLimit, curWin = DS.db.settings.limit, DS.db.settings.window
+    local nextPreset = RULE_PRESETS[1]
+    for i, p in ipairs(RULE_PRESETS) do
+      if p[1] == curLimit and p[2] == curWin then
+        nextPreset = RULE_PRESETS[i % #RULE_PRESETS + 1]
+        break
+      end
+    end
+    DS.Slash(string.format("rule %d %d", nextPreset[1], nextPreset[2]))
+  end)
+  B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 534, -Y.BOTTOM)
+  AttachTip(B.rule, { C.gold .. "爆本规则预设|r", "点击依次切换：5次/60分 → 10次/60分 → 3次/60分 → 1次/60分", "更多设置请点右上角「设置」" })
+  ApplyTab()
+end
+
+local function EnsureMain()
+  if not main then
+    BuildMain()
+  end
+end
+
+function UI.Show()
+  if not DS.db then
+    return
+  end
+  DS.data = DS.data or DS.Data()
+  EnsureMain()
+  main:Show()
+  UI.RefreshMain()
+end
+
+function UI.Hide()
+  if main then
+    main:Hide()
+  end
+end
+
+function UI.Toggle()
+  if main and main:IsShown() then
+    main:Hide()
+  else
+    UI.Show()
+  end
+end
+
+function UI.ResetPos()
+  if not DS.db then
+    return
+  end
+  DS.db.settings.hudPos = { to = "BOTTOM", x = 0, y = 250 }
+  DS.db.settings.mainPos = { to = "CENTER", x = 0, y = 40 }
+  DS.db.settings.hud = "always"
+  DS.db.settings.hudSet = true
+  if hud and not InCombat() then
+    hud:ClearAllPoints()
+    hud:SetPoint("BOTTOM", UIParent, "BOTTOM", 0, 250)
+  end
+  if main and not InCombat() then
+    main:ClearAllPoints()
+    main:SetPoint("CENTER", UIParent, "CENTER", 0, 40)
+  end
+  DS.Refresh()
+end
+
+-- 每秒一次，有别的事件时也会叫：小面板和开着的主窗口都更新一遍
+function UI.Refresh()
+  if not DS.db then
+    return
+  end
+  EnsureHud()
+  UI.UpdateHud()
+  pcall(UpdateMinimapBtn)
+  if main and main:IsShown() then
+    UI.RefreshMain()
+  end
+end
+
+function UI.ExportFrame()
+  return exportFrame
+end
+
+function UI.ResetFilters()
+  allChars = false
+  expenseFilter = "all"
+end
+
+-- 给诊断和测试用的
+function UI.Main()
+  return main
+end
+
+function UI.Hud()
+  return hud
+end
+
+UI.Rows = rows
+UI.COLS = COLS
+UI.TABS = tabButtons
+UI.Tab = function()
+  return tab
+end
+UI.ROWS = ROWS
+-- 布局核对用的几个数（tools/ds_layout.lua）
+UI.SIZE = { MAIN_W = MAIN_W, MAIN_H = MAIN_H, ROW_H = ROW_H, FS_BTN = FS_BTN }
+UI.HUD = { ROWS = HUD_ROWS, MAX_LOCK = MAX_LOCK, FS = HUD_FS, PAD = HUD_PAD, EDGE = HUD_EDGE, LINES = HUD_LINES, METRICS = HudMetrics, NAMES = HUD_NAMES }
+UI.FONT = { FS_TITLE = FS_TITLE, FS_SECTION = FS_SECTION, FS_BIG = FS_BIG, FS_TIME = FS_TIME, FS_BODY = FS_BODY, FS_CELL = FS_CELL, FS_SMALL = FS_SMALL }
+UI.AT = { Y_BOTTOM = Y.BOTTOM, Y_BOTTOM2 = Y.BOTTOM2, H_TAB = Y.H_TAB, LOCK = { Y.LOCK, Y.LOCK_STEP }, Y_BLOCKED = Y.BLOCKED, Y_LOCK_HEAD = Y.LOCK_HEAD,
+  Y_LIST_HEAD = Y.LIST_HEAD, Y_LIST = Y.LIST, Y_TAB = Y.TAB, Y_TOP = Y.TOP, H_TOP = Y.H_TOP, Y_LOCK_TITLE = Y.LOCK_TITLE, LOCK_ROWS = LOCK_ROWS }
