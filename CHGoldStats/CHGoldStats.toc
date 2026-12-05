@@ -5,7 +5,7 @@
 ## Notes: CHGoldStats - Tracks real gold income, detailed expenses, player trades, hourly dungeon yield, and instance lockouts. Type /chgs.
 ## Notes-zhCN: CH 收支账本：统计角色每日真实收入、花费明细、玩家交易、副本用时与每小时效率，以及爆本倒计时。输入 /chgs。
 ## Author: CH
-## Version: 1.0.1
+## Version: 1.1.0
 ## IconTexture: Interface\AddOns\CHGoldStats\icon
 ## SavedVariables: CHGOLDSTATS_DB
 ## OptionalDeps: GoldPerHour

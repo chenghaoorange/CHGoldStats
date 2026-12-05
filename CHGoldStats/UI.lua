@@ -34,7 +34,7 @@ local C = {
   header = "|cff8fb8e6",
 }
 
-local main, hud, minimapBtn, exportFrame, settingsFrame
+local main, hud, minimapBtn, exportFrame, settingsFrame, unsoldFrame, RefreshUnsoldUI
 local exportScope = "today"
 local tab, page = "history", 1
 local allChars = false -- 主窗口视角：false 当前角色，true 全部角色
@@ -399,11 +399,13 @@ local function AppendUnsoldLines(lines, unsoldItems, maxShown)
       local name = DS.ItemName(item.id)
       local unitText = DS.Money(item.unitPrice or 0)
       local totalText = DS.Money(item.totalPrice or 0)
+      local srcText = item.sourceLabel or "估价"
       if (item.count or 1) > 1 then
-        lines[#lines + 1] = string.format("  %s x%d  %s%s|r %s(单价 %s)|r",
-          name, item.count, C.gold, totalText, C.dim, unitText)
+        lines[#lines + 1] = string.format("  %s x%d  %s%s|r %s(单价 %s · %s)|r",
+          name, item.count, C.gold, totalText, C.dim, unitText, srcText)
       else
-        lines[#lines + 1] = string.format("  %s  %s%s|r", name, C.gold, totalText)
+        lines[#lines + 1] = string.format("  %s  %s%s|r %s(%s)|r",
+          name, C.gold, totalText, C.dim, srcText)
       end
     else
       restCount = restCount + 1
@@ -2403,6 +2405,9 @@ function UI.RefreshMain()
   if settingsFrame and settingsFrame:IsShown() then
     RefreshSettingsUI()
   end
+  if unsoldFrame and unsoldFrame:IsShown() and RefreshUnsoldUI then
+    RefreshUnsoldUI()
+  end
   if B.charScope then
     B.charScope:SetText(allChars and "全部角色" or "当前角色")
   end
@@ -2437,6 +2442,116 @@ Y.BLOCKED = Y.LOCK + LOCK_ROWS * Y.LOCK_STEP + 4
 Y.BOTTOM = Y.LIST + ROWS * ROW_H + 18
 Y.BOTTOM2 = Y.BOTTOM + Y.H_TAB + 8
 
+-- 未卖出物品管理弹窗：查看价格来源，快捷核销（已卖/自用/分解）或忽略估价
+local unsoldPage = 1
+local UNSOLD_ROWS = 10
+
+RefreshUnsoldUI = function()
+  if not unsoldFrame or not DS.data then
+    return
+  end
+  local total, items = DS.UnsoldLootDetails("today", time(), allChars)
+  items = items or {}
+  local pages = math.max(1, math.ceil(#items / UNSOLD_ROWS))
+  if unsoldPage > pages then unsoldPage = pages end
+  if unsoldPage < 1 then unsoldPage = 1 end
+  unsoldFrame.summary:SetText(string.format("未卖出共 %d 种  合计预估 %s%s|r",
+    #items, C.gold, DS.Money(total or 0)))
+  local startIdx = (unsoldPage - 1) * UNSOLD_ROWS
+  for i = 1, UNSOLD_ROWS do
+    local row = unsoldFrame.rows[i]
+    local item = items[startIdx + i]
+    if item then
+      row.item = item
+      local qtyStr = (item.count or 1) > 1 and (" ×" .. item.count) or ""
+      SetText(row.name, DS.ItemName(item.id) .. qtyStr)
+      row.price:SetText(string.format("%s%s|r %s(%s)|r",
+        C.gold, DS.Money(item.totalPrice or 0), C.dim, item.sourceLabel or "估价"))
+      row.btnSold:SetShown(not allChars)
+      row.btnIgnore:SetShown(not allChars)
+      row:Show()
+    else
+      row.item = nil
+      row:Hide()
+    end
+  end
+  unsoldFrame.empty:SetShown(#items == 0)
+  if unsoldFrame.prevBtn.SetEnabled then unsoldFrame.prevBtn:SetEnabled(unsoldPage > 1) end
+  if unsoldFrame.nextBtn.SetEnabled then unsoldFrame.nextBtn:SetEnabled(unsoldPage < pages) end
+  unsoldFrame.pageTxt:SetText(string.format("%d/%d", unsoldPage, pages))
+  local ignoredCount = 0
+  for _ in pairs(DS.data.ignoredUnsold or {}) do
+    ignoredCount = ignoredCount + 1
+  end
+  unsoldFrame.clearIgnore:SetShown(ignoredCount > 0 and not allChars)
+  if ignoredCount > 0 then
+    unsoldFrame.clearIgnore:SetText(string.format("恢复已忽略(%d)", ignoredCount))
+  end
+end
+
+function UI.ShowUnsold()
+  if not unsoldFrame then
+    unsoldFrame = Panel("CHGoldStatsUnsoldFrame", UIParent, 520, 410)
+    if type(UISpecialFrames) == "table" then
+      table.insert(UISpecialFrames, "CHGoldStatsUnsoldFrame")
+    end
+    unsoldFrame:SetFrameStrata("DIALOG")
+    unsoldFrame:SetPoint("CENTER", 0, 20)
+    MakeDraggable(unsoldFrame, "unsoldPos")
+    AddText(unsoldFrame, C.gold .. "今日未卖出物品明细", 18, 14, 240, 24, FS_SECTION)
+    local close = Button(unsoldFrame, "X", 28, 24, function() unsoldFrame:Hide() end)
+    close:SetPoint("TOPRIGHT", unsoldFrame, "TOPRIGHT", -14, -14)
+    unsoldFrame.summary = AddText(unsoldFrame, "", 18, 42, 480, 20, FS_SMALL)
+    AddText(unsoldFrame, C.dim .. "「核销」标记为已卖/自用（扣减今日预估）；「忽略」永久不计入预期", 18, 62, 480, 18, FS_SMALL)
+    Rule(unsoldFrame, 18, 84, 484, C.border[1], C.border[2], C.border[3], 0.35)
+    unsoldFrame.rows = {}
+    for i = 1, UNSOLD_ROWS do
+      local y = 92 + (i - 1) * 26
+      local row = CreateFrame("Frame", nil, unsoldFrame)
+      row:SetPoint("TOPLEFT", unsoldFrame, "TOPLEFT", 18, -y)
+      row:SetSize(484, 24)
+      row.name = AddText(row, "", 0, 3, 210, 18, FS_SMALL)
+      row.price = AddText(row, "", 214, 3, 154, 18, FS_SMALL, "RIGHT")
+      row.btnSold = Button(row, "核销", 48, 20, function()
+        if row.item then
+          DS.NoteSoldItem(row.item.id, row.item.count or 1)
+          DS.Refresh()
+        end
+      end)
+      row.btnSold:SetPoint("RIGHT", row, "RIGHT", -54, 0)
+      row.btnIgnore = Button(row, "忽略", 48, 20, function()
+        if row.item then
+          DS.IgnoreUnsoldItem(row.item.id, true)
+        end
+      end)
+      row.btnIgnore:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+      unsoldFrame.rows[i] = row
+    end
+    unsoldFrame.empty = AddText(unsoldFrame, C.dim .. "暂无未卖出物品（全部已变现或已核销）", 18, 190, 484, 24, FS_SMALL, "CENTER")
+    unsoldFrame.prevBtn = Button(unsoldFrame, "上一页", 64, 24, function()
+      unsoldPage = math.max(1, unsoldPage - 1)
+      RefreshUnsoldUI()
+    end)
+    unsoldFrame.prevBtn:SetPoint("BOTTOMLEFT", unsoldFrame, "BOTTOMLEFT", 18, 14)
+    unsoldFrame.pageTxt = AddText(unsoldFrame, "1/1", 88, 376, 56, 20, FS_SMALL, "CENTER")
+    unsoldFrame.nextBtn = Button(unsoldFrame, "下一页", 64, 24, function()
+      unsoldPage = unsoldPage + 1
+      RefreshUnsoldUI()
+    end)
+    unsoldFrame.nextBtn:SetPoint("BOTTOMLEFT", unsoldFrame, "BOTTOMLEFT", 150, 14)
+    unsoldFrame.clearIgnore = Button(unsoldFrame, "恢复已忽略", 120, 24, function()
+      if DS.data then
+        DS.data.ignoredUnsold = {}
+        DS.Refresh()
+      end
+    end)
+    unsoldFrame.clearIgnore:SetPoint("BOTTOMRIGHT", unsoldFrame, "BOTTOMRIGHT", -18, 14)
+  end
+  RefreshUnsoldUI()
+  unsoldFrame:Show()
+  return unsoldFrame
+end
+
 -- 顶部今日收支概览悬停提示：展示收入/花费/净余关系，以及预计收益中未卖出物品清单与价格
 local function TodayBarHoverLines()
   local now = time()
@@ -2454,6 +2569,7 @@ local function TodayBarHoverLines()
     string.format("预计收益：%s  %s(净余 + 未卖出物品)|r", CoinText(expTotal), C.dim),
   }
   AppendUnsoldLines(lines, unsoldItems, 15)
+  lines[#lines + 1] = C.dim .. "左键点击此栏可管理 / 核销未卖出物品|r"
   return lines
 end
 
@@ -2482,6 +2598,11 @@ local function BuildMain()
     local onDragStop = main:GetScript("OnDragStop")
     if onDragStop then onDragStop(main) end
   end)
+  todayTipFrame:SetScript("OnMouseUp", DS.Try("未卖出明细", function(_, button)
+    if button == "LeftButton" and not main.moved then
+      UI.ShowUnsold()
+    end
+  end))
   AttachTip(todayTipFrame, TodayBarHoverLines)
   main.todayBar = AddText(todayTipFrame, "", 0, 5, MAIN_W - 260, 22, FS_SMALL, "RIGHT")
   local btnSet = Button(main, "设置", 48, 26, function()

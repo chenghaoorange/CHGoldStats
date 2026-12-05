@@ -334,7 +334,21 @@ function DS.Data()
   d.incomes = d.incomes or {} -- 收入明细：{ at, amount, kind, detail, zone, count, sub }，旧的在前
   d.expenses = d.expenses or {} -- 花费明细：{ at, amount, kind, detail, zone }，旧的在前
   d.trades = d.trades or {} -- 玩家交易记录：{ at, target, giveMoney, takeMoney, giveItems, takeItems, zone }，旧的在前
-  d.soldToday = d.soldToday or { dayKey = DS.PeriodKey(time(), "day"), items = {} } -- 今日已卖出物品数量，用于扣减未卖出物品预估避免重复计入
+  d.soldByDay = d.soldByDay or {} -- 按天已卖出/核销物品：[YYYY-MM-DD] = { [itemID] = qty }
+  d.ignoredUnsold = d.ignoredUnsold or {} -- 手动忽略估价的物品：[itemID] = true
+  -- 兼容从 v1.0.x 升级：将旧版 soldToday 迁移到 soldByDay
+  if type(d.soldToday) == "table" and Text(d.soldToday.dayKey) and type(d.soldToday.items) == "table" and not d.soldToday.migrated then
+    local dayMap = d.soldByDay[d.soldToday.dayKey] or {}
+    for sid, sq in pairs(d.soldToday.items) do
+      local numId = tonumber(sid)
+      local q = tonumber(sq) or 0
+      if numId and q > 0 then
+        dayMap[numId] = (dayMap[numId] or 0) + q
+      end
+    end
+    d.soldByDay[d.soldToday.dayKey] = dayMap
+    d.soldToday.migrated = true
+  end
   DS.key = key
   return d
 end
@@ -1437,18 +1451,79 @@ function DS.ClearPendingCraft(itemName, itemID)
   return removed
 end
 
-function DS.NoteSoldItem(itemID, qty)
+function DS.NoteSoldItem(itemID, qty, dayKey)
   local data = DS.data
   local id = tonumber(itemID)
   local q = tonumber(qty) or 1
   if not data or not id or q <= 0 then
     return
   end
-  local todayKey = DS.PeriodKey(time(), "day")
-  if type(data.soldToday) ~= "table" or data.soldToday.dayKey ~= todayKey then
-    data.soldToday = { dayKey = todayKey, items = {} }
+  local dk = Text(dayKey) and dayKey or DS.PeriodKey(time(), "day")
+  data.soldByDay = data.soldByDay or {}
+  data.soldByDay[dk] = data.soldByDay[dk] or {}
+  data.soldByDay[dk][id] = (data.soldByDay[dk][id] or 0) + q
+end
+
+-- 按物品名称匹配当前未卖出物品并核销（用于邮箱主题“拍卖成功：xxx”无链接时）
+function DS.NoteSoldByName(itemName, qty)
+  if not Text(itemName) or itemName == "" then
+    return false
   end
-  data.soldToday.items[id] = (data.soldToday.items[id] or 0) + q
+  local cleanTarget = itemName:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("^%[", ""):gsub("%]$", ""):match("^%s*(.-)%s*$")
+  if not cleanTarget or cleanTarget == "" then
+    return false
+  end
+  local _, items = DS.UnsoldLootDetails("all", time(), false)
+  for _, entry in ipairs(items or {}) do
+    local rawName = DS.ItemName(entry.id)
+    local cleanName = tostring(rawName):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("^.*|h%[(.-)%]|h.*$", "%1"):match("^%s*(.-)%s*$")
+    if cleanName == cleanTarget then
+      DS.NoteSoldItem(entry.id, qty or 1)
+      return true
+    end
+  end
+  return false
+end
+
+-- 设置或切换忽略未卖出物品估价
+function DS.IgnoreUnsoldItem(itemID, ignore)
+  local data = DS.data
+  local id = tonumber(itemID)
+  if not data or not id then
+    return false
+  end
+  data.ignoredUnsold = data.ignoredUnsold or {}
+  if ignore == nil then
+    data.ignoredUnsold[id] = not data.ignoredUnsold[id] or nil
+  elseif ignore then
+    data.ignoredUnsold[id] = true
+  else
+    data.ignoredUnsold[id] = nil
+  end
+  DS.Refresh()
+  return data.ignoredUnsold[id] == true
+end
+
+-- 按输入字符串（物品ID或名称）查找未卖出物品 ID
+function DS.ResolveUnsoldItemID(query)
+  local q = Text(query) and query:match("^%s*(.-)%s*$") or ""
+  if q == "" then
+    return nil
+  end
+  local num = tonumber(q) or tonumber(q:match("|Hitem:(%-?%d+)"))
+  if num then
+    return num
+  end
+  local cleanQ = q:gsub("^%[", ""):gsub("%]$", "")
+  local _, items = DS.UnsoldLootDetails("all", time(), false)
+  for _, entry in ipairs(items or {}) do
+    local rawName = DS.ItemName(entry.id)
+    local cleanName = tostring(rawName):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("^.*|h%[(.-)%]|h.*$", "%1"):match("^%s*(.-)%s*$")
+    if cleanName == cleanQ then
+      return entry.id
+    end
+  end
+  return nil
 end
 
 -- 扫描当前背包所有物品的数量映射（用于商人卖店差值扣减，兼容一键卖垃圾与第三方卖店插件）
@@ -1541,6 +1616,38 @@ function DS.OnMerchantBagUpdate()
     DS.DiffMerchantSnap(nowTime)
   else
     merchantBagSnap = ScanBagItemCounts()
+  end
+end
+
+local disenchantStartSnap = nil
+local disenchantPendingAt = nil
+
+function DS.OnDisenchantCastStart()
+  disenchantStartSnap = ScanBagItemCounts()
+end
+
+function DS.OnDisenchantCastSucceeded(nowTime)
+  DS.lastDisenchantAt = nowTime or time()
+  disenchantPendingAt = DS.lastDisenchantAt
+end
+
+function DS.OnBagUpdateDelayed()
+  DS.OnMerchantBagUpdate()
+  if disenchantPendingAt and (time() - disenchantPendingAt) <= 2 and disenchantStartSnap then
+    local curr = ScanBagItemCounts()
+    local changed = 0
+    for id, prevQty in pairs(disenchantStartSnap) do
+      local currQty = curr[id] or 0
+      if prevQty > currQty then
+        DS.NoteSoldItem(id, prevQty - currQty)
+        changed = changed + 1
+      end
+    end
+    disenchantStartSnap = nil
+    disenchantPendingAt = nil
+    if changed > 0 then
+      DS.Refresh()
+    end
   end
 end
 
@@ -2267,21 +2374,36 @@ function DS.DeleteIncome(rec)
   return false
 end
 
--- 计算未卖出物品预估价值及明细（今日副本拾取物减去已卖出记录，避免重复计入）
+-- 判断 dayKey（YYYY-MM-DD）是否落在指定统计周期内（today / week / month / all）
+local function MatchDayKey(which, dayKey, now)
+  if type(dayKey) ~= "string" then
+    return false
+  end
+  if which == "all" then
+    return true
+  elseif which == "today" then
+    return dayKey == DS.PeriodKey(now, "day")
+  elseif which == "month" then
+    return dayKey:sub(1, 7) == DS.PeriodKey(now, "month")
+  elseif which == "week" then
+    local y, m, d = dayKey:match("^(%d+)-(%d+)-(%d+)$")
+    if not y then
+      return false
+    end
+    local t = time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12, min = 0, sec = 0 })
+    return DS.PeriodKey(t, "week") == DS.PeriodKey(now, "week")
+  end
+  return false
+end
+
+-- 计算未卖出物品预估价值及明细（按周期扣减 soldByDay 已卖出记录与忽略物品，避免重复计入）
 local function CalcUnsoldLoot(which, now, allChars, wantDetails)
   which = which or "today"
   now = now or time()
-  local todayKey = DS.PeriodKey(now, "day")
-  local weekKey = DS.PeriodKey(now, "week")
-  local monthKey = DS.PeriodKey(now, "month")
   local function matchRun(r)
     local t = r and (r.at or r.startedAt)
     if not t then return false end
-    if which == "all" then return true end
-    if which == "today" then return DS.PeriodKey(t, "day") == todayKey end
-    if which == "week" then return DS.PeriodKey(t, "week") == weekKey end
-    if which == "month" then return DS.PeriodKey(t, "month") == monthKey end
-    return false
+    return MatchDayKey(which, DS.PeriodKey(t, "day"), now)
   end
   local total = 0
   local allItems = wantDetails and {} or nil
@@ -2311,20 +2433,40 @@ local function CalcUnsoldLoot(which, now, allChars, wantDetails)
     if charData.farm and matchRun(charData.farm) then
       addRunItems(charData.farm)
     end
-    if type(charData.soldToday) == "table" and charData.soldToday.dayKey == todayKey then
+    -- 按天扣减已卖出/核销物品（支持 today/week/month/all 全周期）
+    local soldDays = {}
+    if type(charData.soldByDay) == "table" then
+      for dk, items in pairs(charData.soldByDay) do
+        if MatchDayKey(which, dk, now) and type(items) == "table" then
+          soldDays[dk] = true
+          for id, sq in pairs(items) do
+            if itemMap[id] then
+              itemMap[id] = math.max(0, itemMap[id] - (tonumber(sq) or 0))
+            end
+          end
+        end
+      end
+    end
+    -- 兼容尚未迁移的旧版 soldToday
+    if type(charData.soldToday) == "table" and not charData.soldToday.migrated
+      and Text(charData.soldToday.dayKey) and not soldDays[charData.soldToday.dayKey]
+      and MatchDayKey(which, charData.soldToday.dayKey, now) then
       for id, sq in pairs(charData.soldToday.items or {}) do
         if itemMap[id] then
           itemMap[id] = math.max(0, itemMap[id] - (tonumber(sq) or 0))
         end
       end
     end
+    local ignored = type(charData.ignoredUnsold) == "table" and charData.ignoredUnsold or nil
     local sum = 0
     for id, cnt in pairs(itemMap) do
-      if cnt > 0 then
+      if cnt > 0 and not (ignored and ignored[id]) then
         local p = DS.ItemPrice(id)
         if p and p > 0 then
           sum = sum + p * cnt
           if allItems then
+            local src = DS.priceSource and DS.priceSource[id] or nil
+            local srcLabel = (DS.PRICE_LABEL and src and DS.PRICE_LABEL[src]) or "估价"
             local entry = allItems[id]
             if entry then
               entry.count = entry.count + cnt
@@ -2335,6 +2477,8 @@ local function CalcUnsoldLoot(which, now, allChars, wantDetails)
                 count = cnt,
                 unitPrice = p,
                 totalPrice = p * cnt,
+                source = src,
+                sourceLabel = srcLabel,
               }
             end
           end
@@ -2568,16 +2712,25 @@ function DS.SyncLedgerStart(now)
   return l
 end
 
--- 清理太久的按天台账
+-- 清理太久的按天台账及按天已卖出记录
 function DS.PurgeLedger(now)
   local data = DS.data
-  if not data or type(data.ledger) ~= "table" then
+  if not data then
     return
   end
   local cutoff = DS.PeriodKey((now or time()) - LEDGER_KEEP_DAYS * 86400, "day")
-  for dayKey in pairs(data.ledger) do
-    if type(dayKey) == "string" and dayKey < cutoff then
-      data.ledger[dayKey] = nil
+  if type(data.ledger) == "table" then
+    for dayKey in pairs(data.ledger) do
+      if type(dayKey) == "string" and dayKey < cutoff then
+        data.ledger[dayKey] = nil
+      end
+    end
+  end
+  if type(data.soldByDay) == "table" then
+    for dayKey in pairs(data.soldByDay) do
+      if type(dayKey) == "string" and dayKey < cutoff then
+        data.soldByDay[dayKey] = nil
+      end
     end
   end
 end
@@ -2611,25 +2764,8 @@ function DS.BagLedger(which, now, allChars)
   which = which or "today"
   now = now or time()
   local out = { net = 0, income = 0, expense = 0, loot = 0, quest = 0, vendor = 0, repair = 0, mail = 0, trade = 0, hasData = false }
-  local todayKey = DS.PeriodKey(now, "day")
-  local weekKey = DS.PeriodKey(now, "week")
-  local monthKey = DS.PeriodKey(now, "month")
   local function matchDay(dayKey)
-    if which == "all" then
-      return true
-    elseif which == "today" then
-      return dayKey == todayKey
-    elseif which == "month" then
-      return dayKey:sub(1, 7) == monthKey
-    elseif which == "week" then
-      local y, m, d = dayKey:match("^(%d+)-(%d+)-(%d+)$")
-      if not y then
-        return false
-      end
-      local t = time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12, min = 0, sec = 0 })
-      return DS.PeriodKey(t, "week") == weekKey
-    end
-    return false
+    return MatchDayKey(which, dayKey, now)
   end
   local function addChar(charData)
     if type(charData) ~= "table" then
@@ -2928,6 +3064,12 @@ function DS.OnMoney()
     DS.RecordIncome(delta, kind, detail, nowTime, quality, itemID, qty, itemName)
     if kind == "vendor" or FrameShown("MerchantFrame") then
       DS.OnMerchantIncome(nowTime)
+    elseif kind == "auction" then
+      if itemID then
+        DS.NoteSoldItem(itemID, qty or 1)
+      elseif Text(itemName) and itemName ~= "" then
+        DS.NoteSoldByName(itemName, qty or 1)
+      end
     end
   end
   -- 卖店/修装/邮件/交易只影响今日收支台账，不再塞进单趟副本效率，避免一次性卖存货拉爆每小时或重复计算
@@ -3109,6 +3251,7 @@ function DS.OnLoot(msg)
     and not FrameShown("MailFrame") and not FrameShown("MerchantFrame")
     and not FrameShown("AuctionFrame") and not FrameShown("AuctionHouseFrame")
     and not FrameShown("TradeFrame") and not FrameShown("QuestFrame") and not FrameShown("GossipFrame")
+    and not FrameShown("BankFrame") and not FrameShown("GuildBankFrame")
   -- 消息内容有时是 secret：不碰
   if not inDungeon and not canFarm then
     return
@@ -4354,7 +4497,7 @@ for _, name in ipairs({
   events:RegisterEvent(name)
 end
 -- 这两个在有的版本里没有，注册不上也不碍事
-for _, name in ipairs({ "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_SUCCEEDED" }) do
+for _, name in ipairs({ "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED" }) do
   pcall(events.RegisterEvent, events, name)
 end
 -- UNIT_DIED：首领单位死的时候带着单位标签来一条（Forever、12.0 起的客户端才有这个事件）。
@@ -4401,9 +4544,13 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.ScanBosses()
   elseif event == "ENCOUNTER_END" then
     DS.OnEncounterEnd(arg2, arg4)
+  elseif event == "UNIT_SPELLCAST_START" then
+    if DS.Usable(arg1) and arg1 == "player" then
+      DS.OnDisenchantCastStart()
+    end
   elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
     if DS.Usable(arg1) and arg1 == "player" and DS.Usable(arg3) and tonumber(arg3) == 13262 then
-      DS.lastDisenchantAt = time()
+      DS.OnDisenchantCastSucceeded(time())
     end
   elseif event == "PLAYER_DEAD" then
     DS.OnPlayerDead()
@@ -4412,7 +4559,7 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "MERCHANT_SHOW" then
     DS.ResetMerchantSnap()
   elseif event == "BAG_UPDATE_DELAYED" then
-    DS.OnMerchantBagUpdate()
+    DS.OnBagUpdateDelayed()
   elseif event == "MERCHANT_CLOSED" then
     DS.CloseMerchantSnap()
   elseif event == "TRADE_SHOW" or event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
@@ -4582,6 +4729,8 @@ function DS.Slash(input)
       DS.data.farms = {}
       DS.data.farm = nil
       DS.data.soldToday = nil
+      DS.data.soldByDay = {}
+      DS.data.ignoredUnsold = {}
       DS.last = nil
       DS.lastFarm = nil
       DS.lastMoney = GetMoneySafe()
@@ -4638,6 +4787,41 @@ function DS.Slash(input)
   elseif cmd == "merge" then
     local n = DS.MergeSameCDRuns(tonumber(rest))
     DS.Print(n > 0 and string.format("已合并 %d 条相近的同副本记录。", n) or "没有发现需要合并的相近同副本记录。")
+  elseif cmd == "sold" then
+    local qName, qCount = rest:match("^(.-)%s+(%d+)$")
+    local target = qName or rest
+    local qty = tonumber(qCount) or 1
+    local id = DS.ResolveUnsoldItemID(target)
+    if id then
+      DS.NoteSoldItem(id, qty)
+      DS.Refresh()
+      DS.Print(string.format("已手动核销 %s ×%d（不再计入未卖出预估）。", DS.ItemName(id), qty))
+    else
+      DS.Print("未找到匹配的未卖出物品。用法：/chgs sold <物品ID或名称> [数量]")
+    end
+  elseif cmd == "ignore" then
+    if rest == "clear" then
+      DS.data.ignoredUnsold = {}
+      DS.Refresh()
+      DS.Print("已清空未卖出物品的忽略估价列表。")
+    elseif rest == "list" or rest == "" then
+      local n = 0
+      for id in pairs(DS.data.ignoredUnsold or {}) do
+        n = n + 1
+        DS.Print("  忽略估价：" .. DS.ItemName(id) .. "（ID " .. tostring(id) .. "）")
+      end
+      if n == 0 then
+        DS.Print("当前没有被忽略估价的物品。用法：/chgs ignore <物品ID或名称>（再输一次取消；/chgs ignore clear 清空）")
+      end
+    else
+      local id = DS.ResolveUnsoldItemID(rest)
+      if id then
+        local on = DS.IgnoreUnsoldItem(id)
+        DS.Print((on and "已忽略未卖出估价：" or "已恢复未卖出估价：") .. DS.ItemName(id))
+      else
+        DS.Print("未找到匹配物品。用法：/chgs ignore <物品ID或名称>")
+      end
+    end
   elseif cmd == "center" or cmd == "pos" then
     if DS.UI and DS.UI.ResetPos then
       DS.UI.ResetPos()
