@@ -1799,20 +1799,25 @@ local function FillFarm(row, rec, maxAmt)
   row:Show()
 end
 
--- 切换页签：列的位置和标题跟着换
+-- 切换页签：列的位置和标题跟着换（表头与数据列共用同一套坐标/宽度）
+local function ApplyColLayout(fs, parent, col)
+  fs:ClearAllPoints()
+  fs:SetPoint("LEFT", parent, "LEFT", col and col.x or 0, 0)
+  fs:SetWidth(col and col.w or 0.01)
+  fs:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+end
+
 local function ApplyTab()
   local cols = COLS[tab]
   for i = 1, 6 do
     local col = cols[i] -- 这个页签用不到的列（高价值掉落只有 5 列）：清空、缩到看不见
     local title = col and ((i == 1 and PERIOD_HEAD[tab]) or col.title) or ""
-    main.headers[i]:SetText(C.header .. title .. "|r")
-    main.headers[i]:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+    local head = main.headers[i]
+    ApplyColLayout(head, main.headerBar, col)
+    head:SetText(C.header .. title .. "|r")
     for r = 1, ROWS do
       local cell = rows[r].cells[i]
-      cell:ClearAllPoints()
-      cell:SetPoint("LEFT", rows[r], "LEFT", col and col.x or 0, 0)
-      cell:SetWidth(col and col.w or 0.01)
-      cell:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+      ApplyColLayout(cell, rows[r], col)
       if not col then
         cell:SetText("")
       end
@@ -2692,6 +2697,7 @@ local function BuildMain()
 
   -- 列表的表头和行。列表从窗口左边 20 的地方开始
   local list = CreateFrame("Frame", nil, main)
+  main.headerBar = list
   list:SetSize(MAIN_W - 40, ROW_H)
   list:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -Y.LIST_HEAD)
   for i = 1, 6 do
