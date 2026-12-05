@@ -2248,28 +2248,34 @@ local function RefreshSettingsUI()
   end
 end
 
+-- 统一的二级弹窗容器：强制使用高层级与 99% 不透明深色底，避免叠在主窗口上透出下层文字
+local function ModalPanel(name, width, height, title, posKey)
+  local f = Panel(name, UIParent, width, height)
+  f:SetFrameStrata("FULLSCREEN_DIALOG")
+  if f.SetFrameLevel then pcall(f.SetFrameLevel, f, 100) end
+  ShadeInset(f, 3, 0.05, 0.06, 0.09, 0.99)
+  f:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+  MakeDraggable(f, posKey)
+  if type(UISpecialFrames) == "table" then
+    table.insert(UISpecialFrames, name)
+  end
+  local hdr = f:CreateTexture(nil, "BACKGROUND")
+  hdr:SetColorTexture(C.headerBg[1], C.headerBg[2], C.headerBg[3], C.headerBg[4])
+  hdr:SetPoint("TOPLEFT", f, "TOPLEFT", 3, -3)
+  hdr:SetPoint("TOPRIGHT", f, "TOPRIGHT", -3, -3)
+  hdr:SetHeight(36)
+  Rule(f, 3, 39, width - 6, C.accent[1], C.accent[2], C.accent[3], 0.45)
+  AddText(f, title, 16, 11, width - 64, 22, FS_SECTION)
+  local close = Button(f, "X", 30, 24, function()
+    f:Hide()
+  end)
+  close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -9)
+  return f
+end
+
 function UI.ShowSettings()
   if not settingsFrame then
-    settingsFrame = Panel("CHGoldStatsSettingsFrame", UIParent, 460, 428)
-    settingsFrame:SetFrameStrata("FULLSCREEN_DIALOG")
-    if settingsFrame.SetFrameLevel then pcall(settingsFrame.SetFrameLevel, settingsFrame, 100) end
-    ShadeInset(settingsFrame, 3, 0.05, 0.06, 0.09, 0.99)
-    settingsFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
-    MakeDraggable(settingsFrame, "settingsPos")
-    if type(UISpecialFrames) == "table" then
-      table.insert(UISpecialFrames, "CHGoldStatsSettingsFrame")
-    end
-    local hdr = settingsFrame:CreateTexture(nil, "BACKGROUND")
-    hdr:SetColorTexture(C.headerBg[1], C.headerBg[2], C.headerBg[3], C.headerBg[4])
-    hdr:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 3, -3)
-    hdr:SetPoint("TOPRIGHT", settingsFrame, "TOPRIGHT", -3, -3)
-    hdr:SetHeight(36)
-    Rule(settingsFrame, 3, 39, 454, C.accent[1], C.accent[2], C.accent[3], 0.45)
-    AddText(settingsFrame, C.gold .. "CH 收支账本 · 设置|r", 16, 11, 260, 22, FS_SECTION)
-    local close = Button(settingsFrame, "X", 30, 24, function()
-      settingsFrame:Hide()
-    end)
-    close:SetPoint("TOPRIGHT", settingsFrame, "TOPRIGHT", -12, -9)
+    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", 460, 428, C.gold .. "CH 收支账本 · 设置|r", "settingsPos")
 
     local c = {}
     settingsFrame.ctrls = c
@@ -2491,22 +2497,13 @@ end
 
 function UI.ShowUnsold()
   if not unsoldFrame then
-    unsoldFrame = Panel("CHGoldStatsUnsoldFrame", UIParent, 520, 410)
-    if type(UISpecialFrames) == "table" then
-      table.insert(UISpecialFrames, "CHGoldStatsUnsoldFrame")
-    end
-    unsoldFrame:SetFrameStrata("DIALOG")
-    unsoldFrame:SetPoint("CENTER", 0, 20)
-    MakeDraggable(unsoldFrame, "unsoldPos")
-    AddText(unsoldFrame, C.gold .. "今日未卖出物品明细", 18, 14, 240, 24, FS_SECTION)
-    local close = Button(unsoldFrame, "X", 28, 24, function() unsoldFrame:Hide() end)
-    close:SetPoint("TOPRIGHT", unsoldFrame, "TOPRIGHT", -14, -14)
-    unsoldFrame.summary = AddText(unsoldFrame, "", 18, 42, 480, 20, FS_SMALL)
-    AddText(unsoldFrame, C.dim .. "「核销」标记为已卖/自用（扣减今日预估）；「忽略」永久不计入预期", 18, 62, 480, 18, FS_SMALL)
-    Rule(unsoldFrame, 18, 84, 484, C.border[1], C.border[2], C.border[3], 0.35)
+    unsoldFrame = ModalPanel("CHGoldStatsUnsoldFrame", 520, 416, C.gold .. "CH 收支账本 · 今日未卖出物品明细|r", "unsoldPos")
+    unsoldFrame.summary = AddText(unsoldFrame, "", 18, 46, 480, 20, FS_SMALL)
+    AddText(unsoldFrame, C.dim .. "「核销」标记为已卖/自用（扣减今日预估）；「忽略」永久不计入预期", 18, 66, 480, 18, FS_SMALL)
+    Rule(unsoldFrame, 18, 88, 484, C.border[1], C.border[2], C.border[3], 0.35)
     unsoldFrame.rows = {}
     for i = 1, UNSOLD_ROWS do
-      local y = 92 + (i - 1) * 26
+      local y = 96 + (i - 1) * 26
       local row = CreateFrame("Frame", nil, unsoldFrame)
       row:SetPoint("TOPLEFT", unsoldFrame, "TOPLEFT", 18, -y)
       row:SetSize(484, 24)
