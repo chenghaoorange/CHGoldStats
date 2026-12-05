@@ -8,7 +8,7 @@ local DS = CHGoldStats
 local UI = {}
 DS.UI = UI
 
-local MAIN_W, MAIN_H = 680, 824
+local MAIN_W, MAIN_H = 910, 824
 local ROWS, ROW_H = 11, 30
 local LOCK_ROWS = 4
 
@@ -38,8 +38,9 @@ local main, hud, minimapBtn, exportFrame, settingsFrame
 local exportScope = "today"
 local tab, page = "history", 1
 local allChars = false -- 主窗口视角：false 当前角色，true 全部角色
-local expenseFilter = "all" -- 花费明细筛选：all / repair / auction / merchant / trade / mail / other
+local expenseFilter, incomeFilter = "all", "all" -- 明细筛选
 local EXPENSE_FILTERS = { "all", "repair", "auction", "merchant", "trade", "mail", "other" }
+local INCOME_FILTERS = { "all", "auction", "trade", "vendor", "quest", "loot", "mail" }
 local RULE_PRESETS = { { 5, 60 }, { 10, 60 }, { 3, 60 }, { 1, 60 } }
 local clearArmed = 0
 local rows = {}
@@ -76,12 +77,19 @@ local COLS = {
   day = PERIOD_COLS,
   week = PERIOD_COLS,
   month = PERIOD_COLS,
+  -- 收入明细（4 列）
+  incomes = {
+    { x = 0, w = 100, title = "时间" },
+    { x = 106, w = 96, title = "类别" },
+    { x = 208, w = 340, title = "明细" },
+    { x = 554, w = 154, title = "收入", right = true },
+  },
   -- 花费明细（4 列）
   expenses = {
     { x = 0, w = 100, title = "时间" },
-    { x = 106, w = 90, title = "类别" },
-    { x = 202, w = 290, title = "明细" },
-    { x = 498, w = 142, title = "花费", right = true },
+    { x = 106, w = 96, title = "类别" },
+    { x = 208, w = 340, title = "明细" },
+    { x = 554, w = 154, title = "花费", right = true },
   },
   -- 玩家交易（4 列）
   trades = {
@@ -97,6 +105,24 @@ local COLS = {
     { x = 252, w = 200, title = "物品" },
     { x = 458, w = 44, title = "数量", right = true },
     { x = 508, w = 132, title = "参考价", right = true },
+  },
+  -- 拍卖行买卖统计规划（6 列）
+  auction = {
+    { x = 0, w = 220, title = "物品" },
+    { x = 226, w = 54, title = "已卖", right = true },
+    { x = 286, w = 126, title = "成本", right = true },
+    { x = 418, w = 126, title = "拍卖实收", right = true },
+    { x = 550, w = 126, title = "盈亏差价", right = true },
+    { x = 682, w = 118, title = "待售库存", right = true },
+  },
+  -- 野外 Farm（6 列）
+  farms = {
+    { x = 0, w = 100, title = "时间" },
+    { x = 106, w = 180, title = "区域" },
+    { x = 292, w = 80, title = "用时", right = true },
+    { x = 378, w = 132, title = "直接金币", right = true },
+    { x = 516, w = 132, title = "拾取参考", right = true },
+    { x = 654, w = 116, title = "每小时", right = true },
   },
 }
 -- 按天、按周、按月的页签：页签上的字、列表第一列的标题
@@ -350,12 +376,44 @@ local function ShowTip(self)
   if not GameTooltip or not self.tip or #self.tip == 0 then
     return
   end
-  GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+  GameTooltip:SetOwner(self, self.tipAnchor or "ANCHOR_RIGHT")
   GameTooltip:ClearLines()
   for i = 1, #self.tip do
     GameTooltip:AddLine(self.tip[i], 0.9, 0.9, 0.9, true)
   end
   GameTooltip:Show()
+end
+
+-- 将未卖出物品清单追加到悬停提示行中（按总价降序，最多显示 maxShown 条）
+local function AppendUnsoldLines(lines, unsoldItems, maxShown)
+  if not unsoldItems or #unsoldItems == 0 then
+    lines[#lines + 1] = C.dim .. "暂无未卖出物品（预计收益 = 净余）|r"
+    return
+  end
+  lines[#lines + 1] = C.header .. string.format("未卖店/待售物品（共 %d 种）：|r", #unsoldItems)
+  local limit = maxShown or 15
+  local restCount, restTotal = 0, 0
+  for i = 1, #unsoldItems do
+    local item = unsoldItems[i]
+    if i <= limit then
+      local name = DS.ItemName(item.id)
+      local unitText = DS.Money(item.unitPrice or 0)
+      local totalText = DS.Money(item.totalPrice or 0)
+      if (item.count or 1) > 1 then
+        lines[#lines + 1] = string.format("  %s x%d  %s%s|r %s(单价 %s)|r",
+          name, item.count, C.gold, totalText, C.dim, unitText)
+      else
+        lines[#lines + 1] = string.format("  %s  %s%s|r", name, C.gold, totalText)
+      end
+    else
+      restCount = restCount + 1
+      restTotal = restTotal + (item.totalPrice or 0)
+    end
+  end
+  if restCount > 0 then
+    lines[#lines + 1] = string.format("  %s... 其余 %d 种物品合计 %s|r",
+      C.dim, restCount, DS.Money(restTotal))
+  end
 end
 
 local function HideTip()
@@ -484,7 +542,7 @@ local HUD_LINES = {
   -- 第二个是菜单“显示信息”里这一项叫什么。“副本计时”不和菜单里的“重置”重名
   { "title", "标题" }, { "time", "本次用时" }, { "locks", "副本计时" }, { "bosses", "首领数" }, { "items", "获取物品" },
   { "coin", "直接金币" }, { "quest", "任务金币" }, { "vendor", "卖店/修装" }, { "real", "今日收入" },
-  { "expense", "今日花费" }, { "hour", "每小时" }, { "bag", "背包净变" }, { "loot", "拾取参考" }, { "valuables", "高价值掉落" },
+  { "expense", "今日花费" }, { "hour", "每小时" }, { "bag", "背包净变" }, { "expected", "预计总收益" }, { "loot", "拾取参考" }, { "valuables", "高价值掉落" },
 }
 
 -- 钱写成“0g 0s 0c”，字母带颜色（和参考的面板一样）；是 0 的时候整体是灰的，让不是 0 的那几行显眼。
@@ -573,10 +631,15 @@ end
 local function HudHoverLines()
   local now = time()
   local bag = DS.BagLedger("today", now)
+  local realNet = bag.net or ((bag.income or 0) - (bag.expense or 0))
+  local expUnsold, unsoldItems = DS.UnsoldLootDetails("today", now)
+  local expTotal = realNet + (expUnsold or 0)
   local lines = { C.gold .. "今日收支速览|r" }
   lines[#lines + 1] = string.format("今日收入：%s%s|r   今日花费：%s%s|r",
     C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0))
-  lines[#lines + 1] = string.format("今日净余：%s", CoinText(bag.net or 0))
+  lines[#lines + 1] = string.format("今日净余：%s   预计总收益：%s（未卖出约 %s）",
+    CoinText(realNet), CoinText(expTotal), DS.Money(expUnsold or 0))
+  AppendUnsoldLines(lines, unsoldItems, 8)
   local parts = {}
   if (bag.loot or 0) > 0 then parts[#parts + 1] = "拾取 " .. DS.Money(bag.loot) end
   if (bag.quest or 0) > 0 then parts[#parts + 1] = "任务 " .. DS.Money(bag.quest) end
@@ -842,8 +905,14 @@ local function HudCells(scope, run, now)
   local t = DS.Totals(scope, now)
   local runs = DS.data.runs or {}
   local last = runs[#runs]
-  -- 标题右边写哪个副本：正在打的；没在打就看最后一次打完的
-  local dungeon = run and DS.RunTitle(run) or (last and DS.RunTitle(last)) or nil
+  local farm = DS.data.farm
+  local lastFarm = DS.lastFarm or ((DS.data.farms or {})[#(DS.data.farms or {})])
+  -- 标题右边写哪个副本（若正在野外 Farm 或最近一次为野外 Farm，则写野外区域名）
+  local dungeon = run and DS.RunTitle(run)
+    or (farm and ("野外·" .. (farm.name or "野外区域")))
+    or (t.isFarm and lastFarm and ("野外·" .. (lastFarm.name or "野外区域")))
+    or (last and DS.RunTitle(last))
+    or nil
   local titleRight = dungeon or "还没打过副本"
   -- 今天、本周、本月、合计说的不是一个副本：标题右边写时段（每个副本一行的“副本计时”照样有，它说的是最近进过的副本）
   local periodName = DS.SCOPE_LABEL[scope]
@@ -860,23 +929,50 @@ local function HudCells(scope, run, now)
     return (n > 0 and KC.label or KC.zero) .. tostring(n) .. "|r"
   end
   -- “本次”那一行：正在计时的时候是红的；没在计时的时候说的是上一次打完的那一趟，写“上次”
+  local activeTimer = (run ~= nil) or (farm ~= nil)
   local timeName = "用时"
   if scope == "run" then
-    timeName = run and "本次" or "上次"
+    timeName = activeTimer and "本次" or "上次"
   end
-  -- 收支统计随右键菜单“统计”时段联动：today/run/dungeon 看今日，week 看本周，month 看本月，all 看累计
-  local bagScope = (scope == "today" or scope == "week" or scope == "month" or scope == "all") and scope or "today"
-  local scopePrefix = bagScope == "week" and "本周" or (bagScope == "month" and "本月" or (bagScope == "all" and "累计" or "今日"))
+  -- 收支统计随右键菜单“统计”时段联动：run 看本次/上次，dungeon 看当前副本，today/week/month/all 看对应台账周期
+  local isLedgerScope = (scope == "today" or scope == "week" or scope == "month" or scope == "all")
+  local bagScope = isLedgerScope and scope or "today"
+  local scopePrefix
+  if scope == "run" then
+    scopePrefix = activeTimer and "本次" or "上次"
+  elseif scope == "dungeon" then
+    scopePrefix = "副本"
+  elseif scope == "week" then
+    scopePrefix = "本周"
+  elseif scope == "month" then
+    scopePrefix = "本月"
+  elseif scope == "all" then
+    scopePrefix = "累计"
+  else
+    scopePrefix = "今日"
+  end
   local bag = DS.BagLedger(bagScope, now)
-  local scopeIncome = bag.hasData and (bag.income or 0) or math.max(0, t.real)
-  local scopeExpense = bag.hasData and (bag.expense or 0) or 0
-  local bagCell = { label("背包净变"), MoneyText(bag.hasData and bag.net or 0) }
+  local scopeIncome, scopeExpense, bagNet, expTotal, vendorNet
+  if isLedgerScope then
+    scopeIncome = bag.hasData and (bag.income or 0) or math.max(0, t.real)
+    scopeExpense = bag.hasData and (bag.expense or 0) or 0
+    bagNet = bag.hasData and bag.net or 0
+    expTotal = DS.ExpectedIncome(bagScope, now)
+    vendorNet = (bag.vendor or 0) + (bag.repair or 0)
+  else
+    scopeIncome = math.max(0, (t.coin or 0) + (t.quest or 0) + math.max(0, t.vendor or 0))
+    scopeExpense = math.abs(math.min(0, t.repair or 0))
+    bagNet = scopeIncome - scopeExpense
+    expTotal = bagNet + (t.loot or 0)
+    vendorNet = (t.vendor or 0) + (t.repair or 0)
+  end
+  local bagCell = { label("背包净变"), MoneyText(bagNet) }
+  local expectedCell = { label("预计总收益"), MoneyText(expTotal) }
   -- 高价值掉落：这一组里一件也没有时整行不出现，面板上不多出一行 0
   local valuableN, valuableTotal = DS.ValuableTotal(scope, now)
-  local vendorNet = (bag.vendor or 0) + (bag.repair or 0)
   local cells = {
     title = { KC.title .. "CH账本:|r", KC.title .. titleRight .. "|r" },
-    time = { label(timeName), (run and scope == "run") and (KC.timer .. HudClock(t.secs) .. "|r") or (KC.label .. HudClock(t.secs) .. "|r") },
+    time = { label(timeName), (activeTimer and scope == "run") and (KC.timer .. HudClock(t.secs) .. "|r") or (KC.label .. HudClock(t.secs) .. "|r") },
     bosses = { label("首领数"), plain(t.bosses) },
     items = { label("获取物品"), plain(t.items) },
     coin = { label("直接金币"), MoneyText(t.coin) },
@@ -887,11 +983,12 @@ local function HudCells(scope, run, now)
     -- 不足一分钟不算每小时：刚进本那几十秒，按比例换算出来的数会大得离谱
     hour = t.secs >= 60 and { label("每小时"), MoneyText(t.perHour) } or nil,
     bag = bagCell,
+    expected = expectedCell,
     loot = { refLabel("拾取参考"), RefMoneyText(t.loot) },
     valuables = valuableN > 0 and { refLabel("高价值掉落"), KC.gold .. string.format("%d 件 %s", valuableN, DS.Gold(valuableTotal)) .. "|r" } or nil,
   }
   -- 还什么都没有（没在打、一条记录也没有）：除标题外都先不显示，面板只留一行
-  if not run and not last then
+  if not run and not last and not farm and not lastFarm then
     for key in pairs(cells) do
       if key ~= "title" then
         cells[key] = nil
@@ -1062,6 +1159,32 @@ end
 
 -- 设置 → 其他
 local function FillOther(menu)
+  menu:CreateCheckbox("自动切换周期（进本本次/出本今日）", function()
+    return DS.db.settings.autoSwitchScope == true
+  end, function()
+    local nextVal = not DS.db.settings.autoSwitchScope
+    DS.db.settings.autoSwitchScope = nextVal
+    if nextVal then
+      local run = DS.data and DS.data.current
+      DS.ApplyAutoSwitchScope(run and run.inside == true)
+    end
+    DS.Refresh()
+    return KeepOpen()
+  end)
+  menu:CreateCheckbox("野外Farm自动统计（非副本拾取触发）", function()
+    return DS.db.settings.farmEnabled ~= false
+  end, function()
+    DS.db.settings.farmEnabled = DS.db.settings.farmEnabled == false and true or false
+    return KeepOpen()
+  end)
+  for _, sec in ipairs({ 180, 300, 600 }) do
+    menu:CreateRadio(string.format("野外超时停止：%d 分钟", sec / 60), function()
+      return (tonumber(DS.db.settings.farmIdle) or 300) == sec
+    end, function()
+      DS.db.settings.farmIdle = sec
+      return KeepOpen()
+    end)
+  end
   menu:CreateButton("可视化设置…", function()
     Later(UI.ShowSettings)
     return MenuResponse.CloseAll
@@ -1427,6 +1550,72 @@ local function FillExpense(row, ex, maxAmt)
   row:Show()
 end
 
+-- 收入明细的一行和它的提示
+local function IncomeTip(inc)
+  local label = DS.INCOME_LABEL[inc.kind] or "其他收入"
+  local lines = { date("%Y-%m-%d %H:%M:%S", inc.at) .. (inc.char and ("   " .. inc.char) or "") .. (inc.zone and ("   " .. inc.zone) or "") }
+  lines[#lines + 1] = string.format("类别：%s", label)
+  if type(inc.sub) == "table" and #inc.sub > 0 then
+    lines[#lines + 1] = string.format("合并明细（共 %d 笔）：", inc.count or #inc.sub)
+    for _, it in ipairs(inc.sub) do
+      local cnt = (it.count or 1) > 1 and string.format(" ×%d笔", it.count) or ""
+      lines[#lines + 1] = string.format("  · %s%s   +%s", DS.ResolveItemText(it.text or label), cnt, DS.Money(it.amount or 0))
+    end
+  else
+    lines[#lines + 1] = string.format("明细：%s", DS.ResolveItemText(inc.detail or label))
+  end
+  lines[#lines + 1] = string.format("收入：%s", DS.Money(inc.amount or 0, true))
+  if inc.crafted or inc.resale then
+    local cost = tonumber(inc.cost) or 0
+    local profit = tonumber(inc.profit) or ((inc.amount or 0) - cost)
+    local rate = cost > 0 and string.format("（盈亏率 %.1f%%）", profit * 100 / cost) or ""
+    local costTitle = inc.costSource == "resale" and "买入成本" or (inc.costSource == "mixed" and "综合成本" or "制造成本")
+    lines[#lines + 1] = string.format("%s：%s", costTitle, DS.Money(cost))
+    lines[#lines + 1] = string.format("%s：%s%s", profit >= 0 and "赚取差价" or "本次亏损", DS.Money(profit, true), rate)
+    if type(inc.mats) == "table" and #inc.mats > 0 then
+      lines[#lines + 1] = "单件材料参考："
+      for _, m in ipairs(inc.mats) do
+        local srcStr = m.src and (" [" .. m.src .. "]") or ""
+        lines[#lines + 1] = string.format("  · %s ×%d  %s%s", DS.ResolveItemText(m.name or "材料"), m.count or 1, DS.Money((m.unit or 0) * (m.count or 1)), srcStr)
+      end
+    end
+  end
+  if not inc.char then
+    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条收入|r"
+  end
+  return lines
+end
+
+local function FillIncome(row, inc, maxAmt)
+  local label = DS.INCOME_LABEL[inc.kind] or "其他收入"
+  row.cells[1]:SetText(date("%m-%d %H:%M", inc.at))
+  SetText(row.cells[2], label)
+  local text = DS.ResolveItemText(inc.detail or label)
+  if inc.crafted or inc.resale then
+    local p = tonumber(inc.profit) or ((inc.amount or 0) - (inc.cost or 0))
+    local pColor = p >= 0 and C.green or C.red
+    local pWord = p >= 0 and "赚 " or "亏 "
+    text = text .. string.format("  %s(成本 %s | %s%s%s|r)", C.dim, DS.Money(inc.cost or 0), pColor, pWord, DS.Money(math.abs(p)))
+  end
+  if inc.char then
+    text = "[" .. inc.char .. "] " .. text
+  end
+  row.cells[3]:SetText(text)
+  SetText(row.cells[4], CoinText(inc.amount or 0))
+  row.tip = IncomeTip(inc)
+  if not inc.char then
+    row.record, row.recordKind = inc, "income"
+  else
+    row.record, row.recordKind = nil, nil
+  end
+  if maxAmt and maxAmt > 0 and (inc.amount or 0) > 0 then
+    SetRowBar(row, COLS.incomes[4], inc.amount / maxAmt, 0.25, 0.80, 0.35, 0.16)
+  else
+    SetRowBar(row, nil)
+  end
+  row:Show()
+end
+
 -- 玩家交易的一行和它的提示
 local function TradeItemsText(tr)
   local parts = {}
@@ -1523,6 +1712,91 @@ local function FillValuables(row, v)
   row:Show()
 end
 
+local function AuctionItemTip(item)
+  local lines = { C.gold .. (item.name or "拍卖行物品") .. "|r" }
+  if item.soldCount > 0 then
+    lines[#lines + 1] = string.format("已卖出：%d 件   拍卖实收：%s", item.soldCount, DS.Money(item.soldAmount, true))
+    if item.craftedCount > 0 then
+      local avgCost = math.floor(item.craftCost / item.craftedCount + 0.5)
+      local avgSold = math.floor(item.soldAmount / item.soldCount + 0.5)
+      local avgProfit = math.floor(item.profit / item.craftedCount + 0.5)
+      local rate = item.craftCost > 0 and string.format("（%.1f%%）", item.profit * 100 / item.craftCost) or ""
+      lines[#lines + 1] = string.format("投入成本：%s（均价 %s/件）", DS.Money(item.craftCost), DS.Money(avgCost))
+      lines[#lines + 1] = string.format("%s：%s%s（件均 %s/件）", item.profit >= 0 and "赚取差价" or "累计亏损", DS.Money(item.profit, true), rate, DS.Money(avgProfit, true))
+      lines[#lines + 1] = string.format("平均实收：%s/件", DS.Money(avgSold))
+    end
+  end
+  if item.pendingCount > 0 then
+    lines[#lines + 1] = string.format("待售库存：%d 件（冻结成本 %s）", item.pendingCount, DS.Money(item.pendingCost))
+    lines[#lines + 1] = C.dim .. "Shift + 右键：清空该物品待售库存记录|r"
+  end
+  return lines
+end
+
+local function FillAuctionItem(row, item, maxProfit)
+  local disp = item.itemID and DS.ItemName(item.itemID) or (item.name or "")
+  row.cells[1]:SetText(disp)
+  row.cells[2]:SetText(item.soldCount > 0 and (item.soldCount .. " 件") or "-")
+  SetText(row.cells[3], item.craftCost > 0 and DS.Money(item.craftCost) or (C.dim .. "-|r"))
+  SetText(row.cells[4], item.soldAmount > 0 and CoinText(item.soldAmount) or (C.dim .. "-|r"))
+  if item.craftedCount > 0 then
+    SetText(row.cells[5], CoinText(item.profit))
+  else
+    SetText(row.cells[5], C.dim .. "-|r")
+  end
+  if item.pendingCount > 0 then
+    SetText(row.cells[6], string.format("%d件 %s", item.pendingCount, DS.Money(item.pendingCost)))
+  else
+    SetText(row.cells[6], C.dim .. "0|r")
+  end
+  row.tip = AuctionItemTip(item)
+  if item.pendingCount > 0 and not allChars then
+    row.record, row.recordKind = item, "craftPending"
+  else
+    row.record, row.recordKind = nil, nil
+  end
+  if maxProfit and maxProfit > 0 and item.profit ~= 0 then
+    local absP = math.abs(item.profit)
+    if item.profit > 0 then
+      SetRowBar(row, COLS.auction[5], absP / maxProfit, 0.25, 0.80, 0.35, 0.16)
+    else
+      SetRowBar(row, COLS.auction[5], absP / maxProfit, 0.85, 0.25, 0.25, 0.16)
+    end
+  else
+    SetRowBar(row, nil)
+  end
+  row:Show()
+end
+
+local function FarmTip(rec)
+  local lines = { date("%Y-%m-%d %H:%M", rec.at or 0) .. "   " .. (rec.name or "野外区域") }
+  lines[#lines + 1] = string.format("用时 %s，拾取 %d 件物品", DS.Clock(rec.secs or 0), rec.itemCount or DS.ItemCount(rec))
+  lines[#lines + 1] = string.format("直接金币 %s   拾取参考 %s", DS.Money(rec.coin or 0, true), DS.Money(rec.loot or 0))
+  for _, item in ipairs(rec.items or {}) do
+    lines[#lines + 1] = string.format("  %s%s  %s", DS.ItemName(item[1]), item[2] > 1 and (" ×" .. item[2]) or "", DS.Money(item[3]))
+  end
+  lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条野外记录|r"
+  return lines
+end
+
+local function FillFarm(row, rec, maxAmt)
+  local perHour = (not DS.IsShort(rec.secs) and (rec.secs or 0) > 0) and (((rec.coin or 0) + (rec.loot or 0)) * 3600 / rec.secs) or 0
+  row.cells[1]:SetText(date("%m-%d %H:%M", rec.at or 0))
+  SetText(row.cells[2], rec.name or "野外区域")
+  row.cells[3]:SetText(DS.Clock(rec.secs or 0))
+  SetText(row.cells[4], CoinText(rec.coin or 0))
+  SetText(row.cells[5], DS.Money(rec.loot or 0))
+  SetText(row.cells[6], perHour > 0 and DS.Gold(perHour) or "-")
+  row.tip = FarmTip(rec)
+  row.record, row.recordKind = rec, "farm"
+  if maxAmt and maxAmt > 0 and ((rec.coin or 0) + (rec.loot or 0)) > 0 then
+    SetRowBar(row, COLS.farms[5], ((rec.coin or 0) + (rec.loot or 0)) / maxAmt, 0.25, 0.80, 0.35, 0.16)
+  else
+    SetRowBar(row, nil)
+  end
+  row:Show()
+end
+
 -- 切换页签：列的位置和标题跟着换
 local function ApplyTab()
   local cols = COLS[tab]
@@ -1581,6 +1855,26 @@ local function RefreshList()
     end
     local t = DS.Totals("all")
     main.count:SetText(string.format("%d 个副本  %s", total, Strip(CoinText(t.real))))
+  elseif tab == "incomes" then
+    local list = DS.AllIncomes(allChars, incomeFilter)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local sum, maxAmt = 0, 0
+    for _, inc in ipairs(list) do
+      local amt = inc.amount or 0
+      sum = sum + amt
+      if amt > maxAmt then maxAmt = amt end
+    end
+    for i = 1, ROWS do
+      local item = list[total - ((page - 1) * ROWS + i) + 1] -- 新的排在前面
+      rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
+      if item then
+        FillIncome(rows[i], item, maxAmt)
+      else
+        rows[i]:Hide()
+      end
+    end
+    main.count:SetText(string.format("%d 笔  收入 %s", total, DS.Money(sum, true)))
   elseif tab == "expenses" then
     local list = DS.AllExpenses(allChars, expenseFilter)
     total = #list
@@ -1640,6 +1934,46 @@ local function RefreshList()
       end
     end
     main.count:SetText(string.format("%d 件  参考 %s", total, Strip(CoinText(sum))))
+  elseif tab == "auction" then
+    local st = DS.AuctionTradeStats("all", time(), allChars)
+    local list = st.byItem or {}
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local maxProfit = 0
+    for _, it in ipairs(list) do
+      local ap = math.abs(it.profit or 0)
+      if ap > maxProfit then maxProfit = ap end
+    end
+    for i = 1, ROWS do
+      local item = list[(page - 1) * ROWS + i]
+      rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
+      if item then
+        FillAuctionItem(rows[i], item, maxProfit)
+      else
+        rows[i]:Hide()
+      end
+    end
+    main.count:SetText(string.format("%s %s  待售 %d件", st.craftProfit >= 0 and "盈" or "亏", DS.Money(math.abs(st.craftProfit)), st.pendingCount))
+  elseif tab == "farms" then
+    local list = (DS.data and DS.data.farms) or {}
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local sumVal, maxVal = 0, 0
+    for _, f in ipairs(list) do
+      local v = (f.coin or 0) + (f.loot or 0)
+      sumVal = sumVal + v
+      if v > maxVal then maxVal = v end
+    end
+    for i = 1, ROWS do
+      local item = list[total - ((page - 1) * ROWS + i) + 1]
+      rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
+      if item then
+        FillFarm(rows[i], item, maxVal)
+      else
+        rows[i]:Hide()
+      end
+    end
+    main.count:SetText(string.format("%d 次  合计 %s", total, DS.Money(sumVal)))
   else
     local list = DS.Periods(tab, time(), allChars)
     total = #list
@@ -1899,6 +2233,7 @@ local function RefreshSettingsUI()
   c.sound:SetText("爆本解除提示音：" .. (s.soundAlert ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
   c.announce:SetText("打完聊天栏播报：" .. (s.announce ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
   c.epic:SetText("紫装默认高价值：" .. (s.epicValuable ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
+  c.autoScope:SetText("进出本自动切换：" .. (s.autoSwitchScope and (C.green .. "开|r") or (C.grey .. "关|r")))
   local vg = tonumber(s.valuableGold) or 50
   for _, g in ipairs({ 30, 50, 100, 200 }) do
     local b = c["val" .. g]
@@ -1991,6 +2326,15 @@ function UI.ShowSettings()
       DS.db.settings.epicValuable = DS.db.settings.epicValuable == false and true or false
     end)
     AttachTip(c.epic, { C.gold .. "紫装默认收录|r", "开启后，所有紫色及以上品质掉落均自动记入「高价值掉落」，不受金币阈值限制" })
+    PutBtn("autoScope", "", 236, 244, 206, function()
+      local nextVal = not DS.db.settings.autoSwitchScope
+      DS.db.settings.autoSwitchScope = nextVal
+      if nextVal then
+        local run = DS.data and DS.data.current
+        DS.ApplyAutoSwitchScope(run and run.inside == true)
+      end
+    end)
+    AttachTip(c.autoScope, { C.gold .. "自动切换统计周期|r", "开启后：进入副本自动切换为「本次」，离开副本自动切换为「今日」" })
 
     AddText(settingsFrame, C.grey .. "高价值掉落阈值：|r", 18, 282, 140, 20, FS_SMALL)
     for i, g in ipairs({ 30, 50, 100, 200 }) do
@@ -2041,12 +2385,13 @@ function UI.RefreshMain()
     return
   end
   local s = DS.db.settings
-  -- 顶部今日收支概览条
+  -- 顶部今日收支概览条（含预计总收益）
   if main.todayBar then
     local bag = DS.BagLedger("today", time(), allChars)
+    local expTotal = DS.ExpectedIncome("today", time(), allChars)
     local tag = allChars and "今日全账号" or "今日"
-    main.todayBar:SetText(string.format("%s%s  收入 %s%s|r  花费 %s%s|r  净余 %s",
-      C.grey, tag, C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0), CoinText(bag.net or 0)))
+    main.todayBar:SetText(string.format("%s%s  收入 %s%s|r  花费 %s%s|r  净余 %s  预计收益 %s",
+      C.grey, tag, C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0), CoinText(bag.net or 0), CoinText(expTotal)))
   end
   RefreshTop(DS.data.current)
   RefreshLock()
@@ -2064,6 +2409,10 @@ function UI.RefreshMain()
   if B.filter then
     if tab == "expenses" then
       local label = expenseFilter == "all" and "全部" or (DS.EXPENSE_LABEL[expenseFilter] or expenseFilter)
+      B.filter:SetText("筛选：" .. label)
+      B.filter:Show()
+    elseif tab == "incomes" then
+      local label = incomeFilter == "all" and "全部" or (DS.INCOME_LABEL[incomeFilter] or incomeFilter)
       B.filter:SetText("筛选：" .. label)
       B.filter:Show()
     else
@@ -2088,6 +2437,26 @@ Y.BLOCKED = Y.LOCK + LOCK_ROWS * Y.LOCK_STEP + 4
 Y.BOTTOM = Y.LIST + ROWS * ROW_H + 18
 Y.BOTTOM2 = Y.BOTTOM + Y.H_TAB + 8
 
+-- 顶部今日收支概览悬停提示：展示收入/花费/净余关系，以及预计收益中未卖出物品清单与价格
+local function TodayBarHoverLines()
+  local now = time()
+  local bag = DS.BagLedger("today", now, allChars)
+  local realNet = bag.net or ((bag.income or 0) - (bag.expense or 0))
+  local unsoldTotal, unsoldItems = DS.UnsoldLootDetails("today", now, allChars)
+  local expTotal = realNet + (unsoldTotal or 0)
+  local tag = allChars and "今日全账号收支明细" or "今日收支明细"
+  local lines = {
+    C.gold .. tag .. "|r",
+    string.format("收入：%s%s|r   花费：%s-%s|r",
+      C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0)),
+    string.format("净余：%s  %s(收入 - 花费)|r", CoinText(realNet), C.dim),
+    string.format("未卖店/待售物品预估：%s+%s|r", C.gold, DS.Money(unsoldTotal or 0)),
+    string.format("预计收益：%s  %s(净余 + 未卖出物品)|r", CoinText(expTotal), C.dim),
+  }
+  AppendUnsoldLines(lines, unsoldItems, 15)
+  return lines
+end
+
 local function BuildMain()
   main = Panel("CHGoldStatsFrame", UIParent, MAIN_W, MAIN_H)
   if type(UISpecialFrames) == "table" then
@@ -2098,7 +2467,23 @@ local function BuildMain()
   -- 顶部标题栏淡金高光分割线
   Rule(main, 20, 44, MAIN_W - 40, C.accent[1], C.accent[2], C.accent[3], 0.45)
   AddText(main, C.gold .. "CH 收支账本", 20, 14, 130, 26, FS_TITLE)
-  main.todayBar = AddText(main, "", 154, 17, 420, 22, FS_SMALL, "RIGHT")
+  local todayTipFrame = CreateFrame("Frame", nil, main)
+  todayTipFrame:SetPoint("TOPLEFT", main, "TOPLEFT", 154, -12)
+  todayTipFrame:SetSize(MAIN_W - 260, 28)
+  todayTipFrame:SetFrameLevel(main:GetFrameLevel() + 10)
+  todayTipFrame:EnableMouse(true)
+  todayTipFrame.tipAnchor = "ANCHOR_BOTTOM"
+  todayTipFrame:RegisterForDrag("LeftButton")
+  todayTipFrame:SetScript("OnDragStart", function()
+    local onDragStart = main:GetScript("OnDragStart")
+    if onDragStart then onDragStart(main) end
+  end)
+  todayTipFrame:SetScript("OnDragStop", function()
+    local onDragStop = main:GetScript("OnDragStop")
+    if onDragStop then onDragStop(main) end
+  end)
+  AttachTip(todayTipFrame, TodayBarHoverLines)
+  main.todayBar = AddText(todayTipFrame, "", 0, 5, MAIN_W - 260, 22, FS_SMALL, "RIGHT")
   local btnSet = Button(main, "设置", 48, 26, function()
     UI.ShowSettings()
   end)
@@ -2179,10 +2564,13 @@ local function BuildMain()
   AddTab("day", "按天", 40, 148)
   AddTab("week", "按周", 40, 191)
   AddTab("month", "按月", 40, 234)
-  AddTab("expenses", "花费明细", 68, 277)
-  AddTab("trades", "玩家交易", 68, 348)
-  AddTab("valuables", "高价值掉落", 82, 419)
-  main.count = AddText(main, "", 506, Y.TAB + 6, MAIN_W - 526, 20, FS_SMALL, "RIGHT")
+  AddTab("incomes", "收入明细", 68, 277)
+  AddTab("expenses", "花费明细", 68, 348)
+  AddTab("trades", "玩家交易", 68, 419)
+  AddTab("valuables", "高价值掉落", 82, 490)
+  AddTab("auction", "拍卖行买卖", 82, 575)
+  AddTab("farms", "野外Farm", 72, 660)
+  main.count = AddText(main, "", 738, Y.TAB + 6, MAIN_W - 758, 20, FS_SMALL, "RIGHT")
 
   -- 列表的表头和行。列表从窗口左边 20 的地方开始
   local list = CreateFrame("Frame", nil, main)
@@ -2224,10 +2612,16 @@ local function BuildMain()
         ok = DS.DeleteRun(self.record)
       elseif self.recordKind == "expense" then
         ok = DS.DeleteExpense(self.record)
+      elseif self.recordKind == "income" then
+        ok = DS.DeleteIncome(self.record)
       elseif self.recordKind == "trade" then
         ok = DS.DeleteTrade(self.record)
       elseif self.recordKind == "valuable" then
         ok = DS.DeleteValuable(self.record)
+      elseif self.recordKind == "craftPending" then
+        ok = DS.ClearPendingCraft(self.record.name, self.record.itemID) > 0
+      elseif self.recordKind == "farm" then
+        ok = DS.DeleteFarm(self.record)
       end
       if ok then
         HideTip()
@@ -2266,34 +2660,45 @@ local function BuildMain()
   end)
   B.next:SetPoint("TOPLEFT", main, "TOPLEFT", 156, -Y.BOTTOM)
 
-  B.filter = Button(main, "筛选：全部", 98, 30, function()
-    local nextIdx = 1
-    for i, k in ipairs(EXPENSE_FILTERS) do
-      if k == expenseFilter then
-        nextIdx = i % #EXPENSE_FILTERS + 1
-        break
+  B.filter = Button(main, "筛选：全部", 114, 30, function()
+    if tab == "incomes" then
+      local nextIdx = 1
+      for i, k in ipairs(INCOME_FILTERS) do
+        if k == incomeFilter then
+          nextIdx = i % #INCOME_FILTERS + 1
+          break
+        end
       end
+      incomeFilter = INCOME_FILTERS[nextIdx]
+    else
+      local nextIdx = 1
+      for i, k in ipairs(EXPENSE_FILTERS) do
+        if k == expenseFilter then
+          nextIdx = i % #EXPENSE_FILTERS + 1
+          break
+        end
+      end
+      expenseFilter = EXPENSE_FILTERS[nextIdx]
     end
-    expenseFilter = EXPENSE_FILTERS[nextIdx]
     page = 1
     UI.RefreshMain()
   end)
-  B.filter:SetPoint("TOPLEFT", main, "TOPLEFT", 244, -Y.BOTTOM)
-  AttachTip(B.filter, { C.gold .. "按花费类别筛选|r", "点击在 全部 / 修理装备 / 拍卖行 / 商人购买 / 玩家交易 / 邮箱 / 其他花费 之间切换" })
+  B.filter:SetPoint("TOPLEFT", main, "TOPLEFT", 454, -Y.BOTTOM)
+  AttachTip(B.filter, { C.gold .. "按类别筛选明细|r", "在收入明细或花费明细页签下点击切换类别" })
   B.filter:Hide()
 
-  B.charScope = Button(main, "当前角色", 86, 30, function()
+  B.charScope = Button(main, "当前角色", 88, 30, function()
     allChars = not allChars
     page = 1
     UI.RefreshMain()
   end)
-  B.charScope:SetPoint("TOPLEFT", main, "TOPLEFT", 350, -Y.BOTTOM)
-  AttachTip(B.charScope, { C.gold .. "切换角色视角|r", "在“当前角色”和“全部角色（全账号）”之间切换", "影响顶部今日概览、按天/周/月、花费明细与战报导出" })
+  B.charScope:SetPoint("TOPLEFT", main, "TOPLEFT", 576, -Y.BOTTOM)
+  AttachTip(B.charScope, { C.gold .. "切换角色视角|r", "在“当前角色”和“全部角色（全账号）”之间切换", "影响顶部今日概览、按天/周/月、收支明细与战报导出" })
 
-  B.export = Button(main, "导出战报", 82, 30, function()
+  B.export = Button(main, "导出战报", 84, 30, function()
     UI.ShowExport()
   end)
-  B.export:SetPoint("TOPLEFT", main, "TOPLEFT", 444, -Y.BOTTOM)
+  B.export:SetPoint("TOPLEFT", main, "TOPLEFT", 672, -Y.BOTTOM)
   AttachTip(B.export, { C.gold .. "导出收支战报|r", "支持今日 / 本周 / 本月纯文本战报，Ctrl+C 一键复制" })
 
   B.rule = Button(main, "", 126, 30, function()
@@ -2307,7 +2712,7 @@ local function BuildMain()
     end
     DS.Slash(string.format("rule %d %d", nextPreset[1], nextPreset[2]))
   end)
-  B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 534, -Y.BOTTOM)
+  B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 764, -Y.BOTTOM)
   AttachTip(B.rule, { C.gold .. "爆本规则预设|r", "点击依次切换：5次/60分 → 10次/60分 → 3次/60分 → 1次/60分", "更多设置请点右上角「设置」" })
   ApplyTab()
 end

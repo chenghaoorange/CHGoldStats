@@ -13,9 +13,9 @@ _G.CHGoldStats = DS
 local PREFIX = "|cff33ccff[CH账本]|r "
 
 local DEFAULT_SETTINGS = {
-  limit = 5, -- 同一个副本在 window 分钟内最多进几次（国际服热修以后的数；改过的话以自己改的为准）
+  limit = 1, -- 同一个副本在 window 分钟内最多进几次（默认严格 1 次/60 分）
   window = 60, -- 计时的窗口，分钟
-  resetMinutes = 30, -- 副本进去以后多久自动重置（服务器自带的插件按 30 分钟算）
+  resetMinutes = 60, -- 副本进去以后多久自动重置（默认 60 分钟）
   hud = "always", -- 面板：always 一直显示（默认），instance 只在副本里显示，off 不显示
   minRun = 60, -- 在副本里待的时间不到这么多秒的，不记进历史（进本的次数照记）
   finalize = 20, -- 出本后这么多秒还没再进来，就算这一次打完了
@@ -24,8 +24,8 @@ local DEFAULT_SETTINGS = {
   maxRuns = 300, -- 每个角色最多留多少条记录
   shares = { "血色修道院" }, -- 名字里带这些词的副本，共用一个爆本计时
   hudScope = "today", -- 面板显示哪一组数字：today 今天（默认），run 本次，week 本周，month 本月，dungeon 这个副本，all 合计
-  -- 面板默认精简：只显示标题、用时、收入、每小时和爆本计时，其余项默认隐藏（可在右键菜单“显示信息”里按需打开）
-  hudHidden = { bosses = true, items = true, coin = true, quest = true, vendor = true, bag = true, loot = true, valuables = true },
+  -- 面板默认精简：默认显示标题、用时、直接金币、今日收入、每小时、背包净变、预计总收益和爆本计时，其余项可在右键菜单按需打开
+  hudHidden = { bosses = true, items = true, quest = true, vendor = true, expense = true, loot = true, valuables = true },
   hudFont = 13, -- 面板的字号
   hudLocked = false, -- 是否锁定常驻面板位置（防误拖）
   hudAlpha = 0.82, -- 常驻面板背景透明度（0 / 0.5 / 0.82 / 0.95）
@@ -36,8 +36,19 @@ local DEFAULT_SETTINGS = {
   shortMinutes = 3, -- 不到这么多分钟的一趟算“太短”：不计入平均用时、最快一次和每小时（0 是都算）
   valuableGold = 50, -- 一件东西的估价超过这么多金的，记进“高价值掉落”
   epicValuable = true, -- 紫色及以上品质（>= 4）默认视为高价值掉落
+  autoSwitchScope = true, -- 进副本自动切换为“本次”，出副本自动切换为“今日”
+  farmEnabled = true, -- 在非副本拾取时自动触发野外 Farm 收益统计
+  farmIdle = 300, -- 野外 Farm 超过多少秒无拾取自动停止（默认 5 分钟）
   vendorWindow = 300, -- 出本后多少秒内在商人处卖店/修装备，自动归入刚打完的那一趟（默认 5 分钟）
 }
+
+function DS.ApplyAutoSwitchScope(inside)
+  local s = DS.db and DS.db.settings
+  if s and s.autoSwitchScope then
+    s.hudScope = inside and "run" or "today"
+    s.hudScopeSet = true
+  end
+end
 
 -- ---------------------------------------------------------------------------
 -- 小工具
@@ -320,8 +331,10 @@ function DS.Data()
   d.activeCD = d.activeCD or {} -- [副本] = 最近一次未重置副本的 CD 信息（用于识别灭团/出本重进同一 CD）
   d.valuables = d.valuables or {} -- 高价值掉落：{ 时刻, 副本, 物品, 件数, 单价, 值多少, 价的来源 }，旧的在前
   d.ledger = d.ledger or {} -- 按天的背包真实金币台账：[YYYY-MM-DD] = { startMoney, lastMoney, net, income, expense, loot, quest, vendor, repair, mail, trade }
+  d.incomes = d.incomes or {} -- 收入明细：{ at, amount, kind, detail, zone, count, sub }，旧的在前
   d.expenses = d.expenses or {} -- 花费明细：{ at, amount, kind, detail, zone }，旧的在前
   d.trades = d.trades or {} -- 玩家交易记录：{ at, target, giveMoney, takeMoney, giveItems, takeItems, zone }，旧的在前
+  d.soldToday = d.soldToday or { dayKey = DS.PeriodKey(time(), "day"), items = {} } -- 今日已卖出物品数量，用于扣减未卖出物品预估避免重复计入
   DS.key = key
   return d
 end
@@ -347,6 +360,9 @@ function DS.OnLogin()
       end
       for dayKey, l in pairs(d.ledger or {}) do
         cur.ledger[dayKey] = cur.ledger[dayKey] or l
+      end
+      for _, inc in ipairs(d.incomes or {}) do
+        cur.incomes[#cur.incomes + 1] = inc
       end
       for _, ex in ipairs(d.expenses or {}) do
         cur.expenses[#cur.expenses + 1] = ex
@@ -718,6 +734,9 @@ end
 -- first：登录时人已经在副本里（接着算，不算新进一次）
 -- noEntry：这一趟是重新开始计的（右键菜单“重置本次”），人没有出去再进来，不多记一次进本
 local function Begin(info, first, noEntry)
+  if DS.data and DS.data.farm then
+    DS.FinishFarm(false)
+  end
   local now = time()
   local curMoney = GetMoneySafe()
   local run = {
@@ -729,6 +748,7 @@ local function Begin(info, first, noEntry)
   }
   DS.data.current = run
   DS.lastMoney = curMoney
+  DS.ApplyAutoSwitchScope(true)
   if noEntry then
     -- 不算又进了一次
   elseif first then
@@ -793,6 +813,7 @@ local function Reenter(run)
   run.inside, run.syncAt, run.outsideSince = true, now, nil
   run.corpseRun, run.deadAt = nil, nil
   DS.lastMoney = GetMoneySafe()
+  DS.ApplyAutoSwitchScope(true)
   local group = DS.Group(run.name)
   if IsResetSince(group, leftAt) then
     if DS.data and DS.data.activeCD then
@@ -805,6 +826,7 @@ end
 local function Leave(run, now)
   Sync(run, now)
   run.inside, run.outsideSince = false, now
+  DS.ApplyAutoSwitchScope(false)
   local deadOrGhost = (type(UnitIsDeadOrGhost) == "function" and UnitIsDeadOrGhost("player") == true)
     or (type(UnitIsGhost) == "function" and UnitIsGhost("player") == true)
   local recentDeath = run.deadAt and (now - run.deadAt <= 180)
@@ -891,10 +913,113 @@ function DS.FinishNow(run, now, first, quiet)
       run.inside = false
     end
   end
+  DS.ApplyAutoSwitchScope(false)
   DS.Finish(run, quiet)
 end
 
 -- 看一眼人在哪：进本了就开始计时，出本了先等一会儿（可能马上又回来）
+function DS.StartFarm(zone)
+  local data = DS.data
+  if not data then return nil end
+  local now = time()
+  local z = (Text(zone) and zone ~= "") and zone or ZoneText(GetRealZoneText)
+  if not z or z == "" then z = "野外区域" end
+  local farm = {
+    name = z, type = "farm", startedAt = now, lastLootAt = now, secs = 0,
+    coin = 0, quest = 0, vendor = 0, repair = 0, bosses = 0, items = {},
+  }
+  data.farm = farm
+  DS.ApplyAutoSwitchScope(true)
+  return farm
+end
+
+function DS.TouchFarm(nowTime)
+  local data = DS.data
+  if not data then return nil end
+  local now = nowTime or time()
+  local farm = data.farm
+  if not farm then
+    farm = DS.StartFarm()
+  else
+    local curZone = ZoneText(GetRealZoneText)
+    if curZone ~= "" and farm.name == "野外区域" then
+      farm.name = curZone
+    end
+  end
+  if farm then
+    farm.lastLootAt = now
+    farm.secs = math.max(0, now - (farm.startedAt or now))
+  end
+  return farm
+end
+
+function DS.FinishFarm(quiet)
+  local data = DS.data
+  local farm = data and data.farm
+  if not farm then return nil end
+  data.farm = nil
+  local now = time()
+  local endAt = farm.lastLootAt or now
+  local secs = math.max(0, endAt - (farm.startedAt or endAt))
+  local valuables = DS.RecordValuables(farm, farm.startedAt or now)
+  if secs < (DS.db and DS.db.settings and DS.db.settings.minRun or 60) and #valuables == 0 then
+    if not (data.current and data.current.inside) then
+      DS.ApplyAutoSwitchScope(false)
+    end
+    DS.Refresh()
+    return nil
+  end
+  local loot, items, unpriced = DS.ValueItems(farm)
+  local vendorLoot = DS.VendorLootValue(farm)
+  local rec = {
+    at = farm.startedAt or now,
+    endAt = endAt,
+    name = farm.name or "野外区域",
+    type = "farm",
+    secs = secs,
+    coin = farm.coin or 0,
+    quest = 0,
+    vendorLoot = vendorLoot,
+    bosses = 0,
+    loot = loot,
+    items = items,
+    unpriced = unpriced,
+    itemCount = DS.ItemCount(farm),
+  }
+  data.farms = data.farms or {}
+  data.farms[#data.farms + 1] = rec
+  while #data.farms > (DS.db and DS.db.settings and DS.db.settings.maxRuns or 300) do
+    table.remove(data.farms, 1)
+  end
+  DS.lastFarm = rec
+  if not quiet and DS.db and DS.db.settings and DS.db.settings.announce ~= false then
+    local perHour = secs >= 60 and DS.Gold((rec.coin + (rec.loot or 0)) * 3600 / secs) or "-"
+    DS.Print(string.format("野外Farm [%s] 结束：用时 %s，拾取金币 %s，拾取参考 %s（%s/小时）。",
+      rec.name, DS.Clock(secs), DS.Money(rec.coin, true), DS.Money(rec.loot or 0), perHour))
+  end
+  if not (data.current and data.current.inside) then
+    DS.ApplyAutoSwitchScope(false)
+  end
+  DS.Refresh()
+  return rec
+end
+
+function DS.DeleteFarm(rec)
+  local farms = DS.data and DS.data.farms
+  if not rec or type(farms) ~= "table" then return false end
+  for i = #farms, 1, -1 do
+    if farms[i] == rec then
+      table.remove(farms, i)
+      if DS.lastFarm == rec then
+        DS.lastFarm = farms[#farms]
+      end
+      DS.Refresh()
+      return true
+    end
+  end
+  return false
+end
+
 function DS.CheckZone()
   if not DS.ready or DS.manual then
     return
@@ -928,6 +1053,7 @@ function DS.CheckZone()
           run.syncAt = now
           run.inside, run.outsideSince, run.leftWorldAt = true, nil, nil
           DS.lastMoney = GetMoneySafe()
+          DS.ApplyAutoSwitchScope(true)
         else
           -- 离线超过 5 分钟：把上次静默记进历史，再从现在开始新的一趟（不算新进一次爆本）
           DS.FinishNow(run, leftAt, true, true)
@@ -950,6 +1076,7 @@ function DS.CheckZone()
         -- 短时间小退后上线人在副本外：先保留 20 秒缓冲（马上跑回本里可继续算，否则 20 秒后自动记进历史）
         run.inside, run.outsideSince, run.leftWorldAt = false, now, nil
         DS.lastMoney = GetMoneySafe()
+        DS.ApplyAutoSwitchScope(false)
       else
         DS.FinishNow(run, run.leftWorldAt or now, true, run.leftWorldAt ~= nil)
       end
@@ -987,7 +1114,17 @@ end
 -- ---------------------------------------------------------------------------
 
 local LEDGER_KEEP_DAYS = 60 -- 背包按天台账最多留多少天
-local MAX_EXPENSES = 500 -- 最多保留多少条花费明细
+local MAX_EXPENSES = 500 -- 最多保留多少条花费/收入明细
+local EXPENSE_MERGE_WINDOW = 300 -- 5 分钟内同类别、同地点的连续收支（如连续卖灰/买材料/多次上架）合并为一条
+
+DS.INCOME_LABEL = {
+  auction = "拍卖行买卖",
+  trade = "玩家交易",
+  vendor = "商人卖店",
+  quest = "任务金币",
+  loot = "拾取金币",
+  mail = "邮箱收款",
+}
 
 DS.EXPENSE_LABEL = {
   repair = "修理装备",
@@ -1019,9 +1156,401 @@ local function MoneyCategory(delta)
   return "loot"
 end
 
--- 记录最近一次花费动作的线索（通过安全的 hooksecurefunc 捕获：修理、商人买物品、拍卖行买物品等）
-function DS.NoteSpendHint(kind, detail)
-  DS.lastSpendHint = { kind = kind, detail = detail, at = time() }
+-- 记录最近一次花费/收入动作的线索（通过安全的 hooksecurefunc 捕获：修理、商人买卖、拍卖行、邮件等）
+function DS.NoteSpendHint(kind, detail, itemID, qty)
+  DS.lastSpendHint = { kind = kind, detail = detail, itemID = tonumber(itemID) or nil, qty = tonumber(qty) or nil, at = time() }
+end
+
+function DS.NoteIncomeHint(kind, detail, itemID, qty, quality, itemName)
+  DS.lastIncomeHint = { kind = kind, detail = detail, itemID = tonumber(itemID) or nil, qty = tonumber(qty) or nil, quality = quality, itemName = itemName, at = time() }
+end
+
+-- 记录最近材料买入单价（拍卖行购买后自动入库，用于制造成本核算）
+function DS.RecordMaterialCost(itemID, qty, totalSpent, source)
+  local data = DS.data
+  local id = tonumber(itemID)
+  local q = tonumber(qty) or 0
+  local spent = tonumber(totalSpent) or 0
+  if not data or not id or q <= 0 or spent <= 0 then
+    return
+  end
+  data.matCosts = data.matCosts or {}
+  data.matCosts[id] = {
+    unit = math.floor(spent / q + 0.5),
+    at = time(),
+    from = source or "buy",
+    qty = q,
+  }
+end
+
+-- 查询材料单价：优先用最近真实买入单价，其次用物品估价（Auctionator/TSM/GPH/商人保底）
+function DS.MaterialUnitCost(itemID)
+  local id = tonumber(itemID)
+  if not id then
+    return 0, nil
+  end
+  local mat = DS.data and DS.data.matCosts and DS.data.matCosts[id]
+  if type(mat) == "table" and (tonumber(mat.unit) or 0) > 0 then
+    return tonumber(mat.unit), "买入价"
+  end
+  local p, src = DS.ItemPrice(id)
+  if p and p > 0 then
+    return p, DS.PRICE_LABEL[src] or "估价"
+  end
+  return 0, nil
+end
+
+-- 记录即将制造的配方成本快照（待 CHAT_MSG_LOOT 确认制造完成后入队列）
+function DS.NoteCraftAttempt(itemID, itemName, madeQty, mats)
+  local total = 0
+  local matList = {}
+  for _, m in ipairs(mats or {}) do
+    local mid = tonumber(m.id)
+    local mqty = tonumber(m.count) or 0
+    if mqty > 0 then
+      local unit, src = (mid and DS.MaterialUnitCost(mid)) or 0, nil
+      if mid then
+        unit, src = DS.MaterialUnitCost(mid)
+      end
+      local sub = unit * mqty
+      total = total + sub
+      matList[#matList + 1] = {
+        id = mid,
+        name = m.name or (mid and DS.ItemName(mid)) or "材料",
+        count = mqty,
+        unit = unit,
+        src = src,
+      }
+    end
+  end
+  local made = math.max(1, tonumber(madeQty) or 1)
+  local unitCost = math.floor(total / made + 0.5)
+  DS.pendingCraft = {
+    itemID = tonumber(itemID) or nil,
+    itemName = itemName,
+    cost = unitCost,
+    mats = matList,
+    at = time(),
+  }
+  return DS.pendingCraft
+end
+
+local function StripBrackets(s)
+  if type(s) ~= "string" then return nil end
+  local inLink = s:match("|h%[(.-)%]|h")
+  if inLink and inLink ~= "" then return inLink end
+  return (s:gsub("^%[", ""):gsub("%]$", ""))
+end
+
+local MAX_CRAFT_QUEUE = 200
+local MAX_BUY_QUEUE = 300
+
+function DS.RecordBuyLot(itemID, itemName, qty, totalSpent)
+  local data = DS.data
+  local q = math.floor(tonumber(qty) or 0)
+  local spent = tonumber(totalSpent) or 0
+  local id = tonumber(itemID)
+  local name = StripBrackets(itemName) or (id and StripBrackets(DS.ItemName(id))) or nil
+  if not data or q <= 0 or spent <= 0 or (not id and (not name or name == "")) then
+    return
+  end
+  data.buyQueue = data.buyQueue or {}
+  data.buyQueue[#data.buyQueue + 1] = {
+    itemID = id,
+    name = name or ("物品#" .. id),
+    unit = math.floor(spent / q + 0.5),
+    qty = q,
+    at = time(),
+  }
+  while #data.buyQueue > MAX_BUY_QUEUE do
+    table.remove(data.buyQueue, 1)
+  end
+end
+
+function DS.ConsumeBuyCost(itemID, itemName, qty)
+  local queue = DS.data and DS.data.buyQueue
+  if type(queue) ~= "table" or #queue == 0 then
+    return 0, 0
+  end
+  local wantID = tonumber(itemID)
+  local wantName = StripBrackets(itemName)
+  if not wantID and (not wantName or wantName == "") then
+    return 0, 0
+  end
+  local need = math.max(1, tonumber(qty) or 1)
+  local totalCost, matched = 0, 0
+  local i = 1
+  while i <= #queue and matched < need do
+    local lot = queue[i]
+    local hit = (wantID and lot.itemID and lot.itemID == wantID)
+      or (wantName and lot.name and StripBrackets(lot.name) == wantName)
+    local lotQty = math.max(0, tonumber(lot.qty) or 0)
+    if hit and lotQty > 0 then
+      local take = math.min(need - matched, lotQty)
+      totalCost = totalCost + (tonumber(lot.unit) or 0) * take
+      lot.qty = lotQty - take
+      matched = matched + take
+      if lot.qty <= 0 then
+        table.remove(queue, i)
+      else
+        i = i + 1
+      end
+    else
+      i = i + 1
+    end
+  end
+  return totalCost, matched
+end
+
+function DS.CompleteCraft(itemID, itemName, qty, customCost, customMats)
+  local data = DS.data
+  if not data then return end
+  local id = tonumber(itemID)
+  local name = StripBrackets(itemName) or (id and StripBrackets(DS.ItemName(id))) or nil
+  local q = math.max(1, tonumber(qty) or 1)
+  local cost = tonumber(customCost)
+  local mats = customMats
+  local pc = DS.pendingCraft
+  if cost == nil and pc and time() - (pc.at or 0) <= 15 then
+    local nameMatch = name and pc.itemName and StripBrackets(pc.itemName) == name
+    if (id and pc.itemID and id == pc.itemID) or nameMatch then
+      cost = pc.cost
+      mats = pc.mats
+    end
+  end
+  if not cost or cost <= 0 then
+    return
+  end
+  -- 消耗掉的原材料若此前通过拍卖行买入过，自动从待售倒卖队列中核销，避免重复计入待售库存
+  if type(mats) == "table" then
+    for _, m in ipairs(mats) do
+      local mq = (tonumber(m.count) or 0) * q
+      if mq > 0 then
+        DS.ConsumeBuyCost(m.id, m.name, mq)
+      end
+    end
+  end
+  data.craftQueue = data.craftQueue or {}
+  local now = time()
+  for _ = 1, q do
+    data.craftQueue[#data.craftQueue + 1] = {
+      itemID = id,
+      name = name or (id and ("物品#" .. id)) or "制造品",
+      cost = cost,
+      mats = mats,
+      at = now,
+    }
+  end
+  while #data.craftQueue > MAX_CRAFT_QUEUE do
+    table.remove(data.craftQueue, 1)
+  end
+  return cost
+end
+
+-- 拍卖行卖出时按 FIFO 扣减待售制造成本，返回 (总成本, 代表材料明细, 匹配件数)
+function DS.ConsumeCraftCost(itemID, itemName, qty)
+  local queue = DS.data and DS.data.craftQueue
+  if type(queue) ~= "table" or #queue == 0 then
+    return 0, nil, 0
+  end
+  local wantID = tonumber(itemID)
+  local wantName = StripBrackets(itemName)
+  if not wantID and (not wantName or wantName == "") then
+    return 0, nil, 0
+  end
+  local need = math.max(1, tonumber(qty) or 1)
+  local totalCost, matched, sampleMats = 0, 0, nil
+  local i = 1
+  while i <= #queue and matched < need do
+    local entry = queue[i]
+    local hit = (wantID and entry.itemID and entry.itemID == wantID)
+      or (wantName and entry.name and StripBrackets(entry.name) == wantName)
+    if hit then
+      totalCost = totalCost + (tonumber(entry.cost) or 0)
+      if not sampleMats and type(entry.mats) == "table" then
+        sampleMats = entry.mats
+      end
+      table.remove(queue, i)
+      matched = matched + 1
+    else
+      i = i + 1
+    end
+  end
+  return totalCost, sampleMats, matched
+end
+
+function DS.FindPendingCraft(itemName, itemID)
+  local wantID = tonumber(itemID)
+  local wantName = StripBrackets(itemName)
+  local cnt, sum = 0, 0
+  for _, e in ipairs((DS.data and DS.data.craftQueue) or {}) do
+    local hit = (wantID and e.itemID and e.itemID == wantID)
+      or (wantName and e.name and StripBrackets(e.name) == wantName)
+    if hit then
+      cnt = cnt + 1
+      sum = sum + (tonumber(e.cost) or 0)
+    end
+  end
+  for _, lot in ipairs((DS.data and DS.data.buyQueue) or {}) do
+    local hit = (wantID and lot.itemID and lot.itemID == wantID)
+      or (wantName and lot.name and StripBrackets(lot.name) == wantName)
+    local lq = tonumber(lot.qty) or 0
+    if hit and lq > 0 then
+      cnt = cnt + lq
+      sum = sum + (tonumber(lot.unit) or 0) * lq
+    end
+  end
+  return cnt, sum
+end
+
+function DS.ClearPendingCraft(itemName, itemID)
+  local wantID = tonumber(itemID)
+  local wantName = StripBrackets(itemName)
+  local removed = 0
+  local queue = DS.data and DS.data.craftQueue
+  if type(queue) == "table" then
+    for i = #queue, 1, -1 do
+      local e = queue[i]
+      local hit = (wantID and e.itemID and e.itemID == wantID)
+        or (wantName and e.name and StripBrackets(e.name) == wantName)
+      if hit then
+        table.remove(queue, i)
+        removed = removed + 1
+      end
+    end
+  end
+  local bq = DS.data and DS.data.buyQueue
+  if type(bq) == "table" then
+    for i = #bq, 1, -1 do
+      local lot = bq[i]
+      local hit = (wantID and lot.itemID and lot.itemID == wantID)
+        or (wantName and lot.name and StripBrackets(lot.name) == wantName)
+      if hit then
+        removed = removed + (tonumber(lot.qty) or 1)
+        table.remove(bq, i)
+      end
+    end
+  end
+  if removed > 0 then
+    DS.Refresh()
+  end
+  return removed
+end
+
+function DS.NoteSoldItem(itemID, qty)
+  local data = DS.data
+  local id = tonumber(itemID)
+  local q = tonumber(qty) or 1
+  if not data or not id or q <= 0 then
+    return
+  end
+  local todayKey = DS.PeriodKey(time(), "day")
+  if type(data.soldToday) ~= "table" or data.soldToday.dayKey ~= todayKey then
+    data.soldToday = { dayKey = todayKey, items = {} }
+  end
+  data.soldToday.items[id] = (data.soldToday.items[id] or 0) + q
+end
+
+-- 扫描当前背包所有物品的数量映射（用于商人卖店差值扣减，兼容一键卖垃圾与第三方卖店插件）
+local function ScanBagItemCounts()
+  local counts = {}
+  local maxBag = tonumber(rawget(_G, "NUM_BAG_SLOTS")) or 4
+  local getNumSlots = (type(C_Container) == "table" and C_Container.GetContainerNumSlots) or GetContainerNumSlots
+  local getInfo = (type(C_Container) == "table" and C_Container.GetContainerItemInfo) or nil
+  local getLink = (type(C_Container) == "table" and C_Container.GetContainerItemLink) or GetContainerItemLink
+  local getID = (type(C_Container) == "table" and C_Container.GetContainerItemID) or GetContainerItemID
+  if type(getNumSlots) ~= "function" then
+    return counts
+  end
+  for bag = 0, maxBag do
+    local slots = tonumber(getNumSlots(bag)) or 0
+    for slot = 1, slots do
+      local id, qty
+      if type(getInfo) == "function" then
+        local ok, info = pcall(getInfo, bag, slot)
+        if ok and type(info) == "table" then
+          id = tonumber(info.itemID)
+          qty = tonumber(info.stackCount) or 1
+        end
+      elseif type(GetContainerItemInfo) == "function" then
+        local ok, _, stackCount = pcall(GetContainerItemInfo, bag, slot)
+        if ok then
+          qty = tonumber(stackCount) or 1
+        end
+      end
+      if not id and type(getID) == "function" then
+        local ok, itemID = pcall(getID, bag, slot)
+        if ok then
+          id = tonumber(itemID)
+        end
+      end
+      if not id and type(getLink) == "function" then
+        local ok, link = pcall(getLink, bag, slot)
+        if ok and Text(link) then
+          id = tonumber(link:match("|Hitem:(%-?%d+)"))
+        end
+      end
+      if id and (qty or 1) > 0 then
+        counts[id] = (counts[id] or 0) + (qty or 1)
+      end
+    end
+  end
+  return counts
+end
+
+local merchantBagSnap = nil
+local merchantSoldAt = nil
+
+function DS.ResetMerchantSnap()
+  merchantBagSnap = ScanBagItemCounts()
+  merchantSoldAt = nil
+end
+
+function DS.DiffMerchantSnap(nowTime)
+  if not merchantBagSnap then
+    merchantBagSnap = ScanBagItemCounts()
+    return 0
+  end
+  local curr = ScanBagItemCounts()
+  local soldKinds = 0
+  for id, prevQty in pairs(merchantBagSnap) do
+    local currQty = curr[id] or 0
+    if prevQty > currQty then
+      DS.NoteSoldItem(id, prevQty - currQty)
+      soldKinds = soldKinds + 1
+    end
+  end
+  merchantBagSnap = curr
+  if soldKinds > 0 then
+    DS.Refresh()
+  end
+  return soldKinds
+end
+
+function DS.OnMerchantIncome(nowTime)
+  merchantSoldAt = nowTime or time()
+  DS.DiffMerchantSnap(merchantSoldAt)
+end
+
+function DS.OnMerchantBagUpdate()
+  if not FrameShown("MerchantFrame") then
+    return
+  end
+  local nowTime = time()
+  if merchantSoldAt and (nowTime - merchantSoldAt) <= 2 then
+    DS.DiffMerchantSnap(nowTime)
+  else
+    merchantBagSnap = ScanBagItemCounts()
+  end
+end
+
+function DS.CloseMerchantSnap()
+  local nowTime = time()
+  if merchantSoldAt and (nowTime - merchantSoldAt) <= 2 then
+    DS.DiffMerchantSnap(nowTime)
+  end
+  merchantBagSnap = nil
+  merchantSoldAt = nil
 end
 
 local spendHooked = false
@@ -1076,6 +1605,7 @@ function DS.HookSpendSources()
     pcall(hooksecurefunc, "PlaceAuctionBid", function(listType, index)
       local link = type(GetAuctionItemLink) == "function" and GetAuctionItemLink(listType, index) or nil
       local name = Text(link) and link or nil
+      local itemID = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
       local qty = 1
       if type(GetAuctionItemInfo) == "function" then
         local n, _, count = GetAuctionItemInfo(listType, index)
@@ -1085,7 +1615,7 @@ function DS.HookSpendSources()
         qty = tonumber(count) or 1
       end
       local detail = name and ("拍卖行购买 " .. name .. (qty > 1 and (" ×" .. qty) or "")) or "拍卖行购买"
-      DS.NoteSpendHint("auction", detail)
+      DS.NoteSpendHint("auction", detail, itemID, qty)
     end)
   end
 local function ItemLocName(loc)
@@ -1133,6 +1663,78 @@ end
       end
     end)
   end
+  -- 5c. 邮箱收款（拍卖行售出邮件 / 玩家邮寄金币）
+  local function HookMailTake(mailIndex)
+    if type(GetInboxInvoiceInfo) == "function" then
+      local okI, invType, itemName, playerName, _, _, _, _, _, _, _, count = pcall(GetInboxInvoiceInfo, mailIndex)
+      if okI and invType == "seller" and Text(itemName) and itemName ~= "" then
+        local c = tonumber(count) or 1
+        local itemID
+        if type(GetInboxItemLink) == "function" then
+          local okL, link = pcall(GetInboxItemLink, mailIndex, 1)
+          if okL and Text(link) then
+            itemID = tonumber(link:match("|Hitem:(%-?%d+)"))
+          end
+        end
+        local detail = "拍卖行售出 " .. itemName .. (c > 1 and (" ×" .. c) or "")
+        DS.NoteIncomeHint("auction", detail, itemID, c, nil, itemName)
+        return
+      end
+    end
+    if type(GetInboxHeaderInfo) == "function" then
+      local okH, _, _, sender, subject = pcall(GetInboxHeaderInfo, mailIndex)
+      if okH and Text(subject) and subject ~= "" then
+        if subject:find("拍卖成功", 1, true) or subject:find("Auction successful", 1, true) then
+          local itemName = subject:match("拍卖成功：(.+)$") or subject:match("拍卖成功:%s*(.+)$") or subject:match("Auction successful:%s*(.+)$")
+          DS.NoteIncomeHint("auction", subject, nil, 1, nil, itemName)
+          return
+        end
+        if Text(sender) and sender ~= "" then
+          DS.NoteIncomeHint("mail", "收到邮件：" .. sender .. "（" .. subject .. "）")
+          return
+        end
+      end
+    end
+  end
+  if type(TakeInboxMoney) == "function" then
+    pcall(hooksecurefunc, "TakeInboxMoney", HookMailTake)
+  end
+  if type(AutoLootMailItem) == "function" then
+    pcall(hooksecurefunc, "AutoLootMailItem", HookMailTake)
+  end
+  -- 5d. 商人卖店物品追踪（区分高价单品与灰色/低价值垃圾，同时扣减今日未卖出物品预估）
+  local function HookVendorUse(bag, slot)
+    if not FrameShown("MerchantFrame") then
+      return
+    end
+    local getLink = (type(C_Container) == "table" and C_Container.GetContainerItemLink) or GetContainerItemLink
+    local link = type(getLink) == "function" and getLink(bag, slot) or nil
+    local id = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+    local qty = 1
+    if type(C_Container) == "table" and type(C_Container.GetContainerItemInfo) == "function" then
+      local ok, info = pcall(C_Container.GetContainerItemInfo, bag, slot)
+      if ok and type(info) == "table" then
+        qty = tonumber(info.stackCount) or 1
+        id = id or tonumber(info.itemID)
+      end
+    elseif type(GetContainerItemInfo) == "function" then
+      local ok, _, stackCount = pcall(GetContainerItemInfo, bag, slot)
+      if ok then
+        qty = tonumber(stackCount) or 1
+      end
+    end
+    if id then
+      local info = DS.GetItemInfo(id)
+      local q = info and info.quality or 0
+      local name = Text(link) and link or DS.ItemName(id)
+      DS.NoteIncomeHint("vendor", "卖店 " .. name .. (qty > 1 and (" ×" .. qty) or ""), id, qty, q)
+    end
+  end
+  if type(C_Container) == "table" and type(C_Container.UseContainerItem) == "function" then
+    pcall(hooksecurefunc, C_Container, "UseContainerItem", HookVendorUse)
+  elseif type(UseContainerItem) == "function" then
+    pcall(hooksecurefunc, "UseContainerItem", HookVendorUse)
+  end
   -- 6. 现代/无限服拍卖行（C_AuctionHouse）
   if type(C_AuctionHouse) == "table" then
     if type(C_AuctionHouse.ConfirmCommoditiesPurchase) == "function" then
@@ -1140,23 +1742,26 @@ end
         local id = DS.Usable(itemID) and tonumber(itemID) or nil
         local q = DS.Usable(quantity) and tonumber(quantity) or 1
         local detail = id and ("拍卖行购买 " .. DS.ItemName(id) .. (q > 1 and (" ×" .. q) or "")) or "拍卖行购买商品"
-        DS.NoteSpendHint("auction", detail)
+        DS.NoteSpendHint("auction", detail, id, q)
       end)
     end
     if type(C_AuctionHouse.PlaceBid) == "function" then
       pcall(hooksecurefunc, C_AuctionHouse, "PlaceBid", function(auctionID)
-        local name
+        local name, itemID, qty
         if DS.Usable(auctionID) and type(C_AuctionHouse.GetAuctionInfoByID) == "function" then
           local ok, info = pcall(C_AuctionHouse.GetAuctionInfoByID, auctionID)
           if ok and type(info) == "table" then
+            qty = tonumber(info.quantity) or 1
             if Text(info.itemLink) and info.itemLink ~= "" then
               name = info.itemLink
+              itemID = tonumber(info.itemLink:match("|Hitem:(%-?%d+)"))
             elseif type(info.itemKey) == "table" and tonumber(info.itemKey.itemID) then
-              name = DS.ItemName(tonumber(info.itemKey.itemID))
+              itemID = tonumber(info.itemKey.itemID)
+              name = DS.ItemName(itemID)
             end
           end
         end
-        DS.NoteSpendHint("auction", name and ("拍卖行购买 " .. name) or "拍卖行一口价/竞拍")
+        DS.NoteSpendHint("auction", name and ("拍卖行购买 " .. name) or "拍卖行一口价/竞拍", itemID, qty or 1)
       end)
     end
     if type(C_AuctionHouse.PostItem) == "function" then
@@ -1175,6 +1780,51 @@ end
         DS.NoteSpendHint("auction", detail)
       end)
     end
+  end
+  -- 7. 专业制造捕捉（经典/TBC/WLK/时光服 DoTradeSkill 与现代 C_TradeSkillUI.CraftRecipe）
+  if type(DoTradeSkill) == "function" then
+    pcall(hooksecurefunc, "DoTradeSkill", function(index)
+      if not DS.Usable(index) then return end
+      local link = type(GetTradeSkillItemLink) == "function" and GetTradeSkillItemLink(index) or nil
+      local outID = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+      local outName = type(GetTradeSkillInfo) == "function" and GetTradeSkillInfo(index) or nil
+      local made = 1
+      if type(GetTradeSkillNumMade) == "function" then
+        local m1 = GetTradeSkillNumMade(index)
+        made = math.max(1, tonumber(m1) or 1)
+      end
+      local mats = {}
+      local nReag = type(GetTradeSkillNumReagents) == "function" and (tonumber(GetTradeSkillNumReagents(index)) or 0) or 0
+      for r = 1, nReag do
+        local rName, _, rCount = type(GetTradeSkillReagentInfo) == "function" and GetTradeSkillReagentInfo(index, r) or nil
+        local rLink = type(GetTradeSkillReagentItemLink) == "function" and GetTradeSkillReagentItemLink(index, r) or nil
+        local rID = Text(rLink) and tonumber(rLink:match("|Hitem:(%-?%d+)")) or nil
+        if (rID or Text(rName)) and (tonumber(rCount) or 0) > 0 then
+          mats[#mats + 1] = { id = rID, name = Text(rLink) and rLink or rName, count = tonumber(rCount) }
+        end
+      end
+      DS.NoteCraftAttempt(outID, Text(link) and link or outName, made, mats)
+    end)
+  end
+  if type(C_TradeSkillUI) == "table" and type(C_TradeSkillUI.CraftRecipe) == "function" then
+    pcall(hooksecurefunc, C_TradeSkillUI, "CraftRecipe", function(recipeID)
+      if not DS.Usable(recipeID) or type(C_TradeSkillUI.GetRecipeSchematic) ~= "function" then return end
+      local ok, schem = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
+      if not ok or type(schem) ~= "table" then return end
+      local outID = tonumber(schem.outputItemID)
+      local made = math.max(1, tonumber(schem.quantityMin) or 1)
+      local mats = {}
+      for _, slot in ipairs(schem.reagentSlotSchematics or {}) do
+        if slot.required ~= false and type(slot.reagents) == "table" and slot.reagents[1] then
+          local rid = tonumber(slot.reagents[1].itemID)
+          local rq = tonumber(slot.quantityRequired) or 0
+          if rid and rq > 0 then
+            mats[#mats + 1] = { id = rid, name = DS.ItemName(rid), count = rq }
+          end
+        end
+      end
+      DS.NoteCraftAttempt(outID, schem.name or (outID and DS.ItemName(outID)), made, mats)
+    end)
   end
 end
 
@@ -1264,6 +1914,15 @@ function DS.CommitPendingTrade(nowTime)
   end
   if gm > tm then
     DS.NoteSpendHint("trade", FormatTradeDetail(rec))
+  elseif tm > gm then
+    DS.NoteIncomeHint("trade", FormatTradeDetail(rec))
+  end
+  for _, itemStr in ipairs(gi) do
+    local sid = tonumber(tostring(itemStr):match("|Hitem:(%-?%d+)"))
+    local sq = tonumber(tostring(itemStr):match("×(%d+)$")) or 1
+    if sid then
+      DS.NoteSoldItem(sid, sq)
+    end
   end
   DS.Refresh()
   return rec
@@ -1311,12 +1970,429 @@ function DS.DeleteTrade(rec)
   return false
 end
 
+-- 判断这笔正向收入（amount > 0）来自哪里，并返回是否可短期合并（灰色卖店/低价值拾取可合并；AH/玩家交易/高价单品单独列出）
+local function ClassifyIncome(nowTime, cat)
+  local hint = DS.lastIncomeHint
+  if hint and nowTime - hint.at <= 5 then
+    DS.lastIncomeHint = nil
+    return hint.kind or cat or "loot", hint.detail or (DS.INCOME_LABEL[hint.kind] or "其他收入"), hint.quality, hint.itemID, hint.qty, hint.itemName
+  end
+  if FrameShown("MailFrame") then
+    return "mail", "邮箱收款"
+  end
+  if FrameShown("AuctionFrame") or FrameShown("AuctionHouseFrame") then
+    return "auction", "拍卖行买卖"
+  end
+  if FrameShown("MerchantFrame") then
+    return "vendor", "商人卖店", 0
+  end
+  if FrameShown("TradeFrame") then
+    if DS.pendingTrade then
+      return "trade", FormatTradeDetail(DS.pendingTrade)
+    end
+    local target = type(UnitName) == "function" and UnitName("NPC") or nil
+    return "trade", (Text(target) and target ~= "") and ("与 " .. target .. " 交易收入") or "玩家交易收入"
+  end
+  return "loot", "拾取金币"
+end
+
+local function ShouldMergeIncome(kind, amt, quality)
+  if kind == "auction" or kind == "trade" or kind == "mail" then
+    return false
+  end
+  if kind == "vendor" then
+    -- 灰色/低价值（< 1 金）卖店合并；>= 1 金且绿/蓝/紫单品单独列出
+    return amt < 10000 or (tonumber(quality) or 0) <= 1
+  end
+  if kind == "quest" then
+    return amt < 10000
+  end
+  -- 拾取金币（散落铜/银币）5 分钟内合并
+  return amt < 10000
+end
+
+local function MergeIncomeInto(prev, amt, detail, at)
+  if type(prev.sub) ~= "table" then
+    prev.sub = { { text = prev.detail or (DS.INCOME_LABEL[prev.kind] or "收入"), count = prev.count or 1, amount = prev.amount or 0 } }
+  end
+  local found = false
+  for _, it in ipairs(prev.sub) do
+    if it.text == detail then
+      it.count = (it.count or 1) + 1
+      it.amount = (it.amount or 0) + amt
+      found = true
+      break
+    end
+  end
+  if not found then
+    if #prev.sub < 30 then
+      prev.sub[#prev.sub + 1] = { text = detail, count = 1, amount = amt }
+    else
+      local tail = prev.sub[#prev.sub]
+      tail.count = (tail.count or 1) + 1
+      tail.amount = (tail.amount or 0) + amt
+    end
+  end
+  prev.amount = (prev.amount or 0) + amt
+  prev.at = math.max(prev.at or 0, at or 0)
+  prev.count = (prev.count or 1) + 1
+  if #prev.sub == 1 then
+    prev.detail = string.format("%s（%d 笔）", prev.sub[1].text, prev.count)
+  else
+    prev.detail = string.format("%s 等 %d 项（%d 笔）", prev.sub[1].text, #prev.sub, prev.count)
+  end
+end
+
+function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, itemName)
+  local data = DS.data
+  local amt = math.floor((tonumber(amount) or 0) + 0.5)
+  if not data or amt <= 0 then
+    return
+  end
+  data.incomes = data.incomes or {}
+  local at = nowTime or time()
+  local k = kind or "loot"
+  local d = detail or DS.INCOME_LABEL[k] or "其他收入"
+  local zone = ZoneText(GetRealZoneText)
+  local z = zone ~= "" and zone or nil
+  local mergeable = ShouldMergeIncome(k, amt, quality)
+  local prev = data.incomes[#data.incomes]
+  if mergeable and prev and prev.mergeable and prev.kind == k and prev.zone == z and math.abs(at - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
+    MergeIncomeInto(prev, amt, d, at)
+    return
+  end
+  local cost, mats, craftMatched, buyCost, buyMatched = 0, nil, 0, 0, 0
+  local wantQty = math.max(1, tonumber(qty) or 1)
+  local matchName
+  if k == "auction" then
+    matchName = itemName or d:match("^拍卖行售出%s+(.-)%s*[×x]%d+$") or d:match("^拍卖行售出%s+(.+)$") or d:match("^拍卖成功：(.+)$") or d:match("^拍卖成功:%s*(.+)$")
+    cost, mats, craftMatched = DS.ConsumeCraftCost(itemID, matchName, wantQty)
+    if craftMatched < wantQty then
+      buyCost, buyMatched = DS.ConsumeBuyCost(itemID, matchName, wantQty - craftMatched)
+      cost = cost + buyCost
+    end
+  end
+  local totalMatched = craftMatched + buyMatched
+  local rec = {
+    at = at,
+    amount = amt,
+    kind = k,
+    detail = d,
+    zone = z,
+    mergeable = mergeable or nil,
+  }
+  if totalMatched > 0 then
+    if craftMatched > 0 then
+      rec.crafted = true
+    end
+    if buyMatched > 0 then
+      rec.resale = true
+    end
+    rec.costSource = (craftMatched > 0 and buyMatched > 0) and "mixed" or (craftMatched > 0 and "craft" or "resale")
+    rec.cost = cost
+    rec.profit = amt - cost
+    rec.qty = math.max(1, tonumber(qty) or totalMatched)
+    rec.itemID = tonumber(itemID) or nil
+    rec.itemName = StripBrackets(itemName) or StripBrackets(d:match("^拍卖行售出%s+(.-)%s*[×x]%d+$") or d:match("^拍卖行售出%s+(.+)$"))
+    rec.mats = mats
+  elseif k == "auction" then
+    rec.qty = wantQty
+    rec.itemID = tonumber(itemID) or nil
+    rec.itemName = StripBrackets(itemName) or StripBrackets(d:match("^拍卖行售出%s+(.-)%s*[×x]%d+$") or d:match("^拍卖行售出%s+(.+)$"))
+  end
+  data.incomes[#data.incomes + 1] = rec
+  while #data.incomes > MAX_EXPENSES do
+    table.remove(data.incomes, 1)
+  end
+end
+
+function DS.AllIncomes(allChars, kindFilter)
+  local out = {}
+  local wantAll = not kindFilter or kindFilter == "all"
+  local function collect(list, charName)
+    for _, inc in ipairs(list or {}) do
+      if wantAll or inc.kind == kindFilter then
+        if charName then
+          out[#out + 1] = {
+            at = inc.at, amount = inc.amount, kind = inc.kind, detail = inc.detail,
+            count = inc.count, sub = inc.sub, zone = inc.zone, char = charName,
+            crafted = inc.crafted, resale = inc.resale, costSource = inc.costSource,
+            cost = inc.cost, profit = inc.profit,
+            itemID = inc.itemID, itemName = inc.itemName, qty = inc.qty, mats = inc.mats,
+          }
+        else
+          out[#out + 1] = inc
+        end
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for key, charData in pairs(DS.db.chars) do
+      if type(charData) == "table" then
+        local shortChar = key:match("^([^%-]+)")
+        collect(charData.incomes, shortChar and DS.Trim(shortChar) or key)
+      end
+    end
+    table.sort(out, function(a, b)
+      return (a.at or 0) < (b.at or 0)
+    end)
+  else
+    collect(DS.data and DS.data.incomes, nil)
+  end
+  return out
+end
+
+-- 统一统计指定时段的「拍卖行买卖」收入、买料花费、制造成本、赚取差价与待售库存规划
+function DS.AuctionTradeStats(which, now, allChars)
+  which = which or "all"
+  now = now or time()
+  local dayKey = DS.PeriodKey(now, "day")
+  local weekKey = DS.PeriodKey(now, "week")
+  local monthKey = DS.PeriodKey(now, "month")
+  local function matchAt(t)
+    if not t then return false end
+    if which == "all" then return true end
+    if which == "today" then return DS.PeriodKey(t, "day") == dayKey end
+    if which == "week" then return DS.PeriodKey(t, "week") == weekKey end
+    if which == "month" then return DS.PeriodKey(t, "month") == monthKey end
+    return true
+  end
+
+  local soldTotal, buyTotal, craftSoldCost, craftProfit, craftSoldCount = 0, 0, 0, 0, 0
+  local byKey, byItem = {}, {}
+  local function getRow(name, itemID)
+    local clean = StripBrackets(name) or (itemID and ("物品#" .. itemID)) or "其他拍品"
+    local row = byKey[clean]
+    if not row then
+      row = {
+        name = clean, itemID = itemID, soldCount = 0, soldAmount = 0,
+        craftCost = 0, profit = 0, craftedCount = 0, pendingCount = 0, pendingCost = 0,
+      }
+      byKey[clean] = row
+      byItem[#byItem + 1] = row
+    elseif not row.itemID and itemID then
+      row.itemID = itemID
+    end
+    return row
+  end
+
+  for _, inc in ipairs(DS.AllIncomes(allChars, "auction")) do
+    if matchAt(inc.at) then
+      local amt = tonumber(inc.amount) or 0
+      soldTotal = soldTotal + amt
+      local q = math.max(1, tonumber(inc.qty) or 1)
+      local rawName = inc.itemName or inc.detail:match("^拍卖行售出%s+(.-)%s*[×x]%d+$") or inc.detail:match("^拍卖行售出%s+(.+)$") or inc.detail
+      local row = getRow(rawName, inc.itemID)
+      row.soldCount = row.soldCount + q
+      row.soldAmount = row.soldAmount + amt
+      if inc.crafted or inc.resale then
+        local c = tonumber(inc.cost) or 0
+        local p = tonumber(inc.profit) or (amt - c)
+        craftSoldCost = craftSoldCost + c
+        craftProfit = craftProfit + p
+        craftSoldCount = craftSoldCount + q
+        row.craftCost = row.craftCost + c
+        row.profit = row.profit + p
+        row.craftedCount = row.craftedCount + q
+      end
+    end
+  end
+
+  for _, ex in ipairs(DS.AllExpenses(allChars, "auction")) do
+    if matchAt(ex.at) then
+      buyTotal = buyTotal + (tonumber(ex.amount) or 0)
+    end
+  end
+
+  local pendingCount, pendingCost = 0, 0
+  local function scanPending(charData)
+    for _, q in ipairs((charData and charData.craftQueue) or {}) do
+      pendingCount = pendingCount + 1
+      pendingCost = pendingCost + (tonumber(q.cost) or 0)
+      local row = getRow(q.name, q.itemID)
+      row.pendingCount = row.pendingCount + 1
+      row.pendingCost = row.pendingCost + (tonumber(q.cost) or 0)
+    end
+    for _, lot in ipairs((charData and charData.buyQueue) or {}) do
+      local lq = tonumber(lot.qty) or 0
+      if lq > 0 then
+        local lc = (tonumber(lot.unit) or 0) * lq
+        pendingCount = pendingCount + lq
+        pendingCost = pendingCost + lc
+        local row = getRow(lot.name, lot.itemID)
+        row.pendingCount = row.pendingCount + lq
+        row.pendingCost = row.pendingCost + lc
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" then scanPending(cd) end
+    end
+  else
+    scanPending(DS.data)
+  end
+
+  table.sort(byItem, function(a, b)
+    if a.profit ~= b.profit then return a.profit > b.profit end
+    if a.soldAmount ~= b.soldAmount then return a.soldAmount > b.soldAmount end
+    return a.pendingCost > b.pendingCost
+  end)
+
+  return {
+    soldTotal = soldTotal,
+    buyTotal = buyTotal,
+    netCash = soldTotal - buyTotal,
+    craftSoldCost = craftSoldCost,
+    craftProfit = craftProfit,
+    craftSoldCount = craftSoldCount,
+    pendingCount = pendingCount,
+    pendingCost = pendingCost,
+    byItem = byItem,
+  }
+end
+
+function DS.DeleteIncome(rec)
+  local data = DS.data
+  if not data or type(data.incomes) ~= "table" or not rec then
+    return false
+  end
+  for i = #data.incomes, 1, -1 do
+    if data.incomes[i] == rec then
+      table.remove(data.incomes, i)
+      DS.Refresh()
+      return true
+    end
+  end
+  return false
+end
+
+-- 计算未卖出物品预估价值及明细（今日副本拾取物减去已卖出记录，避免重复计入）
+local function CalcUnsoldLoot(which, now, allChars, wantDetails)
+  which = which or "today"
+  now = now or time()
+  local todayKey = DS.PeriodKey(now, "day")
+  local weekKey = DS.PeriodKey(now, "week")
+  local monthKey = DS.PeriodKey(now, "month")
+  local function matchRun(r)
+    local t = r and (r.at or r.startedAt)
+    if not t then return false end
+    if which == "all" then return true end
+    if which == "today" then return DS.PeriodKey(t, "day") == todayKey end
+    if which == "week" then return DS.PeriodKey(t, "week") == weekKey end
+    if which == "month" then return DS.PeriodKey(t, "month") == monthKey end
+    return false
+  end
+  local total = 0
+  local allItems = wantDetails and {} or nil
+  local function calcChar(charData)
+    if type(charData) ~= "table" then return 0 end
+    local itemMap = {}
+    local function addRunItems(r)
+      for k, v in pairs(r.items or {}) do
+        if type(v) == "table" then
+          if v[1] and (tonumber(v[2]) or 0) > 0 then
+            itemMap[v[1]] = (itemMap[v[1]] or 0) + (tonumber(v[2]) or 0)
+          end
+        elseif k and (tonumber(v) or 0) > 0 then
+          itemMap[k] = (itemMap[k] or 0) + (tonumber(v) or 0)
+        end
+      end
+    end
+    for _, r in ipairs(charData.runs or {}) do
+      if matchRun(r) then addRunItems(r) end
+    end
+    if charData.current and matchRun(charData.current) then
+      addRunItems(charData.current)
+    end
+    for _, f in ipairs(charData.farms or {}) do
+      if matchRun(f) then addRunItems(f) end
+    end
+    if charData.farm and matchRun(charData.farm) then
+      addRunItems(charData.farm)
+    end
+    if type(charData.soldToday) == "table" and charData.soldToday.dayKey == todayKey then
+      for id, sq in pairs(charData.soldToday.items or {}) do
+        if itemMap[id] then
+          itemMap[id] = math.max(0, itemMap[id] - (tonumber(sq) or 0))
+        end
+      end
+    end
+    local sum = 0
+    for id, cnt in pairs(itemMap) do
+      if cnt > 0 then
+        local p = DS.ItemPrice(id)
+        if p and p > 0 then
+          sum = sum + p * cnt
+          if allItems then
+            local entry = allItems[id]
+            if entry then
+              entry.count = entry.count + cnt
+              entry.totalPrice = entry.totalPrice + p * cnt
+            else
+              allItems[id] = {
+                id = id,
+                count = cnt,
+                unitPrice = p,
+                totalPrice = p * cnt,
+              }
+            end
+          end
+        end
+      end
+    end
+    return sum
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, charData in pairs(DS.db.chars) do
+      total = total + calcChar(charData)
+    end
+  else
+    total = calcChar(DS.data)
+  end
+  total = math.floor(total + 0.5)
+  if not wantDetails then
+    return total
+  end
+  local list = {}
+  for _, entry in pairs(allItems) do
+    entry.totalPrice = math.floor(entry.totalPrice + 0.5)
+    list[#list + 1] = entry
+  end
+  table.sort(list, function(a, b)
+    if a.totalPrice ~= b.totalPrice then
+      return a.totalPrice > b.totalPrice
+    end
+    return tostring(a.id) < tostring(b.id)
+  end)
+  return total, list
+end
+
+-- 未卖出物品预估价值（今日副本拾取物减去已卖出记录，避免重复计入）
+function DS.UnsoldLootValue(which, now, allChars)
+  return CalcUnsoldLoot(which, now, allChars, false)
+end
+
+-- 未卖出物品预估价值及按总价降序排列的物品明细列表
+function DS.UnsoldLootDetails(which, now, allChars)
+  return CalcUnsoldLoot(which, now, allChars, true)
+end
+
+-- 预计总收益 = (已入账真实收入 - 成本开销) + 未卖出物品预估 = 背包净收益 + 未卖出物品预估
+function DS.ExpectedIncome(which, now, allChars)
+  local bag = DS.BagLedger(which or "today", now, allChars)
+  local realNet = bag.net or ((bag.income or 0) - (bag.expense or 0))
+  local unsold = DS.UnsoldLootValue(which or "today", now, allChars)
+  return realNet + unsold, realNet, unsold, bag.income or 0, bag.expense or 0
+end
+DS.ExpectedProfit = DS.ExpectedIncome
+
 -- 根据最近的操作线索和当前打开的窗口，判断这笔花费（amount > 0）花在了哪里
 local function ClassifyExpense(nowTime)
   local hint = DS.lastSpendHint
   if hint and nowTime - hint.at <= 5 then
     DS.lastSpendHint = nil
-    return hint.kind or "other", hint.detail or (DS.EXPENSE_LABEL[hint.kind] or "其他花费")
+    return hint.kind or "other", hint.detail or (DS.EXPENSE_LABEL[hint.kind] or "其他花费"), hint.itemID, hint.qty
   end
   if FrameShown("MerchantFrame") then
     local repairing = type(InRepairMode) == "function" and InRepairMode() == true
@@ -1353,8 +2429,6 @@ local function ClassifyExpense(nowTime)
   end
   return "other", "其他花费"
 end
-
-local EXPENSE_MERGE_WINDOW = 300 -- 5 分钟内同类别、同地点的连续花费（如连续买材料/多次上架）合并为一条
 
 local function MergeExpenseInto(prev, amt, detail, at)
   if type(prev.sub) ~= "table" then
@@ -1763,6 +2837,31 @@ function DS.TodayReport(allChars, now, scope)
   if #expParts > 0 then
     lines[#lines + 1] = "花费去向：" .. table.concat(expParts, "，")
   end
+  local ah = DS.AuctionTradeStats(scope, now, allChars)
+  if ah.soldTotal > 0 or ah.buyTotal > 0 or ah.pendingCount > 0 then
+    lines[#lines + 1] = string.format("拍卖行买卖：卖出 +%s  |  买入 -%s  |  制造净赚 %s（待售 %d 件，成本 %s）",
+      DS.Money(ah.soldTotal), DS.Money(ah.buyTotal), DS.Money(ah.craftProfit, true), ah.pendingCount, DS.Money(ah.pendingCost))
+  end
+  local fCnt, fSecs, fCoin, fLoot = 0, 0, 0, 0
+  local function scanFarms(cd)
+    for _, f in ipairs((cd and cd.farms) or {}) do
+      if DS.PeriodKey(f.at, periodKind) == periodKey then
+        fCnt = fCnt + 1
+        fSecs = fSecs + (f.secs or 0)
+        fCoin = fCoin + (f.coin or 0)
+        fLoot = fLoot + (f.loot or 0)
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do if type(cd) == "table" then scanFarms(cd) end end
+  else
+    scanFarms(DS.data)
+  end
+  if fCnt > 0 then
+    lines[#lines + 1] = string.format("野外Farm：%d 次，总用时 %s，金币 +%s，拾取参考 %s",
+      fCnt, DS.Clock(fSecs), DS.Money(fCoin), DS.Money(fLoot))
+  end
   return PlainText(table.concat(lines, "\n"))
 end
 
@@ -1812,14 +2911,41 @@ function DS.OnMoney()
     DS.CommitPendingTrade(nowTime)
   end
   if delta < 0 then
-    local kind, detail = ClassifyExpense(nowTime)
+    local kind, detail, itemID, qty = ClassifyExpense(nowTime)
     DS.RecordExpense(-delta, kind, detail, nowTime)
+    if kind == "auction" then
+      local buyName = detail:match("^拍卖行购买%s+(.-)%s*[×x]%d+$") or detail:match("^拍卖行购买%s+(.+)$")
+      local bq = math.max(1, tonumber(qty) or 1)
+      if itemID then
+        DS.RecordMaterialCost(itemID, bq, -delta, "auction")
+      end
+      if itemID or (buyName and buyName ~= "" and not detail:find("上架", 1, true)) then
+        DS.RecordBuyLot(itemID, buyName, bq, -delta)
+      end
+    end
+  else
+    local kind, detail, quality, itemID, qty, itemName = ClassifyIncome(nowTime, cat)
+    DS.RecordIncome(delta, kind, detail, nowTime, quality, itemID, qty, itemName)
+    if kind == "vendor" or FrameShown("MerchantFrame") then
+      DS.OnMerchantIncome(nowTime)
+    end
   end
   -- 卖店/修装/邮件/交易只影响今日收支台账，不再塞进单趟副本效率，避免一次性卖存货拉爆每小时或重复计算
   local run = DS.data and DS.data.current
   if run and cat == "loot" and run.inside then
     run.coin = (run.coin or 0) + delta
     DS.lastLootMoney = { delta = delta, at = nowTime, dayKey = dayKey, run = run }
+  elseif not run and cat == "loot" and delta > 0 and not Where()
+    and not FrameShown("QuestFrame") and not FrameShown("GossipFrame")
+    and DS.db and DS.db.settings and DS.db.settings.farmEnabled ~= false then
+    local wasNewFarm = not (DS.data and DS.data.farm)
+    local farm = DS.TouchFarm(nowTime)
+    if farm then
+      farm.coin = (farm.coin or 0) + delta
+      DS.lastLootMoney = { delta = delta, at = nowTime, dayKey = dayKey, run = nil, farm = farm, isNewFarm = wasNewFarm }
+    else
+      DS.lastLootMoney = { delta = delta, at = nowTime, dayKey = dayKey, run = nil }
+    end
   elseif not run and cat == "loot" then
     DS.lastLootMoney = { delta = delta, at = nowTime, dayKey = dayKey, run = nil }
   end
@@ -1852,6 +2978,19 @@ function DS.OnQuestTurnedIn(_, _, money) -- 任务编号、经验、钱
       lm.run.coin = (lm.run.coin or 0) - copper
       lm.run.quest = (lm.run.quest or 0) + copper
     end
+    if lm.farm then
+      lm.farm.coin = math.max(0, (lm.farm.coin or 0) - copper)
+      if lm.isNewFarm and lm.farm == (DS.data and DS.data.farm) and next(lm.farm.items or {}) == nil and lm.farm.coin == 0 then
+        DS.data.farm = nil
+        DS.ApplyAutoSwitchScope(false)
+      end
+    end
+    local incs = DS.data and DS.data.incomes
+    local lastInc = incs and incs[#incs]
+    if lastInc and lastInc.kind == "loot" and lastInc.amount == copper and nowTime - (lastInc.at or 0) <= 2 then
+      lastInc.kind = "quest"
+      lastInc.detail = "任务金币"
+    end
     DS.Refresh()
     return
   end
@@ -1872,6 +3011,7 @@ function DS.OnQuestTurnedIn(_, _, money) -- 任务编号、经验、钱
       l.lastMoney = cur
     end
   end
+  DS.RecordIncome(copper, "quest", "任务金币", nowTime)
   local run = DS.data and DS.data.current
   if run and run.inside then
     run.quest = (run.quest or 0) + copper
@@ -1919,10 +3059,58 @@ local function IsPushedLoot(msg)
   return false
 end
 
+local CREATED_PREFIXES = {}
+for _, g in ipairs({ LOOT_ITEM_CREATED_SELF, LOOT_ITEM_CREATED_SELF_MULTIPLE }) do
+  if type(g) == "string" then
+    local p = g:match("^(.-)%%s")
+    if p and p ~= "" then
+      CREATED_PREFIXES[#CREATED_PREFIXES + 1] = p
+    end
+  end
+end
+
+local function IsCreatedLoot(msg)
+  for _, p in ipairs(CREATED_PREFIXES) do
+    if msg:sub(1, #p) == p then
+      return true
+    end
+  end
+  return msg:sub(1, 15) == "你制造了：" or msg:sub(1, 12) == "你制造了" or msg:sub(1, 11) == "You create:"
+end
+
 function DS.OnLoot(msg)
+  if not Text(msg) then
+    return
+  end
+  if IsCreatedLoot(msg) then
+    if not (DS.lastDisenchantAt and time() - DS.lastDisenchantAt <= 2) then
+      local cid = tonumber(msg:match("|Hitem:(%-?%d+)"))
+      local cname = msg:match("|h%[(.-)%]|h")
+      local cqty = 1
+      local tailAt = msg:match(".*|h|r()")
+      if tailAt then
+        cqty = tonumber(msg:sub(tailAt):match("[xX×](%d+)")) or 1
+      end
+      if cid or cname then
+        local unitCost = DS.CompleteCraft(cid, cname, cqty)
+        if unitCost and unitCost > 0 then
+          local disp = cname and ("[" .. cname .. "]") or (cid and DS.ItemName(cid)) or "制造品"
+          local qStr = cqty > 1 and (" ×" .. cqty) or ""
+          DS.Print(string.format("记录制造成本：%s%s  成本 %s（待拍卖卖出结算差价）。", disp, qStr, DS.Money(unitCost * cqty)))
+          DS.Refresh()
+        end
+      end
+    end
+    return
+  end
   local run = DS.data and DS.data.current
+  local inDungeon = run and run.inside
+  local canFarm = (not run) and (not Where()) and (DS.db and DS.db.settings and DS.db.settings.farmEnabled ~= false)
+    and not FrameShown("MailFrame") and not FrameShown("MerchantFrame")
+    and not FrameShown("AuctionFrame") and not FrameShown("AuctionHouseFrame")
+    and not FrameShown("TradeFrame") and not FrameShown("QuestFrame") and not FrameShown("GossipFrame")
   -- 消息内容有时是 secret：不碰
-  if not run or not run.inside or not Text(msg) then
+  if not inDungeon and not canFarm then
     return
   end
   if #LOOT_PREFIXES > 0 then
@@ -1950,7 +3138,15 @@ function DS.OnLoot(msg)
   if tailAt then
     qty = tonumber(msg:sub(tailAt):match("[xX](%d+)")) or 1
   end
-  run.items[itemID] = (run.items[itemID] or 0) + qty
+  if inDungeon then
+    run.items[itemID] = (run.items[itemID] or 0) + qty
+  elseif canFarm then
+    local farm = DS.TouchFarm(time())
+    if farm then
+      farm.items[itemID] = (farm.items[itemID] or 0) + qty
+      DS.Refresh()
+    end
+  end
 end
 
 -- 这一趟拾到了几件东西（一叠 5 个算 5 件）。
@@ -2248,12 +3444,30 @@ function DS.Totals(which, now)
     return group ~= nil and DS.Group(rec.name) == group
   end
   if which == "run" then
-    -- 这一趟：正在计时的那趟；没在计时就看最后一次打完的
+    -- 这一趟：正在计时的副本；否则看正在进行的野外 Farm；都没在计时就看最近打完的一趟（副本或野外 Farm）
+    local farm = data.farm
+    local lastFarm = DS.lastFarm or ((data.farms or {})[#(data.farms or {})])
     if run then
       add(DS.Figures(run, DS.Elapsed(run)))
       t.partial = true
+    elseif farm then
+      add(DS.Figures(farm, math.max(0, now - (farm.startedAt or now))))
+      t.partial = true
+      t.isFarm = true
+    elseif last and lastFarm then
+      local lt = last.endAt or last.at or 0
+      local ft = lastFarm.endAt or lastFarm.at or 0
+      if ft > lt then
+        add(DS.Figures(lastFarm))
+        t.isFarm = true
+      else
+        add(DS.Figures(last))
+      end
     elseif last then
       add(DS.Figures(last))
+    elseif lastFarm then
+      add(DS.Figures(lastFarm))
+      t.isFarm = true
     end
   else
     for _, rec in ipairs(runs) do
@@ -2270,8 +3484,13 @@ function DS.Totals(which, now)
   t.yield = t.real + t.vendorLoot
   t.total = t.real
   t.estTotal = t.real + t.loot
-  t.perHour = t.rateSecs > 0 and t.ratedYield * 3600 / t.rateSecs or 0
-  t.estPerHour = t.rateSecs > 0 and t.ratedTotal * 3600 / t.rateSecs or 0
+  if which == "run" and t.isFarm and t.secs >= 60 and t.rateSecs == 0 then
+    t.perHour = t.yield * 3600 / t.secs
+    t.estPerHour = t.estTotal * 3600 / t.secs
+  else
+    t.perHour = t.rateSecs > 0 and t.ratedYield * 3600 / t.rateSecs or 0
+    t.estPerHour = t.rateSecs > 0 and t.ratedTotal * 3600 / t.rateSecs or 0
+  end
   return t
 end
 
@@ -2912,6 +4131,15 @@ function DS.OnMessage(text)
       DS.CommitPendingTrade()
       return
     end
+    local soldName = msg:match("拍卖成功：(.+)$") or msg:match("拍卖成功:%s*(.+)$") or msg:match("Your auction of (.+) has sold%.?$")
+    if soldName and soldName ~= "" then
+      local cnt, costSum = DS.FindPendingCraft(soldName)
+      if cnt > 0 and costSum > 0 then
+        local unitAvg = math.floor(costSum / cnt + 0.5)
+        DS.Print(string.format("[%s] 已拍出（待结算制造成本 %s），前往邮箱取款时自动核算本次差价。", StripBrackets(soldName) or soldName, DS.Money(unitAvg)))
+      end
+      return
+    end
   end
   if DS.ready and DS.IsBlockedMessage(text) then
     DS.OnBlocked()
@@ -2937,6 +4165,15 @@ function DS.Tick()
       if now - run.outsideSince >= wait then
         DS.Finish(run)
       end
+    end
+  end
+  local farm = DS.data and DS.data.farm
+  if farm then
+    local idleLimit = math.max(30, tonumber(DS.db and DS.db.settings and DS.db.settings.farmIdle) or 300)
+    if now - (farm.lastLootAt or farm.startedAt or now) >= idleLimit then
+      DS.FinishFarm(false)
+    else
+      farm.secs = math.max(0, now - (farm.startedAt or now))
     end
   end
   for group, at in pairs(DS.alerted) do
@@ -3111,6 +4348,7 @@ for _, name in ipairs({
   "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "ZONE_CHANGED_NEW_AREA", "PLAYER_MONEY", "CHAT_MSG_LOOT",
   "CHAT_MSG_SYSTEM", "UI_ERROR_MESSAGE", "UI_INFO_MESSAGE", "PLAYER_LEAVING_WORLD", "PLAYER_REGEN_ENABLED",
   "QUEST_TURNED_IN", "GET_ITEM_INFO_RECEIVED", "PLAYER_DEAD", "GROUP_ROSTER_UPDATE",
+  "MERCHANT_SHOW", "MERCHANT_CLOSED", "BAG_UPDATE_DELAYED",
   "TRADE_SHOW", "TRADE_PLAYER_ITEM_CHANGED", "TRADE_TARGET_ITEM_CHANGED", "TRADE_MONEY_CHANGED", "TRADE_ACCEPT_UPDATE", "TRADE_CLOSED",
 }) do
   events:RegisterEvent(name)
@@ -3171,6 +4409,12 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.OnPlayerDead()
   elseif event == "GROUP_ROSTER_UPDATE" then
     DS.OnGroupChanged()
+  elseif event == "MERCHANT_SHOW" then
+    DS.ResetMerchantSnap()
+  elseif event == "BAG_UPDATE_DELAYED" then
+    DS.OnMerchantBagUpdate()
+  elseif event == "MERCHANT_CLOSED" then
+    DS.CloseMerchantSnap()
   elseif event == "TRADE_SHOW" or event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
     or event == "TRADE_MONEY_CHANGED" or event == "TRADE_ACCEPT_UPDATE" then
     DS.UpdateTradeSnapshot()
@@ -3329,15 +4573,29 @@ function DS.Slash(input)
       DS.data.runs, DS.data.entries, DS.data.blocked, DS.data.resetAt, DS.data.activeCD = {}, {}, {}, {}, {}
       DS.data.valuables = {}
       DS.data.ledger = {}
+      DS.data.incomes = {}
       DS.data.expenses = {}
+      DS.data.matCosts = {}
+      DS.data.craftQueue = {}
+      DS.data.buyQueue = {}
       DS.data.trades = {}
+      DS.data.farms = {}
+      DS.data.farm = nil
+      DS.data.soldToday = nil
       DS.last = nil
+      DS.lastFarm = nil
       DS.lastMoney = GetMoneySafe()
       DS.SyncLedgerStart(time())
       DS.Print("这个角色的副本历史记录、爆本计时、高价值掉落和背包台账已经清空。")
       DS.Refresh()
     else
       DS.Print("这会清空这个角色的全部历史记录、爆本计时和高价值掉落。确定的话输入 /chgs reset 确认")
+    end
+  elseif cmd == "farm" then
+    if DS.data.farm then
+      DS.FinishFarm(false)
+    else
+      DS.Print("当前没有正在进行的野外 Farm 统计（在野外拾取金币或物品会自动开始）。")
     end
   elseif cmd == "autoreset" then
     -- 副本进去以后多久自动重置：面板上“副本计时”每一行按它倒着数
