@@ -3300,6 +3300,38 @@ local function IsCreatedLoot(msg)
   return msg:sub(1, 15) == "你制造了：" or msg:sub(1, 12) == "你制造了" or msg:sub(1, 11) == "You create:"
 end
 
+local craftReportBatch = nil
+
+local function FlushCraftReport()
+  if not craftReportBatch then
+    return
+  end
+  local b = craftReportBatch
+  craftReportBatch = nil
+  local qStr = b.qty > 1 and (" ×" .. b.qty) or ""
+  DS.Print(string.format("记录制造成本：%s%s  成本 %s（待拍卖卖出结算差价）。", b.disp, qStr, DS.Money(b.totalCost)))
+end
+
+local function QueueCraftReport(cid, disp, qty, cost)
+  local key = tostring(cid or disp)
+  if craftReportBatch and craftReportBatch.key ~= key then
+    FlushCraftReport()
+  end
+  if craftReportBatch then
+    craftReportBatch.qty = craftReportBatch.qty + qty
+    craftReportBatch.totalCost = craftReportBatch.totalCost + cost
+    craftReportBatch.lastAt = time()
+  else
+    craftReportBatch = {
+      key = key,
+      disp = disp,
+      qty = qty,
+      totalCost = cost,
+      lastAt = time(),
+    }
+  end
+end
+
 function DS.OnLoot(msg)
   if not Text(msg) then
     return
@@ -3317,8 +3349,7 @@ function DS.OnLoot(msg)
         local unitCost = DS.CompleteCraft(cid, cname, cqty)
         if unitCost and unitCost > 0 then
           local disp = cname and ("[" .. cname .. "]") or (cid and DS.ItemName(cid)) or "制造品"
-          local qStr = cqty > 1 and (" ×" .. cqty) or ""
-          DS.Print(string.format("记录制造成本：%s%s  成本 %s（待拍卖卖出结算差价）。", disp, qStr, DS.Money(unitCost * cqty)))
+          QueueCraftReport(cid, disp, cqty, unitCost * cqty)
           DS.Refresh()
         end
       end
@@ -4641,6 +4672,9 @@ function DS.Tick()
     return
   end
   local now = time()
+  if craftReportBatch and (now - craftReportBatch.lastAt) >= 3 then
+    FlushCraftReport()
+  end
   local run = DS.data and DS.data.current
   if run then
     if run.inside then
