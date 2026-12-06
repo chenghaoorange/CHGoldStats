@@ -1233,7 +1233,7 @@ function DS.NoteIncomeHint(kind, detail, itemID, qty, quality, itemName)
   DS.lastIncomeHint = { kind = kind, detail = detail, itemID = tonumber(itemID) or nil, qty = tonumber(qty) or nil, quality = quality, itemName = itemName, at = time() }
 end
 
--- 记录最近材料买入单价（拍卖行购买后自动入库，用于制造成本核算）
+-- 记录材料累计加权平均买入单价（拍卖行购买后自动累加总花费与总数量，用于制造成本与资产核算）
 function DS.RecordMaterialCost(itemID, qty, totalSpent, source)
   local data = DS.data
   local id = tonumber(itemID)
@@ -1243,23 +1243,63 @@ function DS.RecordMaterialCost(itemID, qty, totalSpent, source)
     return
   end
   data.matCosts = data.matCosts or {}
+  local prev = data.matCosts[id]
+  local prevQty, prevSpent = 0, 0
+  if type(prev) == "table" then
+    prevQty = tonumber(prev.totalQty) or tonumber(prev.qty) or 0
+    prevSpent = tonumber(prev.totalSpent) or ((tonumber(prev.unit) or 0) * prevQty)
+  end
+  local newQty = prevQty + q
+  local newSpent = prevSpent + spent
   data.matCosts[id] = {
-    unit = math.floor(spent / q + 0.5),
+    unit = math.floor(newSpent / newQty + 0.5),
+    totalSpent = newSpent,
+    totalQty = newQty,
     at = time(),
     from = source or "buy",
-    qty = q,
+    qty = newQty,
   }
 end
 
--- 查询材料单价：优先用最近真实买入单价，其次用物品估价（Auctionator/TSM/GPH/商人保底）
+-- 计算某物品基于所有已记录买入数据的加权平均成本（优先汇总 buyQueue 全量历史批次，兜底 matCosts）
+function DS.AvgBuyCost(itemID, charData)
+  local data = charData or DS.data
+  local id = tonumber(itemID)
+  if not data or not id then
+    return nil, 0
+  end
+  local sumQty, sumSpent = 0, 0
+  if type(data.buyQueue) == "table" then
+    for _, lot in ipairs(data.buyQueue) do
+      if type(lot) == "table" and tonumber(lot.itemID) == id then
+        local q = tonumber(lot.qty) or 0
+        local u = tonumber(lot.unit) or 0
+        if q > 0 and u > 0 then
+          sumQty = sumQty + q
+          sumSpent = sumSpent + u * q
+        end
+      end
+    end
+  end
+  if sumQty > 0 then
+    return math.floor(sumSpent / sumQty + 0.5), sumQty
+  end
+  local mat = type(data.matCosts) == "table" and data.matCosts[id]
+  if type(mat) == "table" and (tonumber(mat.unit) or 0) > 0 then
+    return math.floor(tonumber(mat.unit) + 0.5), tonumber(mat.totalQty) or tonumber(mat.qty) or 1
+  end
+  return nil, 0
+end
+
+-- 查询材料单价：优先用历史加权平均买入单价，其次用物品估价（Auctionator/TSM/GPH/商人保底）
 function DS.MaterialUnitCost(itemID)
   local id = tonumber(itemID)
   if not id then
     return 0, nil
   end
-  local mat = DS.data and DS.data.matCosts and DS.data.matCosts[id]
-  if type(mat) == "table" and (tonumber(mat.unit) or 0) > 0 then
-    return tonumber(mat.unit), "买入价"
+  local avg = DS.AvgBuyCost(id)
+  if avg and avg > 0 then
+    return avg, "平均买入价"
   end
   local p, src = DS.ItemPrice(id)
   if p and p > 0 then
@@ -3874,10 +3914,10 @@ function DS.BankSummary(allChars, overrideBagCounts)
         bankMatTotal = bankMatTotal + bTot
         mailMatTotal = mailMatTotal + mTot
       end
-      local mc = matCosts and matCosts[id]
-      local hasCost = type(mc) == "table" and tonumber(mc.unit) and mc.unit > 0
+      local avgCost = DS.AvgBuyCost and DS.AvgBuyCost(id) or nil
+      local hasCost = avgCost ~= nil and avgCost > 0
       local sp = snapMap[id]
-      local base = hasCost and tonumber(mc.unit) or ((sp and tonumber(sp.price) and sp.price > 0) and sp.price or p)
+      local base = hasCost and avgCost or ((sp and tonumber(sp.price) and sp.price > 0) and sp.price or p)
       local diff = p - base
       local pct = base > 0 and (diff / base) * 100 or 0
       local isAlert = (base >= minCopper or p >= minCopper) and math.abs(pct) >= pctThresh and math.abs(diff) >= 10000
