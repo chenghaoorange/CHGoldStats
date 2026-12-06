@@ -9,6 +9,7 @@
 ## IconTexture: Interface\AddOns\CHGoldStats\icon
 ## SavedVariables: CHGOLDSTATS_DB
 ## OptionalDeps: GoldPerHour
+## X-Curse-Project-ID: 1855678
 ## X-Category: Economy, Dungeons & Raids
 
 CHGoldStats.lua
