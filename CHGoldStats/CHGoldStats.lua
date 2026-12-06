@@ -44,6 +44,7 @@ local DEFAULT_SETTINGS = {
   minimapAngle = 220, -- 小地图快捷按钮的角度（度）
   bankAlertMinGold = 5, -- 银行高价值物品波动检测阈值（金，默认 5G）
   bankAlertPct = 20, -- 银行高价值物品大幅涨跌提醒百分比（默认 ±20%）
+  ahStaleDays = 3, -- 拍卖行(AH)扫描数据超过多少天未更新时提醒（默认 3 天）
   soundAlert = true, -- 爆本解除时播放提示音
   lootByAuction = true, -- “拾取参考”按拍卖行价折算（关掉就按商人收购价）
   shortMinutes = 3, -- 不到这么多分钟的一趟算“太短”：不计入平均用时、最快一次和每小时（0 是都算）
@@ -440,6 +441,10 @@ function DS.OnLogin()
     C_Timer.After(20, function()
       if DS.ready then
         DS.Print(string.format("|cff7fb8ff已加载 v%s。您可以在 CurseForge (CHGoldStats) 或 GitHub Releases (chenghaoorange/CHGoldStats) 下载更新。|r", DS.VERSION))
+        local ah = DS.AuctionDataStatus and DS.AuctionDataStatus()
+        if ah and ah.stale then
+          DS.Print(string.format("|cffffaa33提醒：本地拍卖行(AH)价格数据已超过 %d 天未更新，请抽空前往拍卖行扫描以保持估价准确。|r", ah.days or 3))
+        end
       end
     end)
   else
@@ -4351,6 +4356,62 @@ end
 DS.PRICE_LABEL = { manual = "手动价", auction = "拍卖行", auctionator = "拍卖行", tsm = "TSM", vendor = "商人", epic = "紫装" }
 
 -- 返回当前“拾取参考”的估价来源说明，避免玩家误解
+function DS.TouchAuctionSeen(nowTime)
+  if not DS.db then
+    return
+  end
+  DS.db.ahLastSeenAt = nowTime or time()
+  DS.priceCache = {}
+  DS.marketCache = {}
+  DS.Refresh()
+end
+
+-- 检测本地拍卖行(AH)价格数据是否长时间未更新
+function DS.AuctionDataStatus(now)
+  now = now or time()
+  local s = DS.db and DS.db.settings
+  if s and s.lootByAuction == false then
+    return { stale = false, disabled = true }
+  end
+  local staleDays = math.max(1, tonumber(s and s.ahStaleDays) or 3)
+  local gph = rawget(_G, "GoldPerHour")
+  local auc = rawget(_G, "Auctionator")
+  local tsm = rawget(_G, "TSM_API")
+  local hasSource = (type(gph) == "table" and type(gph.GetNetPrice) == "function")
+    or (type(auc) == "table" and type(auc.API) == "table")
+    or (type(tsm) == "table" and type(tsm.GetCustomPriceValue) == "function")
+
+  -- 优先读取 Auctionator 数据库的样本价格天数（若存在）
+  local minAucAge = nil
+  if type(auc) == "table" and type(auc.Database) == "table" and type(auc.Database.GetPriceAge) == "function" then
+    for _, sampleID in ipairs({ 14047, 4338, 2589, 12363, 22449, 43016 }) do
+      local ok, age = pcall(auc.Database.GetPriceAge, auc.Database, sampleID)
+      if ok and type(age) == "number" and age >= 0 then
+        if not minAucAge or age < minAucAge then
+          minAucAge = age
+        end
+      end
+    end
+  end
+
+  local seenAt = DS.db and tonumber(DS.db.ahLastSeenAt) or nil
+  local seenDays = seenAt and math.floor((now - seenAt) / 86400) or nil
+  -- 若两者都有，以较新的为准；若只有其一则看该项
+  local effectiveDays = nil
+  if seenDays and minAucAge then
+    effectiveDays = math.min(seenDays, math.floor(minAucAge))
+  elseif seenDays then
+    effectiveDays = seenDays
+  elseif minAucAge then
+    effectiveDays = math.floor(minAucAge)
+  end
+
+  if hasSource and effectiveDays and effectiveDays >= staleDays then
+    return { stale = true, days = effectiveDays, hasSource = true }
+  end
+  return { stale = false, days = effectiveDays, hasSource = hasSource }
+end
+
 function DS.PriceSourceStatus()
   if DS.db and DS.db.settings and DS.db.settings.lootByAuction == false then
     return "估价来源：已关闭拍卖行估价，仅按 NPC 商人收购价计算（不计入真实收入）"
@@ -4881,7 +4942,10 @@ for _, name in ipairs({
   events:RegisterEvent(name)
 end
 -- 这两个在有的版本里没有，注册不上也不碍事
-for _, name in ipairs({ "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED" }) do
+for _, name in ipairs({
+  "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
+  "AUCTION_HOUSE_SHOW", "AUCTION_ITEM_LIST_UPDATE", "COMMODITY_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
+}) do
   pcall(events.RegisterEvent, events, name)
 end
 -- UNIT_DIED：首领单位死的时候带着单位标签来一条（Forever、12.0 起的客户端才有这个事件）。
@@ -4950,6 +5014,9 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.ScanBank()
   elseif event == "BANKFRAME_CLOSED" then
     DS.Refresh()
+  elseif event == "AUCTION_HOUSE_SHOW" or event == "AUCTION_ITEM_LIST_UPDATE"
+    or event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
+    DS.TouchAuctionSeen(time())
   elseif event == "TRADE_SHOW" or event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
     or event == "TRADE_MONEY_CHANGED" or event == "TRADE_ACCEPT_UPDATE" then
     DS.UpdateTradeSnapshot()

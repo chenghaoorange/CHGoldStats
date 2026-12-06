@@ -282,6 +282,14 @@ local function TranslateCore(s)
   if a then
     return string.format("Loaded v%s. Download updates on CurseForge (CHGoldStats) or GitHub Releases (chenghaoorange/CHGoldStats).", a)
   end
+  a = s:match("^提醒：本地拍卖行%(AH%)价格数据已超过 (%d+) 天未更新")
+  if a then
+    return string.format("Notice: Local AH price data hasn't been updated for %s+ days. Please scan AH to keep estimates accurate.", a)
+  end
+  a = s:match("^提醒：AH价格数据已 (%d+) 天未更新")
+  if a then
+    return string.format("Notice: AH data is %sd old. Please scan AH!", a)
+  end
   a, b = s:match("^(%d+) 分钟内最多进 (%d+) 次$")
   if a then
     return string.format("Max %s runs in %s min", b, a)

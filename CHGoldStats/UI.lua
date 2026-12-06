@@ -664,6 +664,10 @@ local function HudHoverLines()
       end
     end
   end
+  local ah = DS.AuctionDataStatus and DS.AuctionDataStatus(now)
+  if ah and ah.stale then
+    lines[#lines + 1] = string.format("|cffffaa33提醒：AH价格数据已 %d 天未更新，请前往拍卖行扫描|r", ah.days or 3)
+  end
   lines[#lines + 1] = C.dim .. "左键打开主窗口  ·  右键菜单" .. (DS.db.settings.hudLocked and "（已锁定）" or "  ·  可拖动") .. "|r"
   return lines
 end
@@ -2401,11 +2405,14 @@ function UI.RefreshMain()
   local s = DS.db.settings
   -- 顶部今日收支概览条（含预计总收益）
   if main.todayBar then
-    local bag = DS.BagLedger("today", time(), allChars)
-    local expTotal = DS.ExpectedIncome("today", time(), allChars)
+    local now = time()
+    local bag = DS.BagLedger("today", now, allChars)
+    local expTotal = DS.ExpectedIncome("today", now, allChars)
     local tag = allChars and "今日全账号" or "今日"
-    main.todayBar:SetText(L(string.format("%s%s  收入 %s%s|r  花费 %s%s|r  净余 %s  预计收益 %s",
-      C.grey, L(tag), C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0), CoinText(bag.net or 0), CoinText(expTotal))))
+    local ah = DS.AuctionDataStatus and DS.AuctionDataStatus(now)
+    local ahWarn = (ah and ah.stale) and string.format("|cffffaa33[AH已%d天未更新]|r  ", ah.days or 3) or ""
+    main.todayBar:SetText(L(string.format("%s%s%s  收入 %s%s|r  花费 %s%s|r  净余 %s  预计收益 %s",
+      ahWarn, C.grey, L(tag), C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0), CoinText(bag.net or 0), CoinText(expTotal))))
   end
   RefreshTop(DS.data.current)
   RefreshLock()
@@ -2589,8 +2596,10 @@ RefreshBankUI = function()
   local minG = tonumber(s.bankAlertMinGold) or 5
   local pctT = tonumber(s.bankAlertPct) or 20
   local updatedText = bs.updatedAt and date("%m-%d %H:%M", bs.updatedAt) or "未扫描（打开银行自动记录）"
+  local ah = DS.AuctionDataStatus and DS.AuctionDataStatus()
+  local ahWarn = (ah and ah.stale) and string.format("  |cffffaa33(AH已%d天未更新!)|r", ah.days or 3) or ""
   bankFrame.summary2:SetText(L(string.format(
-    "监控阈值：单价 >= %d金  波动 >= ±%d%%   上次扫描：%s", minG, pctT, updatedText)))
+    "监控阈值：单价 >= %d金  波动 >= ±%d%%   上次扫描：%s%s", minG, pctT, updatedText, ahWarn)))
 
   local list = {}
   for _, it in ipairs(bs.items or {}) do
@@ -2761,6 +2770,10 @@ local function TodayBarHoverLines()
     string.format("未卖店/待售物品预估：%s+%s|r", C.gold, DS.Money(unsoldTotal or 0)),
     string.format("预计收益：%s  %s(净余 + 未卖出物品)|r", CoinText(expTotal), C.dim),
   }
+  local ah = DS.AuctionDataStatus and DS.AuctionDataStatus(now)
+  if ah and ah.stale then
+    lines[#lines + 1] = string.format("|cffffaa33提醒：AH价格数据已 %d 天未更新，请前往拍卖行扫描！|r", ah.days or 3)
+  end
   AppendUnsoldLines(lines, unsoldItems, 15)
   lines[#lines + 1] = C.dim .. "左键点击此栏可管理 / 核销未卖出物品|r"
   return lines
