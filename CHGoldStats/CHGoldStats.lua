@@ -31,6 +31,8 @@ local DEFAULT_SETTINGS = {
   hudAlpha = 0.82, -- 常驻面板背景透明度（0 / 0.5 / 0.82 / 0.95）
   minimapBtn = true, -- 是否显示小地图快捷按钮
   minimapAngle = 220, -- 小地图快捷按钮的角度（度）
+  bankAlertMinGold = 5, -- 银行高价值物品波动检测阈值（金，默认 5G）
+  bankAlertPct = 20, -- 银行高价值物品大幅涨跌提醒百分比（默认 ±20%）
   soundAlert = true, -- 爆本解除时播放提示音
   lootByAuction = true, -- “拾取参考”按拍卖行价折算（关掉就按商人收购价）
   shortMinutes = 3, -- 不到这么多分钟的一趟算“太短”：不计入平均用时、最快一次和每小时（0 是都算）
@@ -355,6 +357,8 @@ function DS.Data()
   d.trades = d.trades or {} -- 玩家交易记录：{ at, target, giveMoney, takeMoney, giveItems, takeItems, zone }，旧的在前
   d.soldByDay = d.soldByDay or {} -- 按天已卖出/核销物品：[YYYY-MM-DD] = { [itemID] = qty }
   d.ignoredUnsold = d.ignoredUnsold or {} -- 手动忽略估价的物品：[itemID] = true
+  d.bank = d.bank or { items = {}, updatedAt = nil } -- 银行库存快照：{ items = { [itemID] = count }, updatedAt = ts }
+  d.bankPriceSnap = d.bankPriceSnap or {} -- 银行高价值物品基准价：{ [itemID] = { price = copper, at = ts, alertedPrice = copper, alertedAt = ts } }
   -- 兼容从 v1.0.x 升级：将旧版 soldToday 迁移到 soldByDay
   if type(d.soldToday) == "table" and Text(d.soldToday.dayKey) and type(d.soldToday.items) == "table" and not d.soldToday.migrated then
     local dayMap = d.soldByDay[d.soldToday.dayKey] or {}
@@ -416,6 +420,13 @@ function DS.OnLogin()
   DS.MergeRecentExpenses()
   DS.BackfillValuables()
   DS.CheckZone()
+  if C_Timer and C_Timer.After then
+    C_Timer.After(3, function()
+      if DS.ready then
+        DS.CheckBankPriceAlerts()
+      end
+    end)
+  end
   if not DS.db.settings.welcomed then
     DS.db.settings.welcomed = true
     DS.Print("欢迎使用「CH 收支账本」v" .. DS.VERSION .. "：点击小地图金币按钮打开主窗口，右键常驻面板可切换时段与显示项，输入 /chgs help 查看命令。")
@@ -1545,10 +1556,9 @@ function DS.ResolveUnsoldItemID(query)
   return nil
 end
 
--- 扫描当前背包所有物品的数量映射（用于商人卖店差值扣减，兼容一键卖垃圾与第三方卖店插件）
-local function ScanBagItemCounts()
+-- 扫描指定容器编号列表的所有物品数量映射
+local function ScanContainerList(bagIDs)
   local counts = {}
-  local maxBag = tonumber(rawget(_G, "NUM_BAG_SLOTS")) or 4
   local getNumSlots = (type(C_Container) == "table" and C_Container.GetContainerNumSlots) or GetContainerNumSlots
   local getInfo = (type(C_Container) == "table" and C_Container.GetContainerItemInfo) or nil
   local getLink = (type(C_Container) == "table" and C_Container.GetContainerItemLink) or GetContainerItemLink
@@ -1556,8 +1566,9 @@ local function ScanBagItemCounts()
   if type(getNumSlots) ~= "function" then
     return counts
   end
-  for bag = 0, maxBag do
-    local slots = tonumber(getNumSlots(bag)) or 0
+  for _, bag in ipairs(bagIDs) do
+    local okN, slots = pcall(getNumSlots, bag)
+    slots = okN and tonumber(slots) or 0
     for slot = 1, slots do
       local id, qty
       if type(getInfo) == "function" then
@@ -1590,6 +1601,41 @@ local function ScanBagItemCounts()
     end
   end
   return counts
+end
+
+-- 扫描当前背包所有物品的数量映射（用于商人卖店差值扣减与背包材料估值）
+local function ScanBagItemCounts()
+  local list = {}
+  local maxBag = tonumber(rawget(_G, "NUM_BAG_SLOTS")) or 4
+  for bag = 0, maxBag do
+    list[#list + 1] = bag
+  end
+  return ScanContainerList(list)
+end
+
+-- 扫描银行主栏位及银行扩展包的物品数量映射（兼容经典 BANK_CONTAINER=-1 与新版 CharacterBankTab）
+local function ScanBankItemCounts()
+  local list = {}
+  local seen = {}
+  local function addBag(id)
+    if type(id) == "number" and not seen[id] then
+      seen[id] = true
+      list[#list + 1] = id
+    end
+  end
+  addBag(tonumber(rawget(_G, "BANK_CONTAINER")) or -1)
+  local maxBag = tonumber(rawget(_G, "NUM_BAG_SLOTS")) or 4
+  local maxBank = tonumber(rawget(_G, "NUM_BANKBAGSLOTS")) or 7
+  for bag = maxBag + 1, maxBag + maxBank do
+    addBag(bag)
+  end
+  local enum = rawget(_G, "Enum")
+  if type(enum) == "table" and type(enum.BagIndex) == "table" then
+    for i = 1, 6 do
+      addBag(enum.BagIndex["CharacterBankTab_" .. i])
+    end
+  end
+  return ScanContainerList(list)
 end
 
 local merchantBagSnap = nil
@@ -1652,6 +1698,9 @@ end
 
 function DS.OnBagUpdateDelayed()
   DS.OnMerchantBagUpdate()
+  if FrameShown("BankFrame") and DS.ScanBank then
+    DS.ScanBank(true)
+  end
   if disenchantPendingAt and (time() - disenchantPendingAt) <= 2 and disenchantStartSnap then
     local curr = ScanBagItemCounts()
     local changed = 0
@@ -3351,20 +3400,283 @@ function DS.GetItemInfo(itemID)
   if not fn then
     return nil
   end
-  local ok, first, link, quality, _, _, _, _, _, _, _, sellPrice = pcall(fn, id)
+  local ok, first, link, quality, _, _, itemType, _, _, _, _, sellPrice, classID = pcall(fn, id)
   if not ok or first == nil then
     return nil
   end
   if type(first) == "table" then
     local name = (Text(first.itemName) and first.itemName ~= "" and first.itemName ~= tostring(id)) and first.itemName or nil
     local itemLink = (Text(first.itemLink) and first.itemLink ~= "") and first.itemLink or nil
-    return { itemName = name, itemLink = itemLink, quality = tonumber(first.quality), sellPrice = tonumber(first.sellPrice) }
+    return {
+      itemName = name, itemLink = itemLink, quality = tonumber(first.quality),
+      sellPrice = tonumber(first.sellPrice), itemType = first.itemType, classID = tonumber(first.classID),
+    }
   elseif type(first) == "string" then
     local name = (Text(first) and first ~= "" and first ~= tostring(id)) and first or nil
     local itemLink = (Text(link) and link ~= "") and link or nil
-    return { itemName = name, itemLink = itemLink, quality = tonumber(quality), sellPrice = tonumber(sellPrice) }
+    return {
+      itemName = name, itemLink = itemLink, quality = tonumber(quality),
+      sellPrice = tonumber(sellPrice), itemType = itemType, classID = tonumber(classID),
+    }
   end
   return nil
+end
+
+-- 判断物品是否属于“材料”（商业技能商品 classID=7 或施法材料 classID=5）
+function DS.IsMaterialItem(itemID)
+  local id = tonumber(itemID)
+  if not id then
+    return false
+  end
+  local instant = (type(C_Item) == "table" and type(C_Item.GetItemInfoInstant) == "function" and C_Item.GetItemInfoInstant)
+    or (type(GetItemInfoInstant) == "function" and GetItemInfoInstant)
+  if instant then
+    local ok, _, itemType, _, _, _, classID = pcall(instant, id)
+    if ok then
+      local cid = tonumber(classID)
+      if cid == 7 or cid == 5 then
+        return true
+      elseif cid ~= nil then
+        return false
+      end
+      if type(itemType) == "string" and (itemType:find("商品", 1, true) or itemType:find("材料", 1, true) or itemType:find("Trade", 1, true) or itemType:find("Reagent", 1, true)) then
+        return true
+      end
+    end
+  end
+  local info = DS.GetItemInfo(id)
+  if info then
+    if info.classID == 7 or info.classID == 5 then
+      return true
+    elseif info.classID ~= nil then
+      return false
+    end
+    local it = info.itemType
+    if type(it) == "string" and (it:find("商品", 1, true) or it:find("材料", 1, true) or it:find("Trade", 1, true) or it:find("Reagent", 1, true)) then
+      return true
+    end
+  end
+  return false
+end
+
+-- 查询某物品当前在银行的实时库存数量（allChars 为真时汇总全账号银行）
+function DS.BankItemCount(itemID, allChars)
+  local id = tonumber(itemID)
+  if not id then
+    return 0
+  end
+  local total = 0
+  local function addFrom(charData)
+    local b = type(charData) == "table" and charData.bank
+    if type(b) == "table" and type(b.items) == "table" then
+      total = total + (tonumber(b.items[id]) or 0)
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, charData in pairs(DS.db.chars) do
+      addFrom(charData)
+    end
+  else
+    addFrom(DS.data)
+  end
+  return total
+end
+
+-- 检测银行内单价 >= bankAlertMinGold（默认 5G）的高价值物品是否出现大幅升值/贬值（默认 ±20%）
+function DS.CheckBankPriceAlerts(silent)
+  local data = DS.data
+  if not data or type(data.bank) ~= "table" or type(data.bank.items) ~= "table" then
+    return 0
+  end
+  data.bankPriceSnap = data.bankPriceSnap or {}
+  local s = DS.db and DS.db.settings or DEFAULT_SETTINGS
+  local minCopper = math.max(10000, (tonumber(s.bankAlertMinGold) or 5) * 10000)
+  local pctThresh = math.max(5, tonumber(s.bankAlertPct) or 20)
+  local now = time()
+  local alerts = 0
+  for sid, qty in pairs(data.bank.items) do
+    local id = tonumber(sid)
+    local cnt = tonumber(qty) or 0
+    if id and cnt > 0 then
+      local curr = DS.ItemPrice(id)
+      if curr and curr > 0 then
+        local snap = data.bankPriceSnap[id]
+        if type(snap) ~= "table" or not tonumber(snap.price) or snap.price <= 0 then
+          if curr >= minCopper then
+            data.bankPriceSnap[id] = { price = curr, at = now }
+          end
+        elseif snap.price >= minCopper or curr >= minCopper then
+          local base = snap.price
+          local pct = ((curr - base) / base) * 100
+          if math.abs(pct) >= pctThresh and math.abs(curr - base) >= 10000 then
+            alerts = alerts + 1
+            if not silent and snap.alertedPrice ~= curr then
+              snap.alertedPrice = curr
+              snap.alertedAt = now
+              local isRise = pct > 0
+              local col = isRise and "|cff4cd964" or "|cffff5c5c"
+              local verb = isRise and "大幅升值" or "大幅贬值"
+              local sign = isRise and "+" or ""
+              DS.Print(string.format("%s[银行物价] %s %s %s%.0f%%|r：%s -> %s（银行 %d 件，总值 %s）",
+                col, DS.ItemName(id), verb, sign, pct, DS.Money(base), DS.Money(curr), cnt, DS.Money(curr * cnt)))
+            end
+          end
+        end
+      end
+    end
+  end
+  return alerts
+end
+
+-- 扫描并更新银行库存快照（打开银行或银行格子变动时自动调用）
+function DS.ScanBank(silent, overrideCounts)
+  local data = DS.data
+  if not data then
+    return nil
+  end
+  if not overrideCounts and not FrameShown("BankFrame") then
+    return data.bank
+  end
+  local counts = type(overrideCounts) == "table" and overrideCounts or ScanBankItemCounts()
+  data.bank = { items = counts, updatedAt = time() }
+  DS.CheckBankPriceAlerts(silent)
+  DS.Refresh()
+  return data.bank
+end
+
+-- 重设银行物品基准价（传 itemID 重设单个，不传则重设全部）
+function DS.ResetBankBaseline(itemID)
+  local data = DS.data
+  if not data or type(data.bank) ~= "table" or type(data.bank.items) ~= "table" then
+    return 0
+  end
+  data.bankPriceSnap = data.bankPriceSnap or {}
+  local now = time()
+  local n = 0
+  if itemID then
+    local id = tonumber(itemID)
+    local p = id and DS.ItemPrice(id)
+    if id and p and p > 0 then
+      data.bankPriceSnap[id] = { price = p, at = now }
+      n = 1
+    end
+  else
+    for sid, qty in pairs(data.bank.items) do
+      local id = tonumber(sid)
+      if id and (tonumber(qty) or 0) > 0 then
+        local p = DS.ItemPrice(id)
+        if p and p > 0 then
+          data.bankPriceSnap[id] = { price = p, at = now }
+          n = n + 1
+        end
+      end
+    end
+  end
+  DS.Refresh()
+  return n
+end
+
+-- 汇总银行与背包材料总价值，以及银行高价值/波动监控清单
+function DS.BankSummary(allChars, overrideBagCounts)
+  local s = DS.db and DS.db.settings or DEFAULT_SETTINGS
+  local minCopper = math.max(10000, (tonumber(s.bankAlertMinGold) or 5) * 10000)
+  local pctThresh = math.max(5, tonumber(s.bankAlertPct) or 20)
+  local bankItems = {}
+  local snapMap = {}
+  local updatedAt = nil
+  local function mergeChar(charData)
+    if type(charData) ~= "table" then return end
+    local b = charData.bank
+    if type(b) == "table" and type(b.items) == "table" then
+      if b.updatedAt and (not updatedAt or b.updatedAt > updatedAt) then
+        updatedAt = b.updatedAt
+      end
+      for sid, q in pairs(b.items) do
+        local id = tonumber(sid)
+        local cnt = tonumber(q) or 0
+        if id and cnt > 0 then
+          bankItems[id] = (bankItems[id] or 0) + cnt
+        end
+      end
+    end
+    if type(charData.bankPriceSnap) == "table" then
+      for sid, sp in pairs(charData.bankPriceSnap) do
+        local id = tonumber(sid)
+        if id and type(sp) == "table" and not snapMap[id] then
+          snapMap[id] = sp
+        end
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, charData in pairs(DS.db.chars) do
+      mergeChar(charData)
+    end
+  else
+    mergeChar(DS.data)
+  end
+
+  local bankMatTotal, bankAllTotal, alertCount = 0, 0, 0
+  local list = {}
+  for id, cnt in pairs(bankItems) do
+    local p = DS.ItemPrice(id)
+    local isMat = DS.IsMaterialItem(id)
+    if p and p > 0 then
+      local tot = math.floor(p * cnt + 0.5)
+      bankAllTotal = bankAllTotal + tot
+      if isMat then
+        bankMatTotal = bankMatTotal + tot
+      end
+      local sp = snapMap[id]
+      local base = (sp and tonumber(sp.price) and sp.price > 0) and sp.price or p
+      local pct = base > 0 and ((p - base) / base) * 100 or 0
+      local isAlert = (base >= minCopper or p >= minCopper) and math.abs(pct) >= pctThresh and math.abs(p - base) >= 10000
+      if isAlert then
+        alertCount = alertCount + 1
+      end
+      if p >= minCopper or isMat or isAlert then
+        local src = DS.priceSource and DS.priceSource[id] or nil
+        list[#list + 1] = {
+          id = id,
+          count = cnt,
+          unitPrice = p,
+          totalPrice = tot,
+          basePrice = base,
+          pct = pct,
+          isAlert = isAlert,
+          isHigh = p >= minCopper,
+          isMat = isMat,
+          sourceLabel = (DS.PRICE_LABEL and src and DS.PRICE_LABEL[src]) or "估价",
+        }
+      end
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.isAlert ~= b.isAlert then return a.isAlert end
+    if a.totalPrice ~= b.totalPrice then return a.totalPrice > b.totalPrice end
+    return a.id < b.id
+  end)
+
+  local bagCounts = type(overrideBagCounts) == "table" and overrideBagCounts or ScanBagItemCounts()
+  local bagMatTotal = 0
+  for id, cnt in pairs(bagCounts) do
+    if cnt > 0 and DS.IsMaterialItem(id) then
+      local p = DS.ItemPrice(id)
+      if p and p > 0 then
+        bagMatTotal = bagMatTotal + math.floor(p * cnt + 0.5)
+      end
+    end
+  end
+
+  return {
+    bankMatTotal = bankMatTotal,
+    bagMatTotal = bagMatTotal,
+    totalMatValue = bankMatTotal + bagMatTotal,
+    bankAllTotal = bankAllTotal,
+    alertCount = alertCount,
+    items = list,
+    updatedAt = updatedAt,
+  }
 end
 
 -- 一件东西的 NPC 商人收购价（铜），没有返回 nil
@@ -4511,6 +4823,7 @@ for _, name in ipairs({
   "CHAT_MSG_SYSTEM", "UI_ERROR_MESSAGE", "UI_INFO_MESSAGE", "PLAYER_LEAVING_WORLD", "PLAYER_REGEN_ENABLED",
   "QUEST_TURNED_IN", "GET_ITEM_INFO_RECEIVED", "PLAYER_DEAD", "GROUP_ROSTER_UPDATE",
   "MERCHANT_SHOW", "MERCHANT_CLOSED", "BAG_UPDATE_DELAYED",
+  "BANKFRAME_OPENED", "BANKFRAME_CLOSED", "PLAYERBANKSLOTS_CHANGED",
   "TRADE_SHOW", "TRADE_PLAYER_ITEM_CHANGED", "TRADE_TARGET_ITEM_CHANGED", "TRADE_MONEY_CHANGED", "TRADE_ACCEPT_UPDATE", "TRADE_CLOSED",
 }) do
   events:RegisterEvent(name)
@@ -4581,6 +4894,10 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.OnBagUpdateDelayed()
   elseif event == "MERCHANT_CLOSED" then
     DS.CloseMerchantSnap()
+  elseif event == "BANKFRAME_OPENED" or event == "PLAYERBANKSLOTS_CHANGED" then
+    DS.ScanBank()
+  elseif event == "BANKFRAME_CLOSED" then
+    DS.Refresh()
   elseif event == "TRADE_SHOW" or event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
     or event == "TRADE_MONEY_CHANGED" or event == "TRADE_ACCEPT_UPDATE" then
     DS.UpdateTradeSnapshot()
@@ -4750,6 +5067,8 @@ function DS.Slash(input)
       DS.data.soldToday = nil
       DS.data.soldByDay = {}
       DS.data.ignoredUnsold = {}
+      DS.data.bank = { items = {}, updatedAt = nil }
+      DS.data.bankPriceSnap = {}
       DS.last = nil
       DS.lastFarm = nil
       DS.lastMoney = GetMoneySafe()
@@ -4806,6 +5125,10 @@ function DS.Slash(input)
   elseif cmd == "merge" then
     local n = DS.MergeSameCDRuns(tonumber(rest))
     DS.Print(n > 0 and string.format("已合并 %d 条相近的同副本记录。", n) or "没有发现需要合并的相近同副本记录。")
+  elseif cmd == "bank" then
+    if DS.UI and DS.UI.ShowBank then
+      DS.UI.ShowBank()
+    end
   elseif cmd == "sold" then
     local qName, qCount = rest:match("^(.-)%s+(%d+)$")
     local target = qName or rest

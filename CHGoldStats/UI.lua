@@ -35,7 +35,7 @@ local C = {
   header = "|cff8fb8e6",
 }
 
-local main, hud, minimapBtn, exportFrame, settingsFrame, unsoldFrame, RefreshUnsoldUI
+local main, hud, minimapBtn, exportFrame, settingsFrame, unsoldFrame, RefreshUnsoldUI, bankFrame, RefreshBankUI
 local exportScope = "today"
 local tab, page = "history", 1
 local allChars = false -- 主窗口视角：false 当前角色，true 全部角色
@@ -2420,6 +2420,19 @@ function UI.RefreshMain()
   if unsoldFrame and unsoldFrame:IsShown() and RefreshUnsoldUI then
     RefreshUnsoldUI()
   end
+  if bankFrame and bankFrame:IsShown() and RefreshBankUI then
+    RefreshBankUI()
+  end
+  if B.bank and DS.BankSummary then
+    local bs = DS.BankSummary(allChars)
+    if (bs.alertCount or 0) > 0 then
+      B.bank:SetText(string.format("银行资产 · %s%d波动|r", C.red, bs.alertCount))
+    elseif bs.updatedAt then
+      B.bank:SetText(string.format("材料总值 %s", DS.Gold(bs.totalMatValue or 0)))
+    else
+      B.bank:SetText("银行资产 / 材料")
+    end
+  end
   if B.charScope then
     B.charScope:SetText(allChars and "全部角色" or "当前角色")
   end
@@ -2553,6 +2566,183 @@ function UI.ShowUnsold()
   RefreshUnsoldUI()
   unsoldFrame:Show()
   return unsoldFrame
+end
+
+-- 银行高价值物品物价波动与材料总价值监控弹窗
+local bankState = { page = 1, filter = "all" }
+local BANK_ROWS = 10
+local BANK_FILTERS = { "all", "alert", "mat" }
+local BANK_FILTER_LABEL = { all = "全部高价/材料", alert = "仅大幅波动", mat = "仅材料" }
+
+RefreshBankUI = function()
+  if not bankFrame or not DS.data or not DS.BankSummary then
+    return
+  end
+  local bs = DS.BankSummary(allChars)
+  bankFrame.summary1:SetText(L(string.format(
+    "银行材料：%s%s|r   背包材料：%s%s|r   材料合计：%s%s|r   银行总资产：%s%s|r",
+    C.gold, DS.Money(bs.bankMatTotal or 0),
+    C.gold, DS.Money(bs.bagMatTotal or 0),
+    C.green, DS.Money(bs.totalMatValue or 0),
+    C.white, DS.Money(bs.bankAllTotal or 0))))
+  local s = DS.db and DS.db.settings or {}
+  local minG = tonumber(s.bankAlertMinGold) or 5
+  local pctT = tonumber(s.bankAlertPct) or 20
+  local updatedText = bs.updatedAt and date("%m-%d %H:%M", bs.updatedAt) or "未扫描（打开银行自动记录）"
+  bankFrame.summary2:SetText(L(string.format(
+    "监控阈值：单价 >= %d金  波动 >= ±%d%%   上次扫描：%s", minG, pctT, updatedText)))
+
+  local list = {}
+  for _, it in ipairs(bs.items or {}) do
+    if bankState.filter == "all"
+      or (bankState.filter == "alert" and it.isAlert)
+      or (bankState.filter == "mat" and it.isMat) then
+      list[#list + 1] = it
+    end
+  end
+  local pages = math.max(1, math.ceil(#list / BANK_ROWS))
+  if bankState.page > pages then bankState.page = pages end
+  if bankState.page < 1 then bankState.page = 1 end
+  local startIdx = (bankState.page - 1) * BANK_ROWS
+  for i = 1, BANK_ROWS do
+    local row = bankFrame.rows[i]
+    local item = list[startIdx + i]
+    if item then
+      row.item = item
+      local tag = item.isMat and (C.grey .. "[材]|r ") or ""
+      SetText(row.name, tag .. DS.ItemName(item.id))
+      row.qty:SetText(string.format("%s×%d|r", C.gold, item.count or 0))
+      local pctStr
+      if item.isAlert then
+        local col = (item.pct or 0) >= 0 and C.green or C.red
+        local sign = (item.pct or 0) >= 0 and "+" or ""
+        pctStr = string.format("%s%s%.0f%%|r", col, sign, item.pct or 0)
+      else
+        pctStr = C.dim .. "平稳|r"
+      end
+      row.unit:SetText(string.format("%s %s(%s)|r", DS.Money(item.unitPrice or 0), C.dim, item.sourceLabel or "估价"))
+      row.chg:SetText(pctStr)
+      row.total:SetText(DS.Money(item.totalPrice or 0))
+      row.btnReset:SetShown(not allChars)
+      row:Show()
+    else
+      row.item = nil
+      row:Hide()
+    end
+  end
+  bankFrame.empty:SetShown(#list == 0)
+  bankFrame.filterBtn:SetText("筛选：" .. (BANK_FILTER_LABEL[bankState.filter] or "全部"))
+  bankFrame.minGoldBtn:SetText(string.format("阈值：%d金", minG))
+  if bankFrame.prevBtn.SetEnabled then bankFrame.prevBtn:SetEnabled(bankState.page > 1) end
+  if bankFrame.nextBtn.SetEnabled then bankFrame.nextBtn:SetEnabled(bankState.page < pages) end
+  bankFrame.pageTxt:SetText(string.format("%d/%d", bankState.page, pages))
+end
+
+function UI.ShowBank()
+  if not bankFrame then
+    bankFrame = ModalPanel("CHGoldStatsBankFrame", 640, 470, C.gold .. "CH 收支账本 · 银行资产与物价监控|r", "bankPos")
+    bankFrame.summary1 = AddText(bankFrame, "", 18, 48, 604, 20, FS_SMALL)
+    bankFrame.summary2 = AddText(bankFrame, "", 18, 70, 420, 18, FS_SMALL)
+    bankFrame.minGoldBtn = Button(bankFrame, "阈值：5金", 84, 22, function()
+      local s = DS.db and DS.db.settings
+      if s then
+        local cur = tonumber(s.bankAlertMinGold) or 5
+        s.bankAlertMinGold = cur == 5 and 10 or (cur == 10 and 20 or 5)
+        DS.Refresh()
+      end
+    end)
+    bankFrame.minGoldBtn:SetPoint("TOPRIGHT", bankFrame, "TOPRIGHT", -114, -66)
+    bankFrame.filterBtn = Button(bankFrame, "筛选：全部", 94, 22, function()
+      local nextIdx = 1
+      for i, k in ipairs(BANK_FILTERS) do
+        if k == bankState.filter then
+          nextIdx = i % #BANK_FILTERS + 1
+          break
+        end
+      end
+      bankState.filter = BANK_FILTERS[nextIdx]
+      bankState.page = 1
+      RefreshBankUI()
+    end)
+    bankFrame.filterBtn:SetPoint("TOPRIGHT", bankFrame, "TOPRIGHT", -16, -66)
+    Rule(bankFrame, 18, 94, 604, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(bankFrame, C.header .. "物品|r", 18, 100, 200, 18, FS_SMALL)
+    AddText(bankFrame, C.header .. "银行库存|r", 224, 100, 62, 18, FS_SMALL, "RIGHT")
+    AddText(bankFrame, C.header .. "单价|r", 292, 100, 120, 18, FS_SMALL, "RIGHT")
+    AddText(bankFrame, C.header .. "波动|r", 418, 100, 56, 18, FS_SMALL, "RIGHT")
+    AddText(bankFrame, C.header .. "总值|r", 480, 100, 84, 18, FS_SMALL, "RIGHT")
+    bankFrame.rows = {}
+    for i = 1, BANK_ROWS do
+      local y = 122 + (i - 1) * 28
+      local row = CreateFrame("Frame", nil, bankFrame)
+      row:SetPoint("TOPLEFT", bankFrame, "TOPLEFT", 18, -y)
+      row:SetSize(604, 24)
+      row.name = AddText(row, "", 0, 3, 204, 18, FS_SMALL)
+      row.qty = AddText(row, "", 206, 3, 62, 18, FS_SMALL, "RIGHT")
+      row.unit = AddText(row, "", 274, 3, 120, 18, FS_SMALL, "RIGHT")
+      row.chg = AddText(row, "", 400, 3, 56, 18, FS_SMALL, "RIGHT")
+      row.total = AddText(row, "", 462, 3, 84, 18, FS_SMALL, "RIGHT")
+      row.btnReset = Button(row, "重设", 48, 20, function()
+        if row.item and DS.ResetBankBaseline then
+          DS.ResetBankBaseline(row.item.id)
+        end
+      end)
+      row.btnReset:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+      bankFrame.rows[i] = row
+    end
+    bankFrame.empty = AddText(bankFrame, C.dim .. "暂无银行库存记录（打开一次银行后自动扫描同步）", 18, 240, 604, 24, FS_SMALL, "CENTER")
+    bankFrame.prevBtn = Button(bankFrame, "上一页", 64, 24, function()
+      bankState.page = math.max(1, bankState.page - 1)
+      RefreshBankUI()
+    end)
+    bankFrame.prevBtn:SetPoint("BOTTOMLEFT", bankFrame, "BOTTOMLEFT", 18, 14)
+    bankFrame.pageTxt = AddText(bankFrame, "1/1", 88, 434, 56, 20, FS_SMALL, "CENTER")
+    bankFrame.nextBtn = Button(bankFrame, "下一页", 64, 24, function()
+      bankState.page = bankState.page + 1
+      RefreshBankUI()
+    end)
+    bankFrame.nextBtn:SetPoint("BOTTOMLEFT", bankFrame, "BOTTOMLEFT", 150, 14)
+    bankFrame.resetAll = Button(bankFrame, "重设全部基准", 118, 24, function()
+      if DS.ResetBankBaseline then
+        DS.ResetBankBaseline()
+      end
+    end)
+    bankFrame.resetAll:SetPoint("BOTTOMRIGHT", bankFrame, "BOTTOMRIGHT", -18, 14)
+  end
+  RefreshBankUI()
+  bankFrame:Show()
+  return bankFrame
+end
+
+local function BankHoverLines()
+  if not DS.BankSummary then
+    return { C.gold .. "银行资产与材料监控|r" }
+  end
+  local bs = DS.BankSummary(allChars)
+  local lines = {
+    C.gold .. "银行资产与材料总值|r",
+    string.format("银行材料：%s%s|r   背包材料：%s%s|r", C.gold, DS.Money(bs.bankMatTotal or 0), C.gold, DS.Money(bs.bagMatTotal or 0)),
+    string.format("材料合计：%s%s|r   银行全部物品：%s%s|r", C.green, DS.Money(bs.totalMatValue or 0), C.white, DS.Money(bs.bankAllTotal or 0)),
+  }
+  local shown = 0
+  for _, it in ipairs(bs.items or {}) do
+    if it.isHigh or it.isAlert then
+      if shown == 0 then
+        lines[#lines + 1] = C.header .. "银行高价值物品库存：|r"
+      end
+      local pctStr = ""
+      if it.isAlert then
+        local sign = (it.pct or 0) >= 0 and "+" or ""
+        local col = (it.pct or 0) >= 0 and C.green or C.red
+        pctStr = string.format(" %s(%s%.0f%%)|r", col, sign, it.pct or 0)
+      end
+      lines[#lines + 1] = string.format("  %s ×%d  %s%s|r%s", DS.ItemName(it.id), it.count or 0, C.gold, DS.Money(it.totalPrice or 0), pctStr)
+      shown = shown + 1
+      if shown >= 6 then break end
+    end
+  end
+  lines[#lines + 1] = C.dim .. "点击打开银行物价与库存监控面板|r"
+  return lines
 end
 
 -- 顶部今日收支概览悬停提示：展示收入/花费/净余关系，以及预计收益中未卖出物品清单与价格
@@ -2785,6 +2975,12 @@ local function BuildMain()
   end)
   B.next:SetPoint("TOPLEFT", main, "TOPLEFT", 156, -Y.BOTTOM)
 
+  B.bank = Button(main, "银行资产 / 材料", 196, 30, function()
+    UI.ShowBank()
+  end)
+  B.bank:SetPoint("TOPLEFT", main, "TOPLEFT", 240, -Y.BOTTOM)
+  AttachTip(B.bank, BankHoverLines)
+
   B.filter = Button(main, "筛选：全部", 114, 30, function()
     if tab == "incomes" then
       local nextIdx = 1
@@ -2920,6 +3116,50 @@ end
 
 function UI.Hud()
   return hud
+end
+
+-- 鼠标指向游戏内任意物品时，实时在提示框底部显示银行库存与估价波动
+local tooltipHooked = false
+local function AppendBankTooltipLine(tooltip, itemID)
+  if not tooltip or not itemID or not DS.ready or not DS.BankItemCount then
+    return
+  end
+  local cnt = DS.BankItemCount(itemID, allChars)
+  if cnt <= 0 then
+    return
+  end
+  local p = DS.ItemPrice and DS.ItemPrice(itemID) or nil
+  local msg
+  if p and p > 0 then
+    msg = string.format("%s×%d|r（单价 %s，总值 %s）", C.gold, cnt, DS.Money(p), DS.Money(p * cnt))
+  else
+    msg = string.format("%s×%d|r", C.gold, cnt)
+  end
+  tooltip:AddDoubleLine(L("CH账本 银行库存："), msg, 0.55, 0.72, 0.90, 0.95, 0.95, 0.95)
+end
+
+if not tooltipHooked then
+  tooltipHooked = true
+  local tdp = rawget(_G, "TooltipDataProcessor")
+  local enum = rawget(_G, "Enum")
+  if type(tdp) == "table" and type(tdp.AddTooltipPostCall) == "function"
+    and type(enum) == "table" and type(enum.TooltipDataType) == "table" and enum.TooltipDataType.Item then
+    pcall(tdp.AddTooltipPostCall, enum.TooltipDataType.Item, function(tooltip, data)
+      if type(data) == "table" and data.id then
+        AppendBankTooltipLine(tooltip, tonumber(data.id))
+      end
+    end)
+  elseif GameTooltip and type(GameTooltip.HookScript) == "function" then
+    pcall(GameTooltip.HookScript, GameTooltip, "OnTooltipSetItem", function(tooltip)
+      if type(tooltip.GetItem) == "function" then
+        local _, link = tooltip:GetItem()
+        local id = type(link) == "string" and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+        if id then
+          AppendBankTooltipLine(tooltip, id)
+        end
+      end
+    end)
+  end
 end
 
 UI.Rows = rows
