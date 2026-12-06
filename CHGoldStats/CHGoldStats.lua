@@ -178,8 +178,8 @@ function DS.Money(copper, signed)
   local sign = copper < 0 and "-" or ((signed and copper > 0) and "+" or "")
   copper = math.abs(copper)
   local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
-  local en = DS.IsEnglish and DS.IsEnglish()
-  if en then
+  local loc = DS.LocaleMode and DS.LocaleMode() or (DS.IsEnglish and DS.IsEnglish() and "enUS" or "zhCN")
+  if loc == "enUS" then
     if g > 0 then
       if c == 0 and s == 0 then
         return string.format("%s%dg", sign, g)
@@ -195,32 +195,37 @@ function DS.Money(copper, signed)
     end
     return string.format("%s%dc", sign, c)
   end
+  local unitS = loc == "zhTW" and "銀" or "银"
+  local unitC = loc == "zhTW" and "銅" or "铜"
   if g > 0 then
     if c == 0 and s == 0 then
       return string.format("%s%d金", sign, g)
     elseif c == 0 then
-      return string.format("%s%d金%d银", sign, g, s)
+      return string.format("%s%d金%d%s", sign, g, s, unitS)
     end
-    return string.format("%s%d金%d银%d铜", sign, g, s, c)
+    return string.format("%s%d金%d%s%d%s", sign, g, s, unitS, c, unitC)
   elseif s > 0 then
     if c == 0 then
-      return string.format("%s%d银", sign, s)
+      return string.format("%s%d%s", sign, s, unitS)
     end
-    return string.format("%s%d银%d铜", sign, s, c)
+    return string.format("%s%d%s%d%s", sign, s, unitS, c, unitC)
   end
-  return string.format("%s%d铜", sign, c)
+  return string.format("%s%d%s", sign, c, unitC)
 end
 
 -- 金币/小时这类数字：12.3金（英文客户端为 12.3g）；不足 1 金写成银
 function DS.Gold(copper)
   copper = tonumber(copper) or 0
-  local en = DS.IsEnglish and DS.IsEnglish()
+  local loc = DS.LocaleMode and DS.LocaleMode() or (DS.IsEnglish and DS.IsEnglish() and "enUS" or "zhCN")
+  local en = loc == "enUS"
+  local unitS = loc == "zhTW" and "銀" or "银"
+  local unitC = loc == "zhTW" and "銅" or "铜"
   if math.abs(copper) >= 10000 then
     return string.format(en and "%.1fg" or "%.1f金", copper / 10000)
   elseif math.abs(copper) >= 100 then
-    return string.format(en and "%.0fs" or "%.0f银", copper / 100)
+    return string.format(en and "%.0fs" or ("%.0f" .. unitS), copper / 100)
   end
-  return string.format(en and "%dc" or "%d铜", math.floor(copper + 0.5)) -- 折合出来的数带小数（比如每小时 1.8 铜），四舍五入
+  return string.format(en and "%dc" or ("%d" .. unitC), math.floor(copper + 0.5)) -- 折合出来的数带小数（比如每小时 1.8 铜），四舍五入
 end
 
 -- 83 秒 -> "1:23"；超过一小时 -> "1:02:03"；负数钳制为 0（避免 -1 % 60 变成 59:59 回卷）
@@ -330,6 +335,7 @@ function DS.OnLoaded()
     DS.db.settings.hud = DEFAULT_SETTINGS.hud
   end
   DS.db.chars = DS.db.chars or {}
+  DS.db.assetSnapshots = DS.db.assetSnapshots or {}
   DS.ready = true
   DS.data = DS.Data()
 end
@@ -432,6 +438,15 @@ function DS.OnLogin()
   DS.DropOutdoorEntries()
   DS.MergeRecentExpenses()
   DS.BackfillValuables()
+  -- 自动归档清理：每 7 天最多自动执行一次，将超过 90 天的零散明细压缩为按天统计
+  if DS.ArchiveOldRecords and (not DS.db.lastArchiveAt or (now - DS.db.lastArchiveAt) >= 7 * 86400) then
+    local res = DS.ArchiveOldRecords(ARCHIVE_KEEP_DAYS, now, true)
+    DS.db.lastArchiveAt = now
+    if res and res.totalArchived > 0 then
+      DS.Print(string.format("已自动归档 %d 天前的 %d 条零散历史明细（高价值记录已完整保留）。", ARCHIVE_KEEP_DAYS, res.totalArchived))
+    end
+  end
+  DS.RecordAssetSnapshot(now, false)
   DS.CheckZone()
   if C_Timer and C_Timer.After then
     C_Timer.After(3, function()
@@ -1158,11 +1173,14 @@ end
 -- 小退、重载或退出游戏：先把已用时间同步保存并记下离开时刻，不立刻强行结束当前趟。
 -- 若 5 分钟内重新登录仍在同一个副本里，直接无缝续接；超过 5 分钟再静默结算进历史
 function DS.OnLeaving()
+  local now = time()
+  if DS.RecordAssetSnapshot then
+    DS.RecordAssetSnapshot(now, true)
+  end
   local run = DS.data and DS.data.current
   if not run then
     return
   end
-  local now = time()
   if run.inside then
     Sync(run, now)
   end
@@ -1183,6 +1201,7 @@ end
 
 local LEDGER_KEEP_DAYS = 60 -- 背包按天台账最多留多少天
 local MAX_EXPENSES = 500 -- 最多保留多少条花费/收入明细
+local ARCHIVE_KEEP_DAYS = 90 -- 超过 90 天的零散明细自动/手动归档压缩
 local EXPENSE_MERGE_WINDOW = 300 -- 5 分钟内同类别、同地点的连续收支（如连续卖灰/买材料/多次上架）合并为一条
 
 DS.INCOME_LABEL = {
@@ -3466,6 +3485,9 @@ function DS.ItemCount(rec)
   if rec.itemCount ~= nil then
     return rec.itemCount
   end
+  if type(rec.items) ~= "table" then
+    return tonumber(rec.items) or 0
+  end
   local n = 0
   for _, v in pairs(rec.items or {}) do
     if type(v) == "table" then
@@ -3744,6 +3766,9 @@ function DS.ScanBank(silent, overrideCounts)
   data.bank = { items = counts, updatedAt = time() }
   DS.priceCache = {}
   DS.CheckBankPriceAlerts(silent)
+  if DS.RecordAssetSnapshot then
+    DS.RecordAssetSnapshot(time(), true)
+  end
   DS.Refresh()
   return data.bank
 end
@@ -3764,6 +3789,9 @@ function DS.ScanMail(silent, overrideCounts, overrideGold)
   data.mail = { items = counts, gold = gold, updatedAt = time() }
   DS.priceCache = {}
   DS.CheckBankPriceAlerts(silent)
+  if DS.RecordAssetSnapshot then
+    DS.RecordAssetSnapshot(time(), true)
+  end
   DS.Refresh()
   return data.mail
 end
@@ -3994,6 +4022,111 @@ function DS.TotalAssetsValue(allChars)
   return bs and bs.totalAssetsValue or 0
 end
 
+local ASSET_SNAP_KEEP_DAYS = 90
+
+-- 每日总资产快照：每天首次上线或下线（及银行/邮箱扫描后）记录或更新当日全账号总资产
+function DS.RecordAssetSnapshot(now, force)
+  if not DS.db then
+    return nil
+  end
+  now = now or time()
+  DS.db.assetSnapshots = DS.db.assetSnapshots or {}
+  local snaps = DS.db.assetSnapshots
+  local day = date("%Y-%m-%d", now)
+  if not force and snaps[day] then
+    return snaps[day]
+  end
+  local bs = DS.BankSummary(true)
+  local total = (bs and bs.totalAssetsValue) or 0
+  local cash = (bs and bs.cashGold) or 0
+  local items = math.max(0, total - cash)
+  snaps[day] = {
+    day = day,
+    total = total,
+    cash = cash,
+    items = items,
+    at = now,
+  }
+  -- 清理超过 90 天的旧快照，控制存档体积
+  local cutoffDay = date("%Y-%m-%d", now - ASSET_SNAP_KEEP_DAYS * 86400)
+  for k in pairs(snaps) do
+    if type(k) == "string" and k < cutoffDay then
+      snaps[k] = nil
+    end
+  end
+  return snaps[day]
+end
+
+-- 查询最近 days 天（默认 7 天，支持 30 天）的全账号净值趋势及涨跌对比
+function DS.AssetTrend(days, now)
+  days = (tonumber(days) == 30) and 30 or 7
+  now = now or time()
+  local snaps = (DS.db and DS.db.assetSnapshots) or {}
+  local todayKey = date("%Y-%m-%d", now)
+  local liveTotal
+  if DS.ready and DS.data then
+    local bs = DS.BankSummary(true)
+    liveTotal = bs and bs.totalAssetsValue or nil
+  end
+  local points = {}
+  local firstValid, lastValid, prevValid = nil, nil, nil
+  local minVal, maxVal = nil, nil
+  for i = days - 1, 0, -1 do
+    local t = now - i * 86400
+    local key = date("%Y-%m-%d", t)
+    local label = date("%m-%d", t)
+    local snap = snaps[key]
+    local val, cash, items, hasData = nil, 0, 0, false
+    if snap then
+      val = tonumber(snap.total) or 0
+      cash = tonumber(snap.cash) or 0
+      items = tonumber(snap.items) or math.max(0, val - cash)
+      hasData = true
+    end
+    if key == todayKey and liveTotal ~= nil and (not snap or liveTotal ~= val) then
+      val = liveTotal
+      hasData = true
+    end
+    local deltaPrev = nil
+    if hasData then
+      if prevValid then
+        deltaPrev = val - prevValid.total
+      end
+      if not firstValid then
+        firstValid = { day = key, total = val }
+      end
+      lastValid = { day = key, total = val }
+      prevValid = { day = key, total = val }
+      if not minVal or val < minVal then minVal = val end
+      if not maxVal or val > maxVal then maxVal = val end
+    end
+    points[#points + 1] = {
+      day = key,
+      label = label,
+      total = val or 0,
+      cash = cash,
+      items = items,
+      hasData = hasData,
+      deltaPrev = deltaPrev,
+    }
+  end
+  local latest = (lastValid and lastValid.total) or liveTotal or 0
+  local base = (firstValid and firstValid.total) or latest
+  local delta = latest - base
+  local deltaPct = (base > 0 and firstValid and lastValid and firstValid.day ~= lastValid.day) and (delta * 100 / base) or nil
+  return {
+    days = days,
+    points = points,
+    latest = latest,
+    base = base,
+    delta = delta,
+    deltaPct = deltaPct,
+    minVal = minVal or 0,
+    maxVal = maxVal or 0,
+    hasHistory = firstValid ~= nil and lastValid ~= nil and firstValid.day ~= lastValid.day,
+  }
+end
+
 -- 一件东西的 NPC 商人收购价（铜），没有返回 nil
 function DS.VendorPrice(itemID)
   local info = DS.GetItemInfo(itemID)
@@ -4149,17 +4282,51 @@ function DS.Periods(kind, now, allChars)
       r.ratedTotal = r.ratedTotal + f.estTotal
     end
   end
+  local function addArchived(r, d)
+    if not d then return end
+    r.count = r.count + (d.count or 0)
+    r.secs = r.secs + (d.secs or 0)
+    r.coin = r.coin + (d.coin or 0)
+    r.quest = r.quest + (d.quest or 0)
+    r.vendorLoot = r.vendorLoot + (d.vendorLoot or 0)
+    r.loot = r.loot + (d.loot or 0)
+    r.bosses = r.bosses + (d.bosses or 0)
+    r.items = r.items + (d.items or 0)
+    r.short = r.short + (d.short or 0)
+    r.rated = r.rated + (d.rated or 0)
+    r.rateSecs = r.rateSecs + (d.rateSecs or 0)
+    r.ratedYield = r.ratedYield + (d.ratedYield or 0)
+    r.ratedReal = r.ratedReal + (d.ratedReal or 0)
+    r.ratedTotal = r.ratedTotal + (d.ratedTotal or 0)
+  end
+  local function dayKeyToPeriod(dayKey)
+    if kind == "day" then return dayKey end
+    local y, m, dd = dayKey:match("^(%d+)-(%d+)-(%d+)$")
+    if not y then return dayKey end
+    local ts = time({ year = tonumber(y), month = tonumber(m), day = tonumber(dd), hour = 12 })
+    return DS.PeriodKey(ts, kind)
+  end
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for _, charData in pairs(DS.db.chars) do
       if type(charData) == "table" then
         for _, rec in ipairs(charData.runs or {}) do
           add(row(DS.PeriodKey(rec.at, kind)), DS.Figures(rec))
         end
+        for dayKey, d in pairs(charData.archivedDays or {}) do
+          if (d.count or 0) > 0 then
+            addArchived(row(dayKeyToPeriod(dayKey)), d)
+          end
+        end
       end
     end
   else
     for _, rec in ipairs(data.runs or {}) do
       add(row(DS.PeriodKey(rec.at, kind)), DS.Figures(rec))
+    end
+    for dayKey, d in pairs(data.archivedDays or {}) do
+      if (d.count or 0) > 0 then
+        addArchived(row(dayKeyToPeriod(dayKey)), d)
+      end
     end
   end
   local run = data.current
@@ -4181,6 +4348,217 @@ function DS.Periods(kind, now, allChars)
     r.estPerHour = r.rateSecs > 0 and r.ratedTotal * 3600 / r.rateSecs or 0
   end
   return order
+end
+
+-- 将超过 keepDays（默认 90）天的零散明细压缩为按天统计（data.archivedDays），保留高价值物品完整记录
+function DS.ArchiveOldRecords(keepDays, now, allChars)
+  keepDays = math.max(1, tonumber(keepDays) or ARCHIVE_KEEP_DAYS)
+  now = now or time()
+  local cutoff = now - keepDays * 86400
+  local cutoffDay = DS.PeriodKey(cutoff, "day")
+  local valuableCopper = (tonumber(DS.db and DS.db.settings and DS.db.settings.valuableGold) or 50) * 10000
+  local keepThreshold = math.min(valuableCopper, 5 * 10000) -- 至少保留 >=5金 的高价值物品记录
+
+  local targets = {}
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" then
+        targets[#targets + 1] = cd
+      end
+    end
+  elseif DS.data then
+    targets[1] = DS.data
+  end
+
+  local runsArchived, rowsArchived, keptValuables = 0, 0, 0
+  local archivedDaysTouched = {}
+
+  for _, cd in ipairs(targets) do
+    cd.archivedDays = cd.archivedDays or {}
+    local function ensureDay(dayKey)
+      local d = cd.archivedDays[dayKey]
+      if not d then
+        d = { count = 0, secs = 0, coin = 0, quest = 0, vendorLoot = 0, loot = 0, bosses = 0, items = 0,
+          short = 0, rated = 0, rateSecs = 0, ratedYield = 0, ratedReal = 0, ratedTotal = 0,
+          income = 0, expense = 0 }
+        cd.archivedDays[dayKey] = d
+      end
+      archivedDaysTouched[dayKey] = true
+      return d
+    end
+
+    -- 1. 归档旧副本记录 runs -> archivedDays
+    if type(cd.runs) == "table" and #cd.runs > 0 then
+      local keptRuns = {}
+      for _, rec in ipairs(cd.runs) do
+        local at = tonumber(rec.at or rec.endAt or rec.startedAt) or now
+        if at < cutoff then
+          local dayKey = DS.PeriodKey(at, "day")
+          local d = ensureDay(dayKey)
+          local f = DS.Figures(rec)
+          if f then
+            d.count = d.count + 1
+            d.secs = d.secs + f.secs
+            d.coin = d.coin + f.coin
+            d.quest = d.quest + f.quest
+            d.vendorLoot = d.vendorLoot + (f.vendorLoot or 0)
+            d.loot = d.loot + f.loot
+            d.bosses = d.bosses + f.bosses
+            d.items = d.items + f.items
+            if f.short then
+              d.short = d.short + 1
+            else
+              d.rated = d.rated + 1
+              d.rateSecs = d.rateSecs + f.secs
+              d.ratedYield = d.ratedYield + (f.yield or f.real)
+              d.ratedReal = d.ratedReal + f.real
+              d.ratedTotal = d.ratedTotal + f.estTotal
+            end
+          end
+          runsArchived = runsArchived + 1
+        else
+          keptRuns[#keptRuns + 1] = rec
+        end
+      end
+      cd.runs = keptRuns
+    end
+
+    -- 2. 归档零散收入/花费/交易/野外Farm（高价值物品完整保留）
+    local function isHighValueEntry(row)
+      if not row then return false end
+      local amt = math.abs(tonumber(row.amount or row.copper or row.value or 0) or 0)
+      if row.itemID and amt >= keepThreshold then
+        return true
+      end
+      if type(row.items) == "table" and next(row.items) ~= nil and amt >= keepThreshold then
+        return true
+      end
+      return false
+    end
+
+    if type(cd.incomes) == "table" and #cd.incomes > 0 then
+      local kept = {}
+      for _, row in ipairs(cd.incomes) do
+        local at = tonumber(row.at) or now
+        if at < cutoff and not isHighValueEntry(row) then
+          local d = ensureDay(DS.PeriodKey(at, "day"))
+          d.income = d.income + (tonumber(row.amount) or 0)
+          rowsArchived = rowsArchived + 1
+        else
+          if at < cutoff then keptValuables = keptValuables + 1 end
+          kept[#kept + 1] = row
+        end
+      end
+      cd.incomes = kept
+    end
+
+    if type(cd.expenses) == "table" and #cd.expenses > 0 then
+      local kept = {}
+      for _, row in ipairs(cd.expenses) do
+        local at = tonumber(row.at) or now
+        if at < cutoff and not isHighValueEntry(row) then
+          local d = ensureDay(DS.PeriodKey(at, "day"))
+          d.expense = d.expense + math.abs(tonumber(row.amount) or 0)
+          rowsArchived = rowsArchived + 1
+        else
+          if at < cutoff then keptValuables = keptValuables + 1 end
+          kept[#kept + 1] = row
+        end
+      end
+      cd.expenses = kept
+    end
+
+    if type(cd.trades) == "table" and #cd.trades > 0 then
+      local kept = {}
+      for _, row in ipairs(cd.trades) do
+        local at = tonumber(row.at) or now
+        if at < cutoff and not isHighValueEntry(row) then
+          rowsArchived = rowsArchived + 1
+        else
+          if at < cutoff then keptValuables = keptValuables + 1 end
+          kept[#kept + 1] = row
+        end
+      end
+      cd.trades = kept
+    end
+
+    if type(cd.farms) == "table" and #cd.farms > 0 then
+      local kept = {}
+      for _, row in ipairs(cd.farms) do
+        local at = tonumber(row.at or row.endAt or row.startedAt) or now
+        if at < cutoff then
+          rowsArchived = rowsArchived + 1
+        else
+          kept[#kept + 1] = row
+        end
+      end
+      cd.farms = kept
+    end
+
+    -- 3. 超期 buyQueue 先确保累计成本已入 matCosts 后压缩（不丢失加权平均成本）
+    if type(cd.buyQueue) == "table" and #cd.buyQueue > 0 then
+      cd.matCosts = cd.matCosts or {}
+      local kept = {}
+      for _, lot in ipairs(cd.buyQueue) do
+        local at = tonumber(lot.at) or now
+        local qty = tonumber(lot.qty) or 0
+        if at < cutoff or qty <= 0 then
+          local id = tonumber(lot.itemID)
+          local unit = tonumber(lot.unit) or 0
+          if id and qty > 0 and unit > 0 then
+            local prev = cd.matCosts[id]
+            local prevSpent = prev and (tonumber(prev.totalSpent) or ((tonumber(prev.unit) or 0) * (tonumber(prev.totalQty) or 1))) or 0
+            local prevQty = prev and (tonumber(prev.totalQty) or 1) or 0
+            if not prev or not prev.totalQty then
+              -- 旧格式未累计过，从零累加或合并
+              prevSpent = prev and (tonumber(prev.unit) or 0) or 0
+              prevQty = prev and 1 or 0
+            end
+            local newQty = prevQty + qty
+            local newSpent = prevSpent + unit * qty
+            cd.matCosts[id] = {
+              unit = math.floor(newSpent / newQty + 0.5),
+              totalSpent = newSpent,
+              totalQty = newQty,
+              name = lot.name or (prev and prev.name),
+              at = at,
+            }
+          end
+          rowsArchived = rowsArchived + 1
+        else
+          kept[#kept + 1] = lot
+        end
+      end
+      cd.buyQueue = kept
+    end
+
+    -- 4. 清理超期旧按天台账（已超 keepDays）
+    if type(cd.ledger) == "table" then
+      for dayKey, l in pairs(cd.ledger) do
+        if type(dayKey) == "string" and dayKey < cutoffDay then
+          local d = ensureDay(dayKey)
+          if d.income == 0 and d.expense == 0 and type(l) == "table" then
+            d.income = tonumber(l.income) or math.max(0, tonumber(l.net) or 0)
+            d.expense = tonumber(l.expense) or math.max(0, -(tonumber(l.net) or 0))
+          end
+          cd.ledger[dayKey] = nil
+          rowsArchived = rowsArchived + 1
+        end
+      end
+    end
+
+    keptValuables = keptValuables + (type(cd.valuables) == "table" and #cd.valuables or 0)
+  end
+
+  local daysCount = 0
+  for _ in pairs(archivedDaysTouched) do daysCount = daysCount + 1 end
+  return {
+    runsArchived = runsArchived,
+    rowsArchived = rowsArchived,
+    totalArchived = runsArchived + rowsArchived,
+    keptValuables = keptValuables,
+    daysArchived = daysCount,
+  }
 end
 
 -- 几组汇总。which 是 "run"（这一趟）、"today"（今天）、"week"（本周，周一算起）、"month"（本月）、
@@ -4262,6 +4640,24 @@ function DS.Totals(which, now)
     for _, rec in ipairs(runs) do
       if wanted(rec) then
         add(DS.Figures(rec))
+      end
+    end
+    if which == "all" and type(data.archivedDays) == "table" then
+      for _, d in pairs(data.archivedDays) do
+        t.secs = t.secs + (d.secs or 0)
+        t.bosses = t.bosses + (d.bosses or 0)
+        t.items = t.items + (d.items or 0)
+        t.coin = t.coin + (d.coin or 0)
+        t.quest = t.quest + (d.quest or 0)
+        t.vendorLoot = t.vendorLoot + (d.vendorLoot or 0)
+        t.loot = t.loot + (d.loot or 0)
+        t.count = t.count + (d.count or 0)
+        t.short = t.short + (d.short or 0)
+        t.rated = t.rated + (d.rated or 0)
+        t.rateSecs = t.rateSecs + (d.rateSecs or 0)
+        t.ratedYield = t.ratedYield + (d.ratedYield or 0)
+        t.ratedReal = t.ratedReal + (d.ratedReal or 0)
+        t.ratedTotal = t.ratedTotal + (d.ratedTotal or 0)
       end
     end
     if run and wanted(run) then
@@ -5207,6 +5603,7 @@ end
 for _, name in ipairs({
   "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
   "AUCTION_HOUSE_SHOW", "AUCTION_ITEM_LIST_UPDATE", "COMMODITY_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
+  "PLAYER_LOGOUT",
 }) do
   pcall(events.RegisterEvent, events, name)
 end
@@ -5288,7 +5685,7 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.UpdateTradeSnapshot()
   elseif event == "TRADE_CLOSED" then
     DS.UpdateTradeSnapshot()
-  elseif event == "PLAYER_LEAVING_WORLD" then
+  elseif event == "PLAYER_LEAVING_WORLD" or event == "PLAYER_LOGOUT" then
     DS.OnLeaving()
   end
 end))
@@ -5308,6 +5705,7 @@ local HELP = {
   "/chgs autoreset [分钟]  副本进去以后多久自动重置，默认 30 分钟。面板上“副本计时”每一行按它倒着数",
   "/chgs share 关键词  名字里带这个词的副本共用一个爆本计时（默认只有“血色修道院”）",
   "/chgs merge  合并历史记录中相近的同 CD 副本记录",
+  "/chgs archive [天数]  将超过指定天数（默认 90 天）的零散历史压缩为按天统计并保留高价值记录",
   "/chgs center  将面板和主窗口重置到屏幕中央",
   "/chgs cd  在聊天栏列出各副本的爆本计时",
   "/chgs last  上一次的统计",
@@ -5511,6 +5909,16 @@ function DS.Slash(input)
   elseif cmd == "merge" then
     local n = DS.MergeSameCDRuns(tonumber(rest))
     DS.Print(n > 0 and string.format("已合并 %d 条相近的同副本记录。", n) or "没有发现需要合并的相近同副本记录。")
+  elseif cmd == "archive" then
+    local days = tonumber(rest) or ARCHIVE_KEEP_DAYS
+    local res = DS.ArchiveOldRecords and DS.ArchiveOldRecords(days, time(), true)
+    if res and res.totalArchived > 0 then
+      DS.Print(string.format("归档清理完成：压缩 %d 天前的 %d 条历史记录（含 %d 次副本、%d 条流水），保留 %d 条高价值记录。",
+        days, res.totalArchived, res.runsArchived, res.rowsArchived, res.keptValuables))
+      DS.Refresh()
+    else
+      DS.Print(string.format("没有超过 %d 天的零散历史记录需要归档。", days))
+    end
   elseif cmd == "bank" then
     if DS.UI and DS.UI.ShowBank then
       DS.UI.ShowBank()

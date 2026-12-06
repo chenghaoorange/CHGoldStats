@@ -2292,7 +2292,7 @@ end
 
 function UI.ShowSettings()
   if not settingsFrame then
-    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", 460, 428, C.gold .. "CH 收支账本 · 设置|r", "settingsPos")
+    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", 460, 466, C.gold .. "CH 收支账本 · 设置|r", "settingsPos")
 
     local c = {}
     settingsFrame.ctrls = c
@@ -2381,8 +2381,15 @@ function UI.ShowSettings()
     end)
 
     Rule(settingsFrame, 18, 384, 424, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(settingsFrame, C.grey .. "危险操作：清空当前角色全部历史与台账|r", 18, 394, 300, 20, FS_SMALL)
-    PutBtn("clear", C.red .. "清空历史|r", 326, 390, 116, function()
+    AddText(settingsFrame, C.grey .. "存档瘦身：压缩 90 天前零散明细（保留高价值）|r", 18, 394, 300, 20, FS_SMALL)
+    PutBtn("archive", "归档清理", 326, 390, 116, function()
+      DS.Slash("archive 90")
+    end)
+    AttachTip(c.archive, { C.gold .. "历史明细归档与存档瘦身|r", "将超过 90 天的零散拾取、副本和普通流水压缩为按天统计", "保留全部高价值物品记录，且按天/周/月/合计数据不丢失" })
+
+    Rule(settingsFrame, 18, 422, 424, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(settingsFrame, C.grey .. "危险操作：清空当前角色全部历史与台账|r", 18, 432, 300, 20, FS_SMALL)
+    PutBtn("clear", C.red .. "清空历史|r", 326, 428, 116, function()
       if clearArmed > 0 and time() - clearArmed < 6 then
         clearArmed = 0
         DS.Slash("reset 确认")
@@ -2427,6 +2434,9 @@ function UI.RefreshMain()
     main.totalAssetVal:SetText(C.gold .. DS.Money(totalAll or 0) .. "|r")
   end
   RefreshLock()
+  if main.trendBox and main.trendBox.Refresh then
+    main.trendBox.Refresh()
+  end
   RefreshList()
   if B.hud then
     B.hud:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
@@ -2898,42 +2908,161 @@ local function BuildMain()
   AttachTip(main.totalAssetBtn, function()
     if not DS.BankSummary then return { C.gold .. "全账号总资产|r" } end
     local bs = DS.BankSummary(true)
-    return {
+    local lines = {
       C.gold .. "全账号所有物品与金币总价值|r",
       string.format("各角色现金：%s%s|r", C.gold, DS.Money(bs.cashGold or 0)),
       string.format("银行物品：%s%s|r   背包物品：%s%s|r", C.gold, DS.Money(bs.bankAllTotal or 0), C.gold, DS.Money(bs.bagAllTotal or 0)),
       string.format("邮箱物品及金币：%s%s|r", C.gold, DS.Money(bs.mailAllTotal or 0)),
       string.format("材料合计：%s%s|r", C.green, DS.Money(bs.totalMatValue or 0)),
-      C.dim .. "点击查看详细物品清单与物价波动|r",
     }
+    if DS.AssetTrend then
+      local t7 = DS.AssetTrend(7)
+      local t30 = DS.AssetTrend(30)
+      if t7 and t7.hasHistory then
+        local c7 = (t7.delta >= 0) and C.green or C.red
+        local p7 = t7.deltaPct and string.format(" (%+.1f%%)", t7.deltaPct) or ""
+        lines[#lines + 1] = string.format("近7天净值：%s%s%s|r", c7, DS.Money(t7.delta, true), p7)
+      end
+      if t30 and t30.hasHistory then
+        local c30 = (t30.delta >= 0) and C.green or C.red
+        local p30 = t30.deltaPct and string.format(" (%+.1f%%)", t30.deltaPct) or ""
+        lines[#lines + 1] = string.format("近30天净值：%s%s%s|r", c30, DS.Money(t30.delta, true), p30)
+      end
+    end
+    lines[#lines + 1] = C.dim .. "点击查看详细物品清单与物价波动|r"
+    return lines
   end)
   main.topCoin = AddText(top, "", 564, 34, MAIN_W - 40 - 580, 34, FS_BIG, "RIGHT")
   main.topInfo = AddText(top, "", 16, 74, MAIN_W - 40 - 32, 18, FS_SMALL, "RIGHT")
 
-  -- 爆本计时
+  -- 爆本计时（左半区 x=20..662，右侧 x=672..890 留给净值趋势卡片）
   AddText(main, C.gold .. "爆本计时", 20, Y.LOCK_TITLE, 200, 22, FS_SECTION)
-  Rule(main, 20, Y.LOCK_HEAD + 20, MAIN_W - 40, C.border[1], C.border[2], C.border[3], 0.35)
+  Rule(main, 20, Y.LOCK_HEAD + 20, 642, C.border[1], C.border[2], C.border[3], 0.35)
   main.headers = {}
   main.lockHead = {
     AddText(main, C.header .. "副本|r", 28, Y.LOCK_HEAD, 300, 20, FS_SMALL),
-    AddText(main, C.header .. "倒计时|r", 336, Y.LOCK_HEAD, 140, 20, FS_SMALL, "RIGHT"),
-    AddText(main, C.header .. "几点能进|r", 486, Y.LOCK_HEAD, 154, 20, FS_SMALL, "RIGHT"),
+    AddText(main, C.header .. "倒计时|r", 336, Y.LOCK_HEAD, 120, 20, FS_SMALL, "RIGHT"),
+    AddText(main, C.header .. "几点能进|r", 466, Y.LOCK_HEAD, 174, 20, FS_SMALL, "RIGHT"),
   }
   main.lock = {}
   for i = 1, LOCK_ROWS do
     local line = CreateFrame("Frame", nil, main)
-    line:SetSize(MAIN_W - 40, 26)
+    line:SetSize(642, 26)
     line:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -(Y.LOCK + (i - 1) * Y.LOCK_STEP))
     line:EnableMouse(true)
     Shade(line, 1, 1, 1, i % 2 == 0 and 0.04 or 0)
     line.name = AddText(line, "", 8, 1, 292, 24, FS_BODY)
-    line.left = AddText(line, "", 316, 1, 140, 24, FS_BODY, "RIGHT")
-    line.at = AddText(line, "", 466, 1, 174, 24, FS_BODY, "RIGHT")
+    line.left = AddText(line, "", 316, 1, 120, 24, FS_BODY, "RIGHT")
+    line.at = AddText(line, "", 446, 1, 174, 24, FS_BODY, "RIGHT")
     line:SetScript("OnEnter", DS.Try("提示", ShowTip))
     line:SetScript("OnLeave", DS.Try("提示", HideTip))
     main.lock[i] = line
   end
-  main.blocked = AddText(main, "", 28, Y.BLOCKED, MAIN_W - 56, 20, FS_SMALL)
+  main.blocked = AddText(main, "", 28, Y.BLOCKED, MAIN_W - 280, 20, FS_SMALL)
+
+  -- 右侧净值趋势卡片（x=672..890, y=166..344，完全利用爆本计时右侧空白区）
+  do
+    local tb = CreateFrame("Frame", nil, main)
+    tb:SetSize(218, 178)
+    tb:SetPoint("TOPLEFT", main, "TOPLEFT", 672, -Y.LOCK_TITLE)
+    tb.bg = ShadeInset(tb, 1, 0.08, 0.10, 0.14, 0.65)
+    tb.edges = ThinBorder(tb, C.border[1], C.border[2], C.border[3], 0.45)
+    tb.days = 7
+    tb.title = AddText(tb, C.gold .. "净值趋势|r", 10, 8, 120, 20, FS_SECTION)
+    tb.toggleBtn = Button(tb, "近7天", 68, 22, function()
+      tb.days = (tb.days == 7) and 30 or 7
+      tb.toggleBtn:SetText(tb.days == 7 and "近7天" or "近30天")
+      if tb.Refresh then tb.Refresh() end
+    end)
+    tb.toggleBtn:ClearAllPoints()
+    tb.toggleBtn:SetPoint("TOPRIGHT", tb, "TOPRIGHT", -8, -7)
+    Rule(tb, 10, 32, 198, C.border[1], C.border[2], C.border[3], 0.30)
+
+    tb.bars = {}
+    local chartW, chartH = 198, 86
+    for i = 1, 30 do
+      local bar = CreateFrame("Button", nil, tb)
+      bar:SetSize(6, chartH)
+      bar:SetPoint("TOPLEFT", tb, "TOPLEFT", 10, -38)
+      bar.fill = bar:CreateTexture(nil, "ARTWORK")
+      bar.fill:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 0)
+      bar.fill:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 0)
+      bar.fill:SetHeight(4)
+      bar.fill:SetColorTexture(0.35, 0.72, 0.96, 0.85)
+      AttachTip(bar, function()
+        local p = bar.point
+        if not p then return { C.dim .. "暂无数据|r" } end
+        if not p.hasData then
+          return {
+            C.gold .. p.day .. "|r",
+            C.dim .. "当日未登录（无资产快照）|r",
+          }
+        end
+        local lines = {
+          C.gold .. p.day .. "|r",
+          string.format("总资产：%s%s|r", C.gold, DS.Money(p.total or 0)),
+          string.format("现金：%s%s|r  物品：%s%s|r", C.green, DS.Money(p.cash or 0), C.blue, DS.Money(p.items or 0)),
+        }
+        if p.deltaPrev ~= nil then
+          local c = p.deltaPrev >= 0 and C.green or C.red
+          lines[#lines + 1] = string.format("较上次：%s%s|r", c, DS.Money(p.deltaPrev, true))
+        end
+        return lines
+      end)
+      tb.bars[i] = bar
+    end
+
+    tb.deltaText = AddText(tb, "", 10, 130, 198, 20, FS_BODY, "LEFT")
+    tb.hintText = AddText(tb, C.dim .. "每日上线/下线自动记录快照|r", 10, 152, 198, 18, FS_SMALL, "LEFT")
+
+    tb.Refresh = function()
+      if not DS.AssetTrend then return end
+      local tr = DS.AssetTrend(tb.days)
+      local pts = tr.points or {}
+      local n = #pts
+      local step = n > 0 and (chartW / n) or chartW
+      local barW = math.max(3, math.floor(step - (n <= 7 and 6 or 2)))
+      local span = (tr.maxVal or 0) - (tr.minVal or 0)
+      for i = 1, 30 do
+        local bar = tb.bars[i]
+        local p = pts[i]
+        if p and i <= n then
+          bar.point = p
+          local xOff = 10 + math.floor((i - 1) * step + (step - barW) * 0.5)
+          bar:ClearAllPoints()
+          bar:SetPoint("TOPLEFT", tb, "TOPLEFT", xOff, -38)
+          bar:SetSize(barW, chartH)
+          if p.hasData then
+            local ratio = span > 0 and ((p.total - tr.minVal) / span) or 0.6
+            local h = math.max(8, math.floor(12 + ratio * (chartH - 14)))
+            bar.fill:SetHeight(h)
+            if p.deltaPrev and p.deltaPrev < 0 then
+              bar.fill:SetColorTexture(0.92, 0.36, 0.36, 0.90)
+            elseif p.deltaPrev and p.deltaPrev > 0 then
+              bar.fill:SetColorTexture(0.32, 0.85, 0.45, 0.90)
+            else
+              bar.fill:SetColorTexture(0.38, 0.72, 0.96, 0.85)
+            end
+          else
+            bar.fill:SetHeight(3)
+            bar.fill:SetColorTexture(0.35, 0.38, 0.44, 0.35)
+          end
+          bar:Show()
+        else
+          bar.point = nil
+          bar:Hide()
+        end
+      end
+      if tr.hasHistory then
+        local c = tr.delta >= 0 and C.green or C.red
+        local pct = tr.deltaPct and string.format(" (%+.1f%%)", tr.deltaPct) or ""
+        SetText(tb.deltaText, string.format("近%d天 %s%s%s|r", tb.days, c, DS.Money(tr.delta, true), pct))
+      else
+        SetText(tb.deltaText, C.grey .. string.format("近%d天 累计2天起显示对比|r", tb.days))
+      end
+    end
+    main.trendBox = tb
+  end
 
   -- 页签：历史记录、按副本、按天、按周、按月、花费明细、高价值掉落。从左边 20 起排到 450；
   -- 右边的合计文字从 456 起、204 宽
