@@ -1,0 +1,11 @@
+package-as: CHGoldStats
+
+enable-nolib-creation: no
+
+move-folders:
+  CHGoldStats/CHGoldStats: CHGoldStats
+
+ignore:
+  - README.md
+  - LICENSE
+  - CHGoldStats_logo.png
