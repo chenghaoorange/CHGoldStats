@@ -431,13 +431,19 @@ function DS.OnLogin()
   DS.MergeRecentExpenses()
   DS.BackfillValuables()
   DS.CheckZone()
-  DS.Print(string.format("|cff7fb8ff已加载 v%s。您可以在 CurseForge (CHGoldStats) 或 GitHub Releases (chenghaoorange/CHGoldStats) 下载更新。|r", DS.VERSION))
   if C_Timer and C_Timer.After then
     C_Timer.After(3, function()
       if DS.ready then
         DS.CheckBankPriceAlerts()
       end
     end)
+    C_Timer.After(20, function()
+      if DS.ready then
+        DS.Print(string.format("|cff7fb8ff已加载 v%s。您可以在 CurseForge (CHGoldStats) 或 GitHub Releases (chenghaoorange/CHGoldStats) 下载更新。|r", DS.VERSION))
+      end
+    end)
+  else
+    DS.Print(string.format("|cff7fb8ff已加载 v%s。您可以在 CurseForge (CHGoldStats) 或 GitHub Releases (chenghaoorange/CHGoldStats) 下载更新。|r", DS.VERSION))
   end
   if not DS.db.settings.welcomed then
     DS.db.settings.welcomed = true
