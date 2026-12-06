@@ -7,6 +7,7 @@
 local DS = CHGoldStats
 local UI = {}
 DS.UI = UI
+local function L(s) return (DS.L and DS.L(s)) or s end
 
 local MAIN_W, MAIN_H = 910, 824
 local ROWS, ROW_H = 11, 30
@@ -199,13 +200,13 @@ local function AddText(parent, text, x, y, width, height, size, justifyH)
   fs:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
   fs:SetWidth(width)
   fs:SetHeight(height)
-  fs:SetText(DS.Cut(text, FitChars(width, size)))
+  fs:SetText(DS.Cut(L(text), FitChars(width, size)))
   return fs
 end
 
 -- 换一行字（按这一行的宽度截好）
 local function SetText(fs, text)
-  fs:SetText(DS.Cut(text, FitChars(fs:GetWidth(), select(2, fs:GetFont()))))
+  fs:SetText(DS.Cut(L(text), FitChars(fs:GetWidth(), select(2, fs:GetFont()))))
 end
 
 -- 一块单色的底，铺满 parent。用来做分区底色、斑马纹、按钮的底
@@ -332,7 +333,7 @@ local function Button(parent, text, width, height, onClick)
   end
   local origSetText = b.SetText
   b.SetText = function(self, t)
-    local cut = DS.Cut(t, FitChars(width - 12, FS_BTN))
+    local cut = DS.Cut(L(t), FitChars(width - 12, FS_BTN))
     if origSetText then
       pcall(origSetText, self, cut)
     end
@@ -379,7 +380,7 @@ local function ShowTip(self)
   GameTooltip:SetOwner(self, self.tipAnchor or "ANCHOR_RIGHT")
   GameTooltip:ClearLines()
   for i = 1, #self.tip do
-    GameTooltip:AddLine(self.tip[i], 0.9, 0.9, 0.9, true)
+    GameTooltip:AddLine(L(self.tip[i]), 0.9, 0.9, 0.9, true)
   end
   GameTooltip:Show()
 end
@@ -922,10 +923,10 @@ local function HudCells(scope, run, now)
     titleRight = periodName
   end
   local function label(text)
-    return KC.label .. text .. ":|r"
+    return KC.label .. L(text) .. ":|r"
   end
   local function refLabel(text)
-    return KC.zero .. text .. ":|r"
+    return KC.zero .. L(text) .. ":|r"
   end
   local function plain(n)
     return (n > 0 and KC.label or KC.zero) .. tostring(n) .. "|r"
@@ -1814,7 +1815,7 @@ local function ApplyTab()
     local title = col and ((i == 1 and PERIOD_HEAD[tab]) or col.title) or ""
     local head = main.headers[i]
     ApplyColLayout(head, main.headerBar, col)
-    head:SetText(C.header .. title .. "|r")
+    head:SetText(C.header .. L(title) .. "|r")
     for r = 1, ROWS do
       local cell = rows[r].cells[i]
       ApplyColLayout(cell, rows[r], col)
@@ -2403,8 +2404,8 @@ function UI.RefreshMain()
     local bag = DS.BagLedger("today", time(), allChars)
     local expTotal = DS.ExpectedIncome("today", time(), allChars)
     local tag = allChars and "今日全账号" or "今日"
-    main.todayBar:SetText(string.format("%s%s  收入 %s%s|r  花费 %s%s|r  净余 %s  预计收益 %s",
-      C.grey, tag, C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0), CoinText(bag.net or 0), CoinText(expTotal)))
+    main.todayBar:SetText(L(string.format("%s%s  收入 %s%s|r  花费 %s%s|r  净余 %s  预计收益 %s",
+      C.grey, L(tag), C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0), CoinText(bag.net or 0), CoinText(expTotal))))
   end
   RefreshTop(DS.data.current)
   RefreshLock()

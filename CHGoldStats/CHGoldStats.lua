@@ -131,10 +131,11 @@ function DS.Trim(s)
 end
 
 function DS.Print(msg)
+  local text = (DS.L and DS.L(msg)) or msg
   if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
-    DEFAULT_CHAT_FRAME:AddMessage(PREFIX .. msg)
+    DEFAULT_CHAT_FRAME:AddMessage(PREFIX .. text)
   elseif print then
-    print(PREFIX .. msg)
+    print(PREFIX .. text)
   end
 end
 
@@ -157,12 +158,29 @@ function DS.Try(where, fn)
   end
 end
 
--- 铜币写成“3金20银”。signed 为真时正数前面带 +
+-- 铜币写成“3金20银”（英文客户端为“3g 20s”）。signed 为真时正数前面带 +
 function DS.Money(copper, signed)
   copper = math.floor((tonumber(copper) or 0) + 0.5)
   local sign = copper < 0 and "-" or ((signed and copper > 0) and "+" or "")
   copper = math.abs(copper)
   local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+  local en = DS.IsEnglish and DS.IsEnglish()
+  if en then
+    if g > 0 then
+      if c == 0 and s == 0 then
+        return string.format("%s%dg", sign, g)
+      elseif c == 0 then
+        return string.format("%s%dg %ds", sign, g, s)
+      end
+      return string.format("%s%dg %ds %dc", sign, g, s, c)
+    elseif s > 0 then
+      if c == 0 then
+        return string.format("%s%ds", sign, s)
+      end
+      return string.format("%s%ds %dc", sign, s, c)
+    end
+    return string.format("%s%dc", sign, c)
+  end
   if g > 0 then
     if c == 0 and s == 0 then
       return string.format("%s%d金", sign, g)
@@ -179,15 +197,16 @@ function DS.Money(copper, signed)
   return string.format("%s%d铜", sign, c)
 end
 
--- 金币/小时这类数字：12.3金；不足 1 金写成银
+-- 金币/小时这类数字：12.3金（英文客户端为 12.3g）；不足 1 金写成银
 function DS.Gold(copper)
   copper = tonumber(copper) or 0
+  local en = DS.IsEnglish and DS.IsEnglish()
   if math.abs(copper) >= 10000 then
-    return string.format("%.1f金", copper / 10000)
+    return string.format(en and "%.1fg" or "%.1f金", copper / 10000)
   elseif math.abs(copper) >= 100 then
-    return string.format("%.0f银", copper / 100)
+    return string.format(en and "%.0fs" or "%.0f银", copper / 100)
   end
-  return string.format("%d铜", math.floor(copper + 0.5)) -- 折合出来的数带小数（比如每小时 1.8 铜），四舍五入
+  return string.format(en and "%dc" or "%d铜", math.floor(copper + 0.5)) -- 折合出来的数带小数（比如每小时 1.8 铜），四舍五入
 end
 
 -- 83 秒 -> "1:23"；超过一小时 -> "1:02:03"；负数钳制为 0（避免 -1 % 60 变成 59:59 回卷）
