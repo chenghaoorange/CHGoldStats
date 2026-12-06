@@ -2644,17 +2644,34 @@ RefreshBankUI = function()
       else
         row.qty:SetText(string.format("%s×%d|r", C.gold, bCnt))
       end
-      local pctStr
-      if item.isAlert then
-        local col = (item.pct or 0) >= 0 and C.green or C.red
-        local sign = (item.pct or 0) >= 0 and "+" or ""
-        pctStr = string.format("%s%s%.0f%%|r", col, sign, item.pct or 0)
+      local diff = tonumber(item.diff) or 0
+      local chgStr
+      if math.abs(diff) >= 100 then
+        local col = diff > 0 and C.green or C.red
+        chgStr = string.format("%s(%s)|r", col, DS.Money(diff, true))
+      elseif item.hasCost then
+        chgStr = C.dim .. "持平成本|r"
       else
-        pctStr = C.dim .. "平稳|r"
+        chgStr = C.dim .. "平稳|r"
       end
       row.unit:SetText(string.format("%s %s(%s)|r", DS.Money(item.unitPrice or 0), C.dim, L(item.sourceLabel or "估价")))
-      row.chg:SetText(pctStr)
+      row.chg:SetText(chgStr)
       row.total:SetText(DS.Money(item.totalPrice or 0))
+      local tipLines = {
+        DS.ItemName(item.id),
+        string.format("当前单价：%s%s|r (%s)", C.gold, DS.Money(item.unitPrice or 0), L(item.sourceLabel or "估价")),
+      }
+      if item.basePrice and item.basePrice > 0 then
+        local refName = item.hasCost and "买入成本" or "基准参考价"
+        tipLines[#tipLines + 1] = string.format("%s：%s", refName, DS.Money(item.basePrice))
+        if math.abs(diff) >= 100 then
+          local col = diff > 0 and C.green or C.red
+          local verb = diff > 0 and "增值" or "贬值"
+          local sign = diff > 0 and "+" or ""
+          tipLines[#tipLines + 1] = string.format("%s%s：%s (%s%.1f%%)|r", col, verb, DS.Money(diff, true), sign, item.pct or 0)
+        end
+      end
+      row.tip = tipLines
       row.btnReset:SetShown(not allChars)
       row:Show()
     else
@@ -2673,10 +2690,10 @@ end
 function UI.ShowBank()
   DS.priceCache = {}
   if not bankFrame then
-    bankFrame = ModalPanel("CHGoldStatsBankFrame", 740, 496, C.gold .. "CH 收支账本 · 银行/邮箱资产与物价监控|r", "bankPos")
-    bankFrame.summary1 = AddText(bankFrame, "", 18, 46, 704, 18, FS_SMALL)
-    bankFrame.summary3 = AddText(bankFrame, "", 18, 66, 704, 18, FS_SMALL)
-    bankFrame.summary2 = AddText(bankFrame, "", 18, 90, 460, 18, FS_SMALL)
+    bankFrame = ModalPanel("CHGoldStatsBankFrame", 780, 496, C.gold .. "CH 收支账本 · 银行/邮箱资产与物价监控|r", "bankPos")
+    bankFrame.summary1 = AddText(bankFrame, "", 18, 46, 744, 18, FS_SMALL)
+    bankFrame.summary3 = AddText(bankFrame, "", 18, 66, 744, 18, FS_SMALL)
+    bankFrame.summary2 = AddText(bankFrame, "", 18, 90, 490, 18, FS_SMALL)
     bankFrame.minGoldBtn = Button(bankFrame, "阈值：5金", 92, 22, function()
       local s = DS.db and DS.db.settings
       if s then
@@ -2699,23 +2716,25 @@ function UI.ShowBank()
       RefreshBankUI()
     end)
     bankFrame.filterBtn:SetPoint("TOPRIGHT", bankFrame, "TOPRIGHT", -16, -86)
-    Rule(bankFrame, 18, 114, 704, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(bankFrame, C.header .. "物品|r", 18, 120, 232, 18, FS_SMALL)
-    AddText(bankFrame, C.header .. "库存(银/邮)|r", 254, 120, 86, 18, FS_SMALL, "RIGHT")
-    AddText(bankFrame, C.header .. "单价|r", 344, 120, 164, 18, FS_SMALL, "RIGHT")
-    AddText(bankFrame, C.header .. "波动|r", 512, 120, 54, 18, FS_SMALL, "RIGHT")
-    AddText(bankFrame, C.header .. "总值|r", 570, 120, 96, 18, FS_SMALL, "RIGHT")
+    Rule(bankFrame, 18, 114, 744, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(bankFrame, C.header .. "物品|r", 18, 120, 212, 18, FS_SMALL)
+    AddText(bankFrame, C.header .. "库存(银/邮)|r", 234, 120, 82, 18, FS_SMALL, "RIGHT")
+    AddText(bankFrame, C.header .. "当前单价|r", 320, 120, 160, 18, FS_SMALL, "RIGHT")
+    AddText(bankFrame, C.header .. "增减/波动|r", 484, 120, 118, 18, FS_SMALL, "RIGHT")
+    AddText(bankFrame, C.header .. "总值|r", 606, 120, 96, 18, FS_SMALL, "RIGHT")
     bankFrame.rows = {}
     for i = 1, BANK_ROWS do
       local y = 142 + (i - 1) * 28
       local row = CreateFrame("Frame", nil, bankFrame)
       row:SetPoint("TOPLEFT", bankFrame, "TOPLEFT", 18, -y)
-      row:SetSize(704, 24)
-      row.name = AddText(row, "", 0, 3, 232, 18, FS_SMALL)
-      row.qty = AddText(row, "", 236, 3, 86, 18, FS_SMALL, "RIGHT")
-      row.unit = AddText(row, "", 326, 3, 164, 18, FS_SMALL, "RIGHT")
-      row.chg = AddText(row, "", 494, 3, 54, 18, FS_SMALL, "RIGHT")
-      row.total = AddText(row, "", 552, 3, 96, 18, FS_SMALL, "RIGHT")
+      row:SetSize(744, 24)
+      row:EnableMouse(true)
+      AttachTip(row, function() return row.tip end)
+      row.name = AddText(row, "", 0, 3, 212, 18, FS_SMALL)
+      row.qty = AddText(row, "", 216, 3, 82, 18, FS_SMALL, "RIGHT")
+      row.unit = AddText(row, "", 302, 3, 160, 18, FS_SMALL, "RIGHT")
+      row.chg = AddText(row, "", 466, 3, 118, 18, FS_SMALL, "RIGHT")
+      row.total = AddText(row, "", 588, 3, 96, 18, FS_SMALL, "RIGHT")
       row.btnReset = Button(row, "重设", 46, 20, function()
         if row.item and DS.ResetBankBaseline then
           DS.ResetBankBaseline(row.item.id)
@@ -2724,7 +2743,7 @@ function UI.ShowBank()
       row.btnReset:SetPoint("RIGHT", row, "RIGHT", 0, 0)
       bankFrame.rows[i] = row
     end
-    bankFrame.empty = AddText(bankFrame, C.dim .. "暂无银行/邮箱库存记录（打开一次银行或邮箱后自动扫描同步）", 18, 254, 704, 24, FS_SMALL, "CENTER")
+    bankFrame.empty = AddText(bankFrame, C.dim .. "暂无银行/邮箱库存记录（打开一次银行或邮箱后自动扫描同步）", 18, 254, 744, 24, FS_SMALL, "CENTER")
     bankFrame.prevBtn = Button(bankFrame, "上一页", 64, 24, function()
       bankState.page = math.max(1, bankState.page - 1)
       RefreshBankUI()
@@ -3197,7 +3216,7 @@ local function AppendBankTooltipLine(tooltip, itemID)
   if mailCnt > 0 then parts[#parts + 1] = string.format("邮箱 ×%d", mailCnt) end
   local cntText = table.concat(parts, "  ")
   local totalCnt = bankCnt + mailCnt
-  local p = DS.ItemPrice and DS.ItemPrice(itemID) or nil
+  local p = DS.CurrentAssetPrice and DS.CurrentAssetPrice(itemID) or (DS.ItemPrice and DS.ItemPrice(itemID)) or nil
   local msg
   if p and p > 0 then
     msg = string.format("%s%s|r（单价 %s，总值 %s）", C.gold, cntText, DS.Money(p), DS.Money(p * totalCnt))

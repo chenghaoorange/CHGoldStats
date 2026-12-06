@@ -3556,6 +3556,50 @@ local function ScanMailItems()
   return counts, goldTotal
 end
 
+-- 获取资产当前真实市场单价（不打折、不用3天历史中位数，优先直接读取 Auctionator/TSM/GPH 最新当前价）
+function DS.CurrentAssetPrice(itemID)
+  local id = tonumber(itemID)
+  if not id then
+    return nil, nil
+  end
+  local settings = DS.db and DS.db.settings
+  local byAuction = not settings or settings.lootByAuction ~= false
+  if byAuction then
+    local auc = rawget(_G, "Auctionator")
+    if type(auc) == "table" and type(auc.API) == "table" and type(auc.API.v1) == "table"
+      and type(auc.API.v1.GetAuctionPriceByItemID) == "function" then
+      local ok, p = pcall(auc.API.v1.GetAuctionPriceByItemID, ADDON, id)
+      if ok and type(p) == "number" and p > 0 then
+        return math.floor(p + 0.5), "auctionator"
+      end
+    end
+    local gph = rawget(_G, "GoldPerHour")
+    if type(gph) == "table" and type(gph.GetPrice) == "function" then
+      local ok, p, from = pcall(gph.GetPrice, id)
+      if ok and type(p) == "number" and p > 0 then
+        return math.floor(p + 0.5), (type(from) == "string" and from) or "auction"
+      end
+    end
+    local tsm = rawget(_G, "TSM_API")
+    if type(tsm) == "table" and type(tsm.ToItemString) == "function" and type(tsm.GetCustomPriceValue) == "function" then
+      local okS, itemStr = pcall(tsm.ToItemString, "item:" .. tostring(id))
+      if okS and type(itemStr) == "string" then
+        for _, key in ipairs({ "DBMinBuyout", "DBMarket" }) do
+          local okP, p = pcall(tsm.GetCustomPriceValue, key, itemStr)
+          if okP and type(p) == "number" and p > 0 then
+            return math.floor(p + 0.5), "tsm"
+          end
+        end
+      end
+    end
+  end
+  local sell = DS.VendorPrice(id)
+  if sell and sell > 0 then
+    return sell, "vendor"
+  end
+  return nil, nil
+end
+
 -- 查询某物品当前在银行与邮箱的实时库存数量（返回 bankCount, mailCount）
 function DS.StorageItemCounts(itemID, allChars)
   local id = tonumber(itemID)
@@ -3618,7 +3662,7 @@ function DS.CheckBankPriceAlerts(silent)
   local now = time()
   local alerts = 0
   for id, cnt in pairs(merged) do
-    local curr = DS.ItemPrice(id)
+    local curr = DS.CurrentAssetPrice(id)
     if curr and curr > 0 then
       local snap = data.bankPriceSnap[id]
       if type(snap) ~= "table" or not tonumber(snap.price) or snap.price <= 0 then
@@ -3695,7 +3739,7 @@ function DS.ResetBankBaseline(itemID)
   local n = 0
   if itemID then
     local id = tonumber(itemID)
-    local p = id and DS.ItemPrice(id)
+    local p = id and DS.CurrentAssetPrice(id)
     if id and p and p > 0 then
       data.bankPriceSnap[id] = { price = p, at = now }
       n = 1
@@ -3708,7 +3752,7 @@ function DS.ResetBankBaseline(itemID)
         local id = tonumber(sid)
         if id and not seen[id] and (tonumber(qty) or 0) > 0 then
           seen[id] = true
-          local p = DS.ItemPrice(id)
+          local p = DS.CurrentAssetPrice(id)
           if p and p > 0 then
             data.bankPriceSnap[id] = { price = p, at = now }
             n = n + 1
@@ -3797,18 +3841,17 @@ function DS.BankSummary(allChars, overrideBagCounts)
   for id in pairs(bankItems) do allStoredIds[id] = true end
   for id in pairs(mailItems) do allStoredIds[id] = true end
 
-  -- 统一可变量/可出售物品估值：材料全部计入；拾绑(BoP)按商人收购价算且 >=5G 计入；装绑(BoE)/不绑定物品按拍卖/商人价 >=5G 计入
-  local function SellableUnitPrice(id, isMat)
+  -- 统一可变量/可出售物品估值：材料全部计入；拾绑(BoP)按商人收购价算且 >=5G 计入；装绑(BoE)/不绑定物品按实时当前市场价 >=5G 计入
+  local function SellableUnitPrice(id)
     local info = DS.GetItemInfo(id)
     local bind = info and info.bindType
     if bind == 1 or bind == 4 then
       return DS.VendorPrice(id), "vendor"
     end
-    local p = DS.ItemPrice(id)
-    local src = DS.priceSource and DS.priceSource[id] or nil
-    return p, src
+    return DS.CurrentAssetPrice(id)
   end
 
+  local matCosts = (DS.data and type(DS.data.matCosts) == "table") and DS.data.matCosts or nil
   local bankMatTotal, mailMatTotal = 0, 0
   local bankAllTotal, mailItemsTotal, alertCount = 0, 0, 0
   local list = {}
@@ -3817,7 +3860,7 @@ function DS.BankSummary(allChars, overrideBagCounts)
     local mCnt = mailItems[id] or 0
     local cnt = bCnt + mCnt
     local isMat = DS.IsMaterialItem(id)
-    local p, src = SellableUnitPrice(id, isMat)
+    local p, src = SellableUnitPrice(id)
     if p and p > 0 and cnt > 0 then
       local bTot = math.floor(p * bCnt + 0.5)
       local mTot = math.floor(p * mCnt + 0.5)
@@ -3831,10 +3874,13 @@ function DS.BankSummary(allChars, overrideBagCounts)
         bankMatTotal = bankMatTotal + bTot
         mailMatTotal = mailMatTotal + mTot
       end
+      local mc = matCosts and matCosts[id]
+      local hasCost = type(mc) == "table" and tonumber(mc.unit) and mc.unit > 0
       local sp = snapMap[id]
-      local base = (sp and tonumber(sp.price) and sp.price > 0) and sp.price or p
-      local pct = base > 0 and ((p - base) / base) * 100 or 0
-      local isAlert = (base >= minCopper or p >= minCopper) and math.abs(pct) >= pctThresh and math.abs(p - base) >= 10000
+      local base = hasCost and tonumber(mc.unit) or ((sp and tonumber(sp.price) and sp.price > 0) and sp.price or p)
+      local diff = p - base
+      local pct = base > 0 and (diff / base) * 100 or 0
+      local isAlert = (base >= minCopper or p >= minCopper) and math.abs(pct) >= pctThresh and math.abs(diff) >= 10000
       if isAlert then
         alertCount = alertCount + 1
       end
@@ -3847,6 +3893,8 @@ function DS.BankSummary(allChars, overrideBagCounts)
           unitPrice = p,
           totalPrice = tot,
           basePrice = base,
+          hasCost = hasCost,
+          diff = diff,
           pct = pct,
           isAlert = isAlert,
           isHigh = p >= minCopper or tot >= minCopper,
