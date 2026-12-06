@@ -278,6 +278,10 @@ local function TranslateCore(s)
   if a then
     return string.format("Rule %sm %sx", a, b)
   end
+  a = s:match("^已加载 v([^。]+)。您可以在 CurseForge %(CHGoldStats%) 或 GitHub Releases %(chenghaoorange/CHGoldStats%) 下载更新。$")
+  if a then
+    return string.format("Loaded v%s. Download updates on CurseForge (CHGoldStats) or GitHub Releases (chenghaoorange/CHGoldStats).", a)
+  end
   a, b = s:match("^(%d+) 分钟内最多进 (%d+) 次$")
   if a then
     return string.format("Max %s runs in %s min", b, a)

@@ -7,7 +7,18 @@
 -- 爆本计时默认按国服无限服的规则：同一个副本 60 分钟内只能进 1 次，血色修道院各分区共用。可以改：/chgs rule 次数 分钟
 
 local ADDON = "CHGoldStats"
-local DS = { VERSION = "1.0.0" }
+local function ReadTocVersion()
+  local fn = (type(C_AddOns) == "table" and type(C_AddOns.GetAddOnMetadata) == "function" and C_AddOns.GetAddOnMetadata)
+    or (type(GetAddOnMetadata) == "function" and GetAddOnMetadata)
+  if fn then
+    local ok, v = pcall(fn, ADDON, "Version")
+    if ok and type(v) == "string" and v ~= "" then
+      return v
+    end
+  end
+  return "1.3.1"
+end
+local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
 
 local PREFIX = "|cff33ccff[CH账本]|r "
@@ -420,6 +431,7 @@ function DS.OnLogin()
   DS.MergeRecentExpenses()
   DS.BackfillValuables()
   DS.CheckZone()
+  DS.Print(string.format("|cff7fb8ff已加载 v%s。您可以在 CurseForge (CHGoldStats) 或 GitHub Releases (chenghaoorange/CHGoldStats) 下载更新。|r", DS.VERSION))
   if C_Timer and C_Timer.After then
     C_Timer.After(3, function()
       if DS.ready then
