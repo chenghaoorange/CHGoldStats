@@ -2354,8 +2354,8 @@ function DS.ScanTradeSkillCosts()
           local outID = tonumber(schem.outputItemID)
           if isLearned then
             DS.MarkKnownRecipe(outID, schem.name or DS.ItemName(outID))
-            addActive(outID, schem.name or DS.ItemName(outID))
           end
+          addActive(outID, schem.name or DS.ItemName(outID))
           local lo = math.max(1, tonumber(schem.quantityMin) or 1)
           local hi = tonumber(schem.quantityMax)
           local made = (hi and hi > lo) and ((lo + hi) / 2) or lo
@@ -2380,8 +2380,9 @@ function DS.ScanTradeSkillCosts()
       end
     end
   end
-  if next(active) ~= nil then
-    DS.activeTradeRecipes = active
+  -- 切换专业时严格清空上一专业的活跃列表，绝不残留旧专业配方
+  DS.activeTradeRecipes = next(active) ~= nil and active or {}
+  if profName then
     DS.activeTradeProf = profName
   end
   if scanned > 0 then
@@ -2942,12 +2943,15 @@ function DS.AuctionTradeStats(which, now, allChars, sortBy)
 end
 
 -- 配方制造实时利润榜：结合缓存配方材料成本（优先最新平均买入价/市价）与 AH 最新一口价，扣除 5% 手续费计算净利
--- knownMode: nil/false=全部, true/"known"=本角色已会, "active"=仅当前打开的专业窗口配方
+-- knownMode: nil/false=跨专业全部, true/"known"=本角色全部已会, "active"=当前专业(已会), "active_all"=当前专业(含未学)
 function DS.CraftProfitRanking(onlyProfitable, knownMode)
   local cc = DS.db and DS.db.craftCosts
   if type(cc) ~= "table" then return {} end
-  local useActive = (knownMode == "active") and type(DS.activeTradeRecipes) == "table" and next(DS.activeTradeRecipes) ~= nil
-  local useKnown = (knownMode == true or knownMode == "known" or (knownMode == "active" and not useActive))
+  local activeProf = DS.activeTradeProf
+  local hasActiveMap = type(DS.activeTradeRecipes) == "table" and next(DS.activeTradeRecipes) ~= nil
+  local hasActiveProf = (activeProf ~= nil and activeProf ~= "")
+  local wantActive = (knownMode == "active" or knownMode == "active_all") and (hasActiveMap or hasActiveProf)
+  local useKnown = (knownMode == true or knownMode == "known" or knownMode == "active")
   local seen, out = {}, {}
   for _, entry in pairs(cc) do
     if type(entry) == "table" and entry.itemID and not seen[entry.itemID] then
@@ -2955,8 +2959,17 @@ function DS.CraftProfitRanking(onlyProfitable, knownMode)
       local id = tonumber(entry.itemID)
       local clean = StripBrackets(entry.name)
       local known = DS.IsKnownRecipe(id, entry.name)
-      local isActive = useActive and (DS.activeTradeRecipes["id:" .. id] or (clean and DS.activeTradeRecipes["name:" .. clean]))
-      if (not useActive or isActive) and (not useKnown or known) then
+      local matchActive = true
+      if wantActive then
+        local profMatch = (not activeProf) or (entry.prof == activeProf)
+        if hasActiveMap then
+          local inMap = DS.activeTradeRecipes["id:" .. id] or (clean and DS.activeTradeRecipes["name:" .. clean])
+          matchActive = inMap and (not entry.prof or profMatch)
+        else
+          matchActive = (activeProf ~= nil and entry.prof == activeProf)
+        end
+      end
+      if matchActive and (not useKnown or known) then
       local cost = tonumber(entry.cost) or 0
       local liveMats = {}
       if type(entry.mats) == "table" and #entry.mats > 0 then
@@ -6236,7 +6249,7 @@ end
 for _, name in ipairs({
   "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
   "AUCTION_HOUSE_SHOW", "AUCTION_ITEM_LIST_UPDATE", "COMMODITY_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
-  "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_CLOSE",
+  "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_CLOSE", "TRADE_SKILL_DATA_SOURCE_CHANGED", "TRADE_SKILL_LIST_UPDATE",
   "CRAFT_SHOW", "CRAFT_UPDATE", "CRAFT_CLOSE",
   "PLAYER_LOGOUT",
 }) do
@@ -6317,10 +6330,21 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "AUCTION_HOUSE_SHOW" or event == "AUCTION_ITEM_LIST_UPDATE"
     or event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
     DS.TouchAuctionSeen(time())
-  elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" then
+  elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE"
+    or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" or event == "TRADE_SKILL_LIST_UPDATE" then
     DS.ScanTradeSkillCosts()
     if DS.UI and DS.UI.UpdateTradeSkillHelper then
-      DS.UI.UpdateTradeSkillHelper(event == "TRADE_SKILL_SHOW")
+      DS.UI.UpdateTradeSkillHelper(event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED")
+    end
+    if (event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED") and C_Timer and C_Timer.After then
+      C_Timer.After(0.25, function()
+        if DS.ready then
+          DS.ScanTradeSkillCosts()
+          if DS.UI and DS.UI.UpdateTradeSkillHelper then
+            DS.UI.UpdateTradeSkillHelper(false)
+          end
+        end
+      end)
     end
   elseif event == "CRAFT_SHOW" or event == "CRAFT_UPDATE" then
     local n = DS.ScanCraftCosts()

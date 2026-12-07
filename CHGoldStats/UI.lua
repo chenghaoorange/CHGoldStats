@@ -3488,8 +3488,8 @@ function UI.ShowTradeSkillHelper()
     MakeDraggable(f, "tsHelperPos")
     f.filterMode = "active"
     f.titleText = AddText(f, C.gold .. "CH账本 · 高利配方 Top 5|r", 10, 8, 168, 18, FS_SMALL)
-    f.knownBtn = Button(f, "当前专业", 68, 18, function()
-      f.filterMode = (f.filterMode == "active") and "known" or (f.filterMode == "known" and "all" or "active")
+    f.knownBtn = Button(f, "仅已会", 68, 18, function()
+      f.filterMode = (f.filterMode == "active") and "active_all" or (f.filterMode == "active_all" and "all" or "active")
       f.Refresh()
     end)
     f.knownBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -32, -7)
@@ -3544,7 +3544,7 @@ function UI.ShowTradeSkillHelper()
         f.titleText:SetText(C.gold .. (prof and ("CH账本 · " .. prof .. " Top 5") or "CH账本 · 高利配方 Top 5") .. "|r")
       end
       if f.knownBtn then
-        local label = f.filterMode == "active" and "当前专业" or (f.filterMode == "known" and "全部已会" or "全部")
+        local label = f.filterMode == "active" and "仅已会" or (f.filterMode == "active_all" and "本专业" or "全专业")
         f.knownBtn:SetText(label)
       end
       local list = DS.CraftProfitRanking and DS.CraftProfitRanking(true, f.filterMode == "all" and false or f.filterMode) or {}

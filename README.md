@@ -1,6 +1,6 @@
 ﻿<p align="center"><img src="CHGoldStats_logo.png" width="140" alt="CHGoldStats Logo"/></p>
 
-# CH 收支账本（CHGoldStats）v1.7.2
+# CH 收支账本（CHGoldStats）v1.7.3
 
 > **全插件仅 76 KB 超轻量、零依赖、简洁好用：** 收支彻底分离、卖店不炸每小时、同 CD 灭团不拆开，今天到底赚了多少金一眼看清。
 
