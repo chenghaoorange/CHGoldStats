@@ -2223,6 +2223,25 @@ function DS.BackfillCraftCosts()
   return updated
 end
 
+function DS.MarkKnownRecipe(itemID, itemName)
+  if not DS.data then return end
+  DS.data.knownRecipes = DS.data.knownRecipes or {}
+  local id = tonumber(itemID)
+  local clean = StripBrackets(itemName)
+  if id then DS.data.knownRecipes["id:" .. id] = true end
+  if clean and clean ~= "" then DS.data.knownRecipes["name:" .. clean] = true end
+end
+
+function DS.IsKnownRecipe(itemID, itemName)
+  local kr = DS.data and DS.data.knownRecipes
+  if type(kr) ~= "table" then return false end
+  local id = tonumber(itemID)
+  if id and kr["id:" .. id] then return true end
+  local clean = StripBrackets(itemName)
+  if clean and clean ~= "" and kr["name:" .. clean] then return true end
+  return false
+end
+
 -- 打开专业窗口时自动扫描所有已学配方材料成本，保存到 DS.db.craftCosts 并回填历史卖出成本
 function DS.ScanTradeSkillCosts()
   if not DS.ready or not DS.db then return 0 end
@@ -2234,6 +2253,7 @@ function DS.ScanTradeSkillCosts()
       if skillName and skillType ~= "header" then
         local link = type(GetTradeSkillItemLink) == "function" and GetTradeSkillItemLink(i) or nil
         local outID = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+        DS.MarkKnownRecipe(outID, Text(link) and link or skillName)
         local made = 1
         if type(GetTradeSkillNumMade) == "function" then
           local m1 = GetTradeSkillNumMade(i)
@@ -2264,9 +2284,19 @@ function DS.ScanTradeSkillCosts()
     local okIds, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
     if okIds and type(ids) == "table" then
       for _, recipeID in ipairs(ids) do
+        local isLearned = true
+        if type(C_TradeSkillUI.GetRecipeInfo) == "function" then
+          local okR, rInfo = pcall(C_TradeSkillUI.GetRecipeInfo, recipeID)
+          if okR and type(rInfo) == "table" and rInfo.learned == false then
+            isLearned = false
+          end
+        end
         local okS, schem = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
         if okS and type(schem) == "table" and schem.outputItemID then
           local outID = tonumber(schem.outputItemID)
+          if isLearned then
+            DS.MarkKnownRecipe(outID, schem.name or DS.ItemName(outID))
+          end
           local made = math.max(1, tonumber(schem.quantityMin) or 1)
           local mats, total = {}, 0
           for _, slot in ipairs(schem.reagentSlotSchematics or {}) do
@@ -2789,7 +2819,7 @@ function DS.AuctionTradeStats(which, now, allChars, sortBy)
 end
 
 -- 配方制造实时利润榜：结合缓存配方材料成本（优先最新平均买入价/市价）与 AH 最新一口价，扣除 5% 手续费计算净利
-function DS.CraftProfitRanking(onlyProfitable)
+function DS.CraftProfitRanking(onlyProfitable, onlyKnown)
   local cc = DS.db and DS.db.craftCosts
   if type(cc) ~= "table" then return {} end
   local seen, out = {}, {}
@@ -2797,6 +2827,8 @@ function DS.CraftProfitRanking(onlyProfitable)
     if type(entry) == "table" and entry.itemID and not seen[entry.itemID] then
       seen[entry.itemID] = true
       local id = tonumber(entry.itemID)
+      local known = DS.IsKnownRecipe(id, entry.name)
+      if not onlyKnown or known then
       local cost = tonumber(entry.cost) or 0
       local liveMats = {}
       if type(entry.mats) == "table" and #entry.mats > 0 then
@@ -2836,6 +2868,7 @@ function DS.CraftProfitRanking(onlyProfitable)
           out[#out + 1] = {
             itemID = id,
             name = entry.name or DS.ItemName(id),
+            known = known,
             cost = cost,
             sellPrice = sellPrice,
             sellSrc = sellSrc or "拍卖行",
@@ -2845,6 +2878,7 @@ function DS.CraftProfitRanking(onlyProfitable)
             mats = #liveMats > 0 and liveMats or entry.mats,
           }
         end
+      end
       end
     end
   end

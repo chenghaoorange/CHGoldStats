@@ -3126,6 +3126,7 @@ function UI.ShowCraftProfit()
     AttachModalNav(f, "craft")
     f.page = 1
     f.onlyProfit = true
+    f.onlyKnown = false
     f.query = ""
     f.sortCol = nil
     f.sortAsc = false
@@ -3133,12 +3134,18 @@ function UI.ShowCraftProfit()
       f.page = math.max(1, f.page + step)
       f.Refresh()
     end)
-    f.summary = AddText(f, "", 18, 48, 360, 20, FS_SMALL)
-    f.searchBox = CreateSearchBox(f, 396, 47, 176, "搜索配方...", function(q)
+    f.summary = AddText(f, "", 18, 48, 286, 20, FS_SMALL)
+    f.searchBox = CreateSearchBox(f, 310, 47, 174, "搜索配方...", function(q)
       f.query = q
       f.page = 1
       f.Refresh()
     end)
+    f.toggleKnown = Button(f, "全部", 86, 24, function()
+      f.onlyKnown = not f.onlyKnown
+      f.page = 1
+      f.Refresh()
+    end)
+    f.toggleKnown:SetPoint("TOPRIGHT", f, "TOPRIGHT", -114, -46)
     f.toggleProfit = Button(f, "仅看盈利", 92, 24, function()
       f.onlyProfit = not f.onlyProfit
       f.page = 1
@@ -3218,12 +3225,12 @@ function UI.ShowCraftProfit()
 
     f.Refresh = function()
       if not DS.CraftProfitRanking then return end
-      local allList = DS.CraftProfitRanking(false)
+      local allList = DS.CraftProfitRanking(false, f.onlyKnown)
       local profCnt = 0
       for _, it in ipairs(allList) do
         if it.profit > 0 then profCnt = profCnt + 1 end
       end
-      local rawList = f.onlyProfit and DS.CraftProfitRanking(true) or allList
+      local rawList = f.onlyProfit and DS.CraftProfitRanking(true, f.onlyKnown) or allList
       local qLower = (f.query and f.query ~= "") and f.query:lower() or nil
       local list = {}
       for _, it in ipairs(rawList) do
@@ -3254,8 +3261,11 @@ function UI.ShowCraftProfit()
       end
       local pages = math.max(1, math.ceil(#list / CRAFT_ROWS))
       if f.page > pages then f.page = pages end
+      if f.toggleKnown then
+        f.toggleKnown:SetText(f.onlyKnown and "仅已会" or "全部")
+      end
       f.toggleProfit:SetText(f.onlyProfit and "仅看盈利" or "全部配方")
-      f.summary:SetText(string.format("已缓存 %d 个有市价配方  其中可盈利 %s%d 个|r", #allList, C.green, profCnt))
+      f.summary:SetText(string.format("已缓存 %d 个  盈利 %s%d 个|r", #allList, C.green, profCnt))
       local maxP = 1
       for _, it in ipairs(list) do
         if math.abs(it.profit) > maxP then maxP = math.abs(it.profit) end
@@ -3465,24 +3475,30 @@ end
 function UI.ShowTradeSkillHelper()
   local f = UI.tsHelperFrame
   if not f then
-    f = Panel("CHGoldStatsTradeHelper", UIParent, 244, 212)
+    f = Panel("CHGoldStatsTradeHelper", UIParent, 290, 214)
     f:SetFrameStrata("DIALOG")
     ShadeInset(f, 2, 0.05, 0.06, 0.09, 0.96)
     MakeDraggable(f, "tsHelperPos")
-    AddText(f, C.gold .. "CH账本 · 高利配方 Top 5|r", 10, 8, 198, 18, FS_SMALL)
+    f.onlyKnown = true
+    AddText(f, C.gold .. "CH账本 · 高利配方 Top 5|r", 10, 8, 174, 18, FS_SMALL)
+    f.knownBtn = Button(f, "仅已会", 64, 18, function()
+      f.onlyKnown = not f.onlyKnown
+      f.Refresh()
+    end)
+    f.knownBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -32, -7)
     local close = Button(f, "X", 22, 18, function()
       f:Hide()
     end)
     close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, -7)
-    Rule(f, 8, 30, 228, C.accent[1], C.accent[2], C.accent[3], 0.35)
+    Rule(f, 8, 30, 274, C.accent[1], C.accent[2], C.accent[3], 0.35)
     f.rows = {}
     for i = 1, 5 do
       local row = CreateFrame("Button", nil, f)
-      row:SetSize(228, 26)
+      row:SetSize(274, 26)
       row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -(34 + (i - 1) * 28))
       Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
-      row.name = AddText(row, "", 4, 3, 134, 20, FS_SMALL)
-      row.profit = AddText(row, "", 140, 3, 84, 20, FS_SMALL, "RIGHT")
+      row.name = AddText(row, "", 6, 3, 166, 20, FS_SMALL)
+      row.profit = AddText(row, "", 174, 3, 94, 20, FS_SMALL, "RIGHT")
       row:SetScript("OnClick", DS.Try("打开利润榜", function()
         UI.ShowCraftProfit()
       end))
@@ -3499,8 +3515,8 @@ function UI.ShowTradeSkillHelper()
       end)
       f.rows[i] = row
     end
-    f.empty = AddText(f, C.dim .. "暂无盈利配方（请扫描拍卖行）|r", 10, 96, 224, 20, FS_SMALL, "CENTER")
-    local moreBtn = Button(f, "查看完整利润榜", 136, 22, function()
+    f.empty = AddText(f, C.dim .. "暂无已会盈利配方（可点右上切全部）|r", 10, 96, 270, 20, FS_SMALL, "CENTER")
+    local moreBtn = Button(f, "查看完整利润榜", 140, 22, function()
       UI.ShowCraftProfit()
     end)
     moreBtn:SetPoint("BOTTOM", f, "BOTTOM", 0, 8)
@@ -3515,13 +3531,23 @@ function UI.ShowTradeSkillHelper()
           f:SetPoint("RIGHT", UIParent, "RIGHT", -24, 60)
         end
       end
-      local list = DS.CraftProfitRanking and DS.CraftProfitRanking(true) or {}
+      if f.knownBtn then
+        f.knownBtn:SetText(f.onlyKnown and "仅已会" or "全部")
+      end
+      local list = DS.CraftProfitRanking and DS.CraftProfitRanking(true, f.onlyKnown) or {}
       for i = 1, 5 do
         local row = f.rows[i]
         local it = list[i]
         if it then
           row.item = it
-          SetText(row.name, string.format("%d. %s", i, DS.ItemName(it.itemID) or it.name or ""))
+          -- 必须提取纯名称再截断，绝不能用 DS.Cut 直接截断 |Hitem:...|h|r 超链接导致乱码
+          local rawLink = DS.ItemName(it.itemID)
+          local pure = (type(rawLink) == "string" and rawLink:match("|h%[(.-)%]|h")) or nil
+          if not pure or pure:find("^物品") or pure:find("^Item") then
+            pure = it.name or ("物品#" .. tostring(it.itemID or ""))
+          end
+          local col = (type(rawLink) == "string" and rawLink:match("^(|c%x%x%x%x%x%x%x%x)")) or C.white
+          row.name:SetText(string.format("%d. %s%s|r", i, col, DS.Cut(pure, 18)))
           row.profit:SetText(C.green .. DS.Money(it.profit, true) .. "|r")
           row:Show()
         else
