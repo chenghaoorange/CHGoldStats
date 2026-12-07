@@ -336,6 +336,7 @@ function DS.OnLoaded()
   end
   DS.db.chars = DS.db.chars or {}
   DS.db.assetSnapshots = DS.db.assetSnapshots or {}
+  DS.db.craftCosts = DS.db.craftCosts or {}
   DS.ready = true
   DS.data = DS.Data()
 end
@@ -438,6 +439,9 @@ function DS.OnLogin()
   DS.DropOutdoorEntries()
   DS.MergeRecentExpenses()
   DS.BackfillValuables()
+  if DS.BackfillCraftCosts then
+    DS.BackfillCraftCosts()
+  end
   -- 自动归档清理：每 7 天最多自动执行一次，将超过 90 天的零散明细压缩为按天统计
   if DS.ArchiveOldRecords and (not DS.db.lastArchiveAt or (now - DS.db.lastArchiveAt) >= 7 * 86400) then
     local res = DS.ArchiveOldRecords(ARCHIVE_KEEP_DAYS, now, true)
@@ -1337,15 +1341,62 @@ function DS.MaterialUnitCost(itemID)
   return 0, nil
 end
 
+local function StripBrackets(s)
+  if type(s) ~= "string" then return nil end
+  local inLink = s:match("|h%[(.-)%]|h")
+  if inLink and inLink ~= "" then return inLink end
+  return (s:gsub("^%[", ""):gsub("%]$", ""))
+end
+
+-- 持久化配方制造成本（跨角色共享，供批量制造/小号代卖/历史补全使用）
+function DS.SaveCraftRecipeCost(itemID, itemName, unitCost, mats)
+  if not DS.db then return end
+  local u = math.floor((tonumber(unitCost) or 0) + 0.5)
+  if u <= 0 then return end
+  DS.db.craftCosts = DS.db.craftCosts or {}
+  local id = tonumber(itemID)
+  local clean = StripBrackets(itemName)
+  local entry = {
+    itemID = id,
+    name = clean,
+    cost = u,
+    mats = type(mats) == "table" and mats or nil,
+    at = time(),
+  }
+  if id then
+    DS.db.craftCosts["id:" .. id] = entry
+  end
+  if clean and clean ~= "" then
+    DS.db.craftCosts["name:" .. clean] = entry
+  end
+end
+
+function DS.FindCraftRecipeCost(itemID, itemName)
+  local cc = DS.db and DS.db.craftCosts
+  if type(cc) ~= "table" then return nil, nil end
+  local id = tonumber(itemID)
+  local e = id and cc["id:" .. id] or nil
+  if not e then
+    local clean = StripBrackets(itemName)
+    if clean and clean ~= "" then
+      e = cc["name:" .. clean]
+    end
+  end
+  if type(e) == "table" and (tonumber(e.cost) or 0) > 0 then
+    return tonumber(e.cost), e.mats
+  end
+  return nil, nil
+end
+
 -- 记录即将制造的配方成本快照（待 CHAT_MSG_LOOT 确认制造完成后入队列）
-function DS.NoteCraftAttempt(itemID, itemName, madeQty, mats)
+function DS.NoteCraftAttempt(itemID, itemName, madeQty, mats, repeatCount)
   local total = 0
   local matList = {}
   for _, m in ipairs(mats or {}) do
     local mid = tonumber(m.id)
     local mqty = tonumber(m.count) or 0
     if mqty > 0 then
-      local unit, src = (mid and DS.MaterialUnitCost(mid)) or 0, nil
+      local unit, src = 0, nil
       if mid then
         unit, src = DS.MaterialUnitCost(mid)
       end
@@ -1361,22 +1412,21 @@ function DS.NoteCraftAttempt(itemID, itemName, madeQty, mats)
     end
   end
   local made = math.max(1, tonumber(madeQty) or 1)
+  local rep = math.max(1, tonumber(repeatCount) or 1)
   local unitCost = math.floor(total / made + 0.5)
+  local now = time()
+  if unitCost > 0 then
+    DS.SaveCraftRecipeCost(itemID, itemName, unitCost, matList)
+  end
   DS.pendingCraft = {
     itemID = tonumber(itemID) or nil,
     itemName = itemName,
     cost = unitCost,
     mats = matList,
-    at = time(),
+    at = now,
+    expiresAt = now + math.max(120, rep * 12),
   }
   return DS.pendingCraft
-end
-
-local function StripBrackets(s)
-  if type(s) ~= "string" then return nil end
-  local inLink = s:match("|h%[(.-)%]|h")
-  if inLink and inLink ~= "" then return inLink end
-  return (s:gsub("^%[", ""):gsub("%]$", ""))
 end
 
 local MAX_CRAFT_QUEUE = 200
@@ -1448,16 +1498,25 @@ function DS.CompleteCraft(itemID, itemName, qty, customCost, customMats)
   local cost = tonumber(customCost)
   local mats = customMats
   local pc = DS.pendingCraft
-  if cost == nil and pc and time() - (pc.at or 0) <= 15 then
+  local now = time()
+  if cost == nil and pc and now <= (pc.expiresAt or ((pc.at or 0) + 120)) then
     local nameMatch = name and pc.itemName and StripBrackets(pc.itemName) == name
     if (id and pc.itemID and id == pc.itemID) or nameMatch then
       cost = pc.cost
       mats = pc.mats
     end
   end
+  if (not cost or cost <= 0) then
+    local rc, rmats = DS.FindCraftRecipeCost(id, name)
+    if rc and rc > 0 then
+      cost = rc
+      mats = mats or rmats
+    end
+  end
   if not cost or cost <= 0 then
     return
   end
+  DS.SaveCraftRecipeCost(id, name, cost, mats)
   -- 消耗掉的原材料若此前通过拍卖行买入过，自动从待售倒卖队列中核销，避免重复计入待售库存
   if type(mats) == "table" then
     for _, m in ipairs(mats) do
@@ -2051,7 +2110,7 @@ end
   end
   -- 7. 专业制造捕捉（经典/TBC/WLK/时光服 DoTradeSkill 与现代 C_TradeSkillUI.CraftRecipe）
   if type(DoTradeSkill) == "function" then
-    pcall(hooksecurefunc, "DoTradeSkill", function(index)
+    pcall(hooksecurefunc, "DoTradeSkill", function(index, repeatCount)
       if not DS.Usable(index) then return end
       local link = type(GetTradeSkillItemLink) == "function" and GetTradeSkillItemLink(index) or nil
       local outID = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
@@ -2071,11 +2130,11 @@ end
           mats[#mats + 1] = { id = rID, name = Text(rLink) and rLink or rName, count = tonumber(rCount) }
         end
       end
-      DS.NoteCraftAttempt(outID, Text(link) and link or outName, made, mats)
+      DS.NoteCraftAttempt(outID, Text(link) and link or outName, made, mats, repeatCount)
     end)
   end
   if type(C_TradeSkillUI) == "table" and type(C_TradeSkillUI.CraftRecipe) == "function" then
-    pcall(hooksecurefunc, C_TradeSkillUI, "CraftRecipe", function(recipeID)
+    pcall(hooksecurefunc, C_TradeSkillUI, "CraftRecipe", function(recipeID, repeatCount)
       if not DS.Usable(recipeID) or type(C_TradeSkillUI.GetRecipeSchematic) ~= "function" then return end
       local ok, schem = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
       if not ok or type(schem) ~= "table" then return end
@@ -2091,9 +2150,122 @@ end
           end
         end
       end
-      DS.NoteCraftAttempt(outID, schem.name or (outID and DS.ItemName(outID)), made, mats)
+      DS.NoteCraftAttempt(outID, schem.name or (outID and DS.ItemName(outID)), made, mats, repeatCount)
     end)
   end
+end
+
+-- 为历史已卖出但缺少成本记录的制造品补全配方制造成本与盈利
+function DS.BackfillCraftCosts()
+  if not DS.db or type(DS.db.craftCosts) ~= "table" or next(DS.db.craftCosts) == nil then
+    return 0
+  end
+  local updated = 0
+  local function scan(charData)
+    if type(charData) ~= "table" or type(charData.incomes) ~= "table" then return end
+    for _, inc in ipairs(charData.incomes) do
+      if type(inc) == "table" and inc.kind == "auction" and not inc.crafted and not inc.resale and inc.cost == nil then
+        local d = tostring(inc.detail or "")
+        local name = inc.itemName or d:match("^拍卖行售出%s+(.-)%s*[×x]%d+$") or d:match("^拍卖行售出%s+(.+)$")
+          or d:match("^拍卖成功：(.+)$") or d:match("^拍卖成功:%s*(.+)$")
+        local rc, rmats = DS.FindCraftRecipeCost(inc.itemID, name)
+        if rc and rc > 0 then
+          local q = math.max(1, tonumber(inc.qty) or 1)
+          local c = rc * q
+          inc.crafted = true
+          inc.costSource = "craft_recipe"
+          inc.cost = c
+          inc.profit = (tonumber(inc.amount) or 0) - c
+          inc.mats = inc.mats or rmats
+          if not inc.itemName and name then
+            inc.itemName = StripBrackets(name)
+          end
+          updated = updated + 1
+        end
+      end
+    end
+  end
+  if type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do
+      scan(cd)
+    end
+  elseif DS.data then
+    scan(DS.data)
+  end
+  return updated
+end
+
+-- 打开专业窗口时自动扫描所有已学配方材料成本，保存到 DS.db.craftCosts 并回填历史卖出成本
+function DS.ScanTradeSkillCosts()
+  if not DS.ready or not DS.db then return 0 end
+  local scanned = 0
+  if type(GetNumTradeSkills) == "function" and type(GetTradeSkillInfo) == "function" then
+    local n = tonumber(GetNumTradeSkills()) or 0
+    for i = 1, n do
+      local skillName, skillType = GetTradeSkillInfo(i)
+      if skillName and skillType ~= "header" then
+        local link = type(GetTradeSkillItemLink) == "function" and GetTradeSkillItemLink(i) or nil
+        local outID = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+        local made = 1
+        if type(GetTradeSkillNumMade) == "function" then
+          local m1 = GetTradeSkillNumMade(i)
+          made = math.max(1, tonumber(m1) or 1)
+        end
+        local mats, total = {}, 0
+        local nReag = type(GetTradeSkillNumReagents) == "function" and (tonumber(GetTradeSkillNumReagents(i)) or 0) or 0
+        for r = 1, nReag do
+          local rName, _, rCount = type(GetTradeSkillReagentInfo) == "function" and GetTradeSkillReagentInfo(i, r) or nil
+          local rLink = type(GetTradeSkillReagentItemLink) == "function" and GetTradeSkillReagentItemLink(i, r) or nil
+          local rID = Text(rLink) and tonumber(rLink:match("|Hitem:(%-?%d+)")) or nil
+          local rc = tonumber(rCount) or 0
+          if (rID or Text(rName)) and rc > 0 then
+            local unit, src = rID and DS.MaterialUnitCost(rID) or 0, nil
+            if rID then unit, src = DS.MaterialUnitCost(rID) end
+            total = total + unit * rc
+            mats[#mats + 1] = { id = rID, name = Text(rLink) and rLink or rName, count = rc, unit = unit, src = src }
+          end
+        end
+        local unitCost = math.floor(total / made + 0.5)
+        if unitCost > 0 and (outID or Text(skillName)) then
+          DS.SaveCraftRecipeCost(outID, Text(link) and link or skillName, unitCost, mats)
+          scanned = scanned + 1
+        end
+      end
+    end
+  elseif type(C_TradeSkillUI) == "table" and type(C_TradeSkillUI.GetAllRecipeIDs) == "function" and type(C_TradeSkillUI.GetRecipeSchematic) == "function" then
+    local okIds, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
+    if okIds and type(ids) == "table" then
+      for _, recipeID in ipairs(ids) do
+        local okS, schem = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
+        if okS and type(schem) == "table" and schem.outputItemID then
+          local outID = tonumber(schem.outputItemID)
+          local made = math.max(1, tonumber(schem.quantityMin) or 1)
+          local mats, total = {}, 0
+          for _, slot in ipairs(schem.reagentSlotSchematics or {}) do
+            if slot.required ~= false and type(slot.reagents) == "table" and slot.reagents[1] then
+              local rid = tonumber(slot.reagents[1].itemID)
+              local rq = tonumber(slot.quantityRequired) or 0
+              if rid and rq > 0 then
+                local unit, src = DS.MaterialUnitCost(rid)
+                total = total + unit * rq
+                mats[#mats + 1] = { id = rid, name = DS.ItemName(rid), count = rq, unit = unit, src = src }
+              end
+            end
+          end
+          local unitCost = math.floor(total / made + 0.5)
+          if unitCost > 0 then
+            DS.SaveCraftRecipeCost(outID, schem.name or DS.ItemName(outID), unitCost, mats)
+            scanned = scanned + 1
+          end
+        end
+      end
+    end
+  end
+  if scanned > 0 then
+    DS.BackfillCraftCosts()
+    DS.Refresh()
+  end
+  return scanned
 end
 
 function DS.UpdateTradeSnapshot()
@@ -2338,6 +2510,14 @@ function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, it
     if craftMatched < wantQty then
       buyCost, buyMatched = DS.ConsumeBuyCost(itemID, matchName, wantQty - craftMatched)
       cost = cost + buyCost
+    end
+    if craftMatched == 0 and buyMatched == 0 then
+      local rc, rmats = DS.FindCraftRecipeCost(itemID, matchName)
+      if rc and rc > 0 then
+        cost = rc * wantQty
+        mats = rmats
+        craftMatched = wantQty
+      end
     end
   end
   local totalMatched = craftMatched + buyMatched
@@ -5687,6 +5867,7 @@ end
 for _, name in ipairs({
   "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
   "AUCTION_HOUSE_SHOW", "AUCTION_ITEM_LIST_UPDATE", "COMMODITY_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
+  "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE",
   "PLAYER_LOGOUT",
 }) do
   pcall(events.RegisterEvent, events, name)
@@ -5766,6 +5947,8 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "AUCTION_HOUSE_SHOW" or event == "AUCTION_ITEM_LIST_UPDATE"
     or event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
     DS.TouchAuctionSeen(time())
+  elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" then
+    DS.ScanTradeSkillCosts()
   elseif event == "TRADE_SHOW" or event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
     or event == "TRADE_MONEY_CHANGED" or event == "TRADE_ACCEPT_UPDATE" then
     DS.UpdateTradeSnapshot()
