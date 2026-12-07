@@ -3230,6 +3230,8 @@ function DS.OnMoney()
     DS.lastLootMoney = { delta = delta, at = nowTime, dayKey = dayKey, run = run }
   elseif not run and cat == "loot" and delta > 0 and not Where()
     and not FrameShown("QuestFrame") and not FrameShown("GossipFrame")
+    and not (DS.lastQuestAt and nowTime - DS.lastQuestAt <= 3)
+    and not (DS.lastMailAt and nowTime - DS.lastMailAt <= 3)
     and DS.db and DS.db.settings and DS.db.settings.farmEnabled ~= false then
     local wasNewFarm = not (DS.data and DS.data.farm)
     local farm = DS.TouchFarm(nowTime)
@@ -3248,6 +3250,7 @@ end
 -- 交任务给的钱。QUEST_TURNED_IN 的第 3 个返回值就是任务给了多少钱（铜）。
 -- 无论 PLAYER_MONEY 和 QUEST_TURNED_IN 谁先触发，都保证只记一次且准确归类到 quest
 function DS.OnQuestTurnedIn(_, _, money) -- 任务编号、经验、钱
+  DS.lastQuestAt = time()
   -- 这个数有时是 secret（副本里受保护）：那就当没给钱，总比拿它去算、被游戏判违规强
   if not DS.Usable(money) then
     return
@@ -3349,7 +3352,7 @@ local function IsPushedLoot(msg)
       end
     end
   end
-  return false
+  return msg:sub(1, 21) == "你获得了物品：" or msg:sub(1, 18) == "你获得了物品" or msg:sub(1, 17) == "You receive item:"
 end
 
 local CREATED_PREFIXES = {}
@@ -3429,13 +3432,15 @@ function DS.OnLoot(msg)
   end
   local run = DS.data and DS.data.current
   local inDungeon = run and run.inside
+  local nowTime = time()
   local canFarm = (not run) and (not Where()) and (DS.db and DS.db.settings and DS.db.settings.farmEnabled ~= false)
     and not FrameShown("MailFrame") and not FrameShown("MerchantFrame")
     and not FrameShown("AuctionFrame") and not FrameShown("AuctionHouseFrame")
     and not FrameShown("TradeFrame") and not FrameShown("QuestFrame") and not FrameShown("GossipFrame")
     and not FrameShown("BankFrame") and not FrameShown("GuildBankFrame")
-  -- 消息内容有时是 secret：不碰
-  if not inDungeon and not canFarm then
+    and not (DS.lastMailAt and nowTime - DS.lastMailAt <= 3)
+  -- 消息内容有时是 secret：不碰；非副本野外 Farm 不接受系统发放/邮箱/任务奖励物品(IsPushedLoot)
+  if not inDungeon and (not canFarm or IsPushedLoot(msg)) then
     return
   end
   if #LOOT_PREFIXES > 0 then
@@ -5674,8 +5679,10 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "BANKFRAME_CLOSED" then
     DS.Refresh()
   elseif event == "MAIL_SHOW" or event == "MAIL_INBOX_UPDATE" then
+    DS.lastMailAt = time()
     DS.ScanMail(event == "MAIL_INBOX_UPDATE")
   elseif event == "MAIL_CLOSED" then
+    DS.lastMailAt = time()
     DS.Refresh()
   elseif event == "AUCTION_HOUSE_SHOW" or event == "AUCTION_ITEM_LIST_UPDATE"
     or event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
