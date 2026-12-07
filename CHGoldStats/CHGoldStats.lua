@@ -54,6 +54,7 @@ local DEFAULT_SETTINGS = {
   farmEnabled = true, -- 在非副本拾取时自动触发野外 Farm 收益统计
   farmIdle = 300, -- 野外 Farm 超过多少秒无拾取自动停止（默认 5 分钟）
   vendorWindow = 300, -- 出本后多少秒内在商人处卖店/修装备，自动归入刚打完的那一趟（默认 5 分钟）
+  tradeSkillHelper = true, -- 打开专业技能窗口时自动显示 Top 5 盈利配方侧边小助手
 }
 
 function DS.ApplyAutoSwitchScope(inside)
@@ -1386,6 +1387,33 @@ function DS.FindCraftRecipeCost(itemID, itemName)
     return tonumber(e.cost), e.mats
   end
   return nil, nil
+end
+
+-- 按最新材料均价/市价实时重算配方单件成本（供 Tooltip 与利润榜统一口径使用）
+function DS.LiveCraftCost(itemID, itemName)
+  local baseCost, mats = DS.FindCraftRecipeCost(itemID, itemName)
+  if not baseCost or baseCost <= 0 then
+    return nil, nil
+  end
+  if type(mats) == "table" and #mats > 0 then
+    local sum, allValid = 0, true
+    for _, m in ipairs(mats) do
+      local mid = tonumber(m.id)
+      local cnt = tonumber(m.count) or 0
+      if mid and cnt > 0 then
+        local u = DS.MaterialUnitCost(mid)
+        if (u or 0) <= 0 then
+          allValid = false
+          u = tonumber(m.unit) or 0
+        end
+        sum = sum + u * cnt
+      end
+    end
+    if sum > 0 and allValid then
+      return math.floor(sum + 0.5), mats
+    end
+  end
+  return baseCost, mats
 end
 
 -- 记录即将制造的配方成本快照（待 CHAT_MSG_LOOT 确认制造完成后入队列）
@@ -6045,7 +6073,7 @@ end
 for _, name in ipairs({
   "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
   "AUCTION_HOUSE_SHOW", "AUCTION_ITEM_LIST_UPDATE", "COMMODITY_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
-  "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE",
+  "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_CLOSE",
   "PLAYER_LOGOUT",
 }) do
   pcall(events.RegisterEvent, events, name)
@@ -6127,6 +6155,13 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.TouchAuctionSeen(time())
   elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" then
     DS.ScanTradeSkillCosts()
+    if DS.UI and DS.UI.UpdateTradeSkillHelper then
+      DS.UI.UpdateTradeSkillHelper(event == "TRADE_SKILL_SHOW")
+    end
+  elseif event == "TRADE_SKILL_CLOSE" then
+    if DS.UI and DS.UI.HideTradeSkillHelper then
+      DS.UI.HideTradeSkillHelper()
+    end
   elseif event == "TRADE_SHOW" or event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
     or event == "TRADE_MONEY_CHANGED" or event == "TRADE_ACCEPT_UPDATE" then
     DS.UpdateTradeSnapshot()

@@ -1822,17 +1822,149 @@ local function ApplyColLayout(fs, parent, col)
   fs:ClearAllPoints()
   fs:SetPoint("LEFT", parent, "LEFT", col and col.x or 0, 0)
   fs:SetWidth(col and col.w or 0.01)
-  fs:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+  if fs.SetJustifyH then
+    fs:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+  end
+end
+
+UI.listSort = { col = nil, asc = false }
+UI.lastPeriodTab = "day"
+
+local function RefreshMainHeaderLabels()
+  if not main or not main.headers then return end
+  local cols = COLS[tab]
+  local sc, asc = UI.listSort.col, UI.listSort.asc
+  for i = 1, 6 do
+    local col = cols[i]
+    local title = col and ((i == 1 and PERIOD_HEAD[tab]) or col.title) or ""
+    local arrow = (col and sc == i) and (asc and "↑" or "↓") or ""
+    main.headers[i]:SetText(title ~= "" and (C.header .. L(title) .. arrow .. "|r") or "")
+    if main.headerBtns and main.headerBtns[i] then
+      local hb = main.headerBtns[i]
+      hb:ClearAllPoints()
+      hb:SetPoint("LEFT", main.headerBar, "LEFT", col and col.x or 0, 0)
+      hb:SetSize(col and col.w or 0.01, ROW_H)
+      hb:SetShown(col ~= nil)
+    end
+  end
+end
+
+function UI.SortByColumn(colIdx)
+  local cols = COLS[tab]
+  if not cols or not cols[colIdx] then return false end
+  if UI.listSort.col == colIdx then
+    UI.listSort.asc = not UI.listSort.asc
+  else
+    UI.listSort.col = colIdx
+    UI.listSort.asc = false
+  end
+  page = 1
+  RefreshMainHeaderLabels()
+  UI.RefreshMain()
+  return true
+end
+
+local function MainColValue(tName, colIdx, item)
+  if not item then return 0 end
+  if tName == "history" then
+    local f = DS.Figures(item)
+    if colIdx == 1 then return item.at or 0
+    elseif colIdx == 2 then return tostring(item.name or "")
+    elseif colIdx == 3 then return f and f.secs or 0
+    elseif colIdx == 4 then return f and f.real or 0
+    elseif colIdx == 5 then return f and f.loot or 0
+    else return f and f.bosses or 0 end
+  elseif tName == "summary" then
+    if colIdx == 1 then return tostring(item.name or "")
+    elseif colIdx == 2 then return item.count or 0
+    elseif colIdx == 3 then return item.avg or 0
+    elseif colIdx == 4 then return item.fastest or 0
+    elseif colIdx == 5 then return item.perHour or 0
+    else return item.real or 0 end
+  elseif tName == "incomes" then
+    if colIdx == 1 then return item.at or 0
+    elseif colIdx == 2 then return tostring(item.kind or "")
+    elseif colIdx == 3 then return tostring(item.detail or "")
+    else return item.amount or 0 end
+  elseif tName == "expenses" then
+    if colIdx == 1 then return item.at or 0
+    elseif colIdx == 2 then return tostring(item.kind or "")
+    elseif colIdx == 3 then return tostring(item.detail or "")
+    else return math.abs(item.amount or 0) end
+  elseif tName == "trades" then
+    if colIdx == 1 then return item.at or 0
+    elseif colIdx == 2 then return tostring(item.target or "")
+    elseif colIdx == 3 then return (#(item.giveItems or {}) + #(item.takeItems or {}))
+    else return (item.takeMoney or 0) - (item.giveMoney or 0) end
+  elseif tName == "valuables" then
+    if colIdx == 1 then return item.at or 0
+    elseif colIdx == 2 then return tostring(item.name or "")
+    elseif colIdx == 3 then return tostring(DS.ItemName(item.item) or "")
+    elseif colIdx == 4 then return item.n or 1
+    else return item.v or 0 end
+  elseif tName == "auction" then
+    if colIdx == 1 then return tostring(item.name or "")
+    elseif colIdx == 2 then return item.soldCount or 0
+    elseif colIdx == 3 then return item.craftCost or 0
+    elseif colIdx == 4 then return item.soldAmount or 0
+    elseif colIdx == 5 then return item.profit or 0
+    else return item.pendingCost or 0 end
+  elseif tName == "farms" then
+    local tot = (item.coin or 0) + (item.loot or 0)
+    local ph = (item.secs or 0) > 0 and (tot * 3600 / item.secs) or 0
+    if colIdx == 1 then return item.at or 0
+    elseif colIdx == 2 then return tostring(item.name or "")
+    elseif colIdx == 3 then return item.secs or 0
+    elseif colIdx == 4 then return item.coin or 0
+    elseif colIdx == 5 then return tot
+    else return ph end
+  else
+    -- day / week / month
+    if colIdx == 1 then return item.start or 0
+    elseif colIdx == 2 then return item.count or 0
+    elseif colIdx == 3 then return item.secs or 0
+    elseif colIdx == 4 then return item.real or 0
+    elseif colIdx == 5 then return item.perHour or 0
+    else return item.loot or 0 end
+  end
+end
+
+local function ApplyMainListSort(tName, srcList, reverseDefault)
+  local sc = UI.listSort.col
+  if not sc then
+    if not reverseDefault then return srcList end
+    local rev = {}
+    for i = #srcList, 1, -1 do rev[#rev + 1] = srcList[i] end
+    return rev
+  end
+  local copy = {}
+  for i = 1, #srcList do copy[i] = srcList[i] end
+  local asc = UI.listSort.asc
+  table.sort(copy, function(a, b)
+    local va, vb = MainColValue(tName, sc, a), MainColValue(tName, sc, b)
+    if type(va) ~= type(vb) then va, vb = tostring(va), tostring(vb) end
+    if va == vb then return false end
+    if asc then return va < vb else return va > vb end
+  end)
+  return copy
 end
 
 local function ApplyTab()
+  UI.listSort.col, UI.listSort.asc = nil, false
+  if tab == "day" or tab == "week" or tab == "month" then
+    UI.lastPeriodTab = tab
+  end
   local cols = COLS[tab]
   for i = 1, 6 do
     local col = cols[i] -- 这个页签用不到的列（高价值掉落只有 5 列）：清空、缩到看不见
-    local title = col and ((i == 1 and PERIOD_HEAD[tab]) or col.title) or ""
     local head = main.headers[i]
-    ApplyColLayout(head, main.headerBar, col)
-    head:SetText(C.header .. L(title) .. "|r")
+    if main.headerBtns and main.headerBtns[i] then
+      head:ClearAllPoints()
+      head:SetAllPoints(main.headerBtns[i])
+      head:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+    else
+      ApplyColLayout(head, main.headerBar, col)
+    end
     for r = 1, ROWS do
       local cell = rows[r].cells[i]
       ApplyColLayout(cell, rows[r], col)
@@ -1841,8 +1973,18 @@ local function ApplyTab()
       end
     end
   end
+  RefreshMainHeaderLabels()
+  local isPeriod = (tab == "day" or tab == "week" or tab == "month")
   for key, b in pairs(tabButtons) do
     SetTabButton(b, key == tab)
+  end
+  if B.tabPeriod then
+    SetTabButton(B.tabPeriod, isPeriod)
+  end
+  for _, pk in ipairs({ "day", "week", "month" }) do
+    if tabButtons[pk] then
+      tabButtons[pk]:SetShown(isPeriod)
+    end
   end
   page = 1
 end
@@ -1851,10 +1993,13 @@ local function RefreshList()
   local data = DS.data
   local total
   if tab == "history" then
-    total = #data.runs
+    local rawRuns = data.runs or {}
+    total = #rawRuns
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local sorted = UI.listSort.col and ApplyMainListSort("history", rawRuns, false) or nil
     for i = 1, ROWS do
-      local rec = RunAt((page - 1) * ROWS + i)
+      local idx = (page - 1) * ROWS + i
+      local rec = sorted and sorted[idx] or RunAt(idx)
       rows[i].tip = nil
       if rec then
         FillHistory(rows[i], rec)
@@ -1866,7 +2011,7 @@ local function RefreshList()
     -- 这一格只有 230 宽（左边是六个页签）：写全部收入合计
     main.count:SetText(string.format("%d 次  %s", total, Strip(CoinText(t.real))))
   elseif tab == "summary" then
-    local list = DS.Summary()
+    local list = ApplyMainListSort("summary", DS.Summary(), false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
@@ -1881,17 +2026,18 @@ local function RefreshList()
     local t = DS.Totals("all")
     main.count:SetText(string.format("%d 个副本  %s", total, Strip(CoinText(t.real))))
   elseif tab == "incomes" then
-    local list = DS.AllIncomes(allChars, incomeFilter)
-    total = #list
-    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local rawList = DS.AllIncomes(allChars, incomeFilter)
     local sum, maxAmt = 0, 0
-    for _, inc in ipairs(list) do
+    for _, inc in ipairs(rawList) do
       local amt = inc.amount or 0
       sum = sum + amt
       if amt > maxAmt then maxAmt = amt end
     end
+    local list = ApplyMainListSort("incomes", rawList, true)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
-      local item = list[total - ((page - 1) * ROWS + i) + 1] -- 新的排在前面
+      local item = list[(page - 1) * ROWS + i]
       rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
       if item then
         FillIncome(rows[i], item, maxAmt)
@@ -1901,17 +2047,18 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 笔  收入 %s", total, DS.Money(sum, true)))
   elseif tab == "expenses" then
-    local list = DS.AllExpenses(allChars, expenseFilter)
-    total = #list
-    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local rawList = DS.AllExpenses(allChars, expenseFilter)
     local sum, maxAmt = 0, 0
-    for _, ex in ipairs(list) do
+    for _, ex in ipairs(rawList) do
       local amt = ex.amount or 0
       sum = sum + amt
       if amt > maxAmt then maxAmt = amt end
     end
+    local list = ApplyMainListSort("expenses", rawList, true)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
-      local item = list[total - ((page - 1) * ROWS + i) + 1] -- 新的排在前面
+      local item = list[(page - 1) * ROWS + i]
       rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
       if item then
         FillExpense(rows[i], item, maxAmt)
@@ -1921,18 +2068,19 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 笔  花费 %s", total, DS.Money(sum)))
   elseif tab == "trades" then
-    local list = DS.AllTrades(allChars)
-    total = #list
-    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local rawList = DS.AllTrades(allChars)
     local sumNet, maxAmt = 0, 0
-    for _, tr in ipairs(list) do
+    for _, tr in ipairs(rawList) do
       local net = (tr.takeMoney or 0) - (tr.giveMoney or 0)
       sumNet = sumNet + net
       local a = math.abs(net)
       if a > maxAmt then maxAmt = a end
     end
+    local list = ApplyMainListSort("trades", rawList, false)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
-      local item = list[(page - 1) * ROWS + i] -- AllTrades 已按时间倒序排列
+      local item = list[(page - 1) * ROWS + i]
       rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
       if item then
         FillTrade(rows[i], item, maxAmt)
@@ -1942,15 +2090,16 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 笔  净收支 %s", total, Strip(CoinText(sumNet))))
   elseif tab == "valuables" then
-    local list = data.valuables or {}
-    total = #list
-    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local rawList = data.valuables or {}
     local sum = 0
-    for _, v in ipairs(list) do
+    for _, v in ipairs(rawList) do
       sum = sum + (v.v or 0)
     end
+    local list = ApplyMainListSort("valuables", rawList, true)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
-      local item = list[total - ((page - 1) * ROWS + i) + 1] -- 新的排在前面
+      local item = list[(page - 1) * ROWS + i]
       rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
       if item then
         FillValuables(rows[i], item)
@@ -1962,7 +2111,7 @@ local function RefreshList()
   elseif tab == "auction" then
     local sortBy = (DS.db and DS.db.settings and DS.db.settings.auctionSort) or "amount"
     local st = DS.AuctionTradeStats("all", time(), allChars, sortBy)
-    local list = st.byItem or {}
+    local list = ApplyMainListSort("auction", st.byItem or {}, false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     local maxProfit = 0
@@ -1981,17 +2130,18 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%s %s  待售 %d件", st.craftProfit >= 0 and "盈" or "亏", DS.Money(math.abs(st.craftProfit)), st.pendingCount))
   elseif tab == "farms" then
-    local list = (DS.data and DS.data.farms) or {}
-    total = #list
-    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local rawList = (DS.data and DS.data.farms) or {}
     local sumVal, maxVal = 0, 0
-    for _, f in ipairs(list) do
+    for _, f in ipairs(rawList) do
       local v = (f.coin or 0) + (f.loot or 0)
       sumVal = sumVal + v
       if v > maxVal then maxVal = v end
     end
+    local list = ApplyMainListSort("farms", rawList, true)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
-      local item = list[total - ((page - 1) * ROWS + i) + 1]
+      local item = list[(page - 1) * ROWS + i]
       rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
       if item then
         FillFarm(rows[i], item, maxVal)
@@ -2001,15 +2151,16 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 次  合计 %s", total, DS.Money(sumVal)))
   else
-    local list = DS.Periods(tab, time(), allChars)
-    total = #list
-    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local rawList = DS.Periods(tab, time(), allChars)
     local sumReal, maxReal = 0, 0
-    for _, r in ipairs(list) do
+    for _, r in ipairs(rawList) do
       local real = r.real or 0
       sumReal = sumReal + real
       if real > maxReal then maxReal = real end
     end
+    local list = ApplyMainListSort(tab, rawList, false)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
       local item = list[(page - 1) * ROWS + i]
       rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
@@ -2260,6 +2411,9 @@ local function RefreshSettingsUI()
   c.announce:SetText("打完聊天栏播报：" .. (s.announce ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
   c.epic:SetText("紫装默认高价值：" .. (s.epicValuable ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
   c.autoScope:SetText("进出本自动切换：" .. (s.autoSwitchScope and (C.green .. "开|r") or (C.grey .. "关|r")))
+  if c.tsHelper then
+    c.tsHelper:SetText("专业侧边助手：" .. (s.tradeSkillHelper ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
+  end
   local vg = tonumber(s.valuableGold) or 50
   for _, g in ipairs({ 30, 50, 100, 200 }) do
     local b = c["val" .. g]
@@ -2297,9 +2451,117 @@ local function ModalPanel(name, width, height, title, posKey)
   return f
 end
 
+-- 绑定鼠标滚轮上下翻页（delta > 0 上一页，delta < 0 下一页）
+local function BindWheelPaging(frame, onStep)
+  if not frame or not frame.EnableMouseWheel then return end
+  frame:EnableMouseWheel(true)
+  frame:SetScript("OnMouseWheel", DS.Try("滚轮翻页", function(_, delta)
+    if (tonumber(delta) or 0) > 0 then
+      onStep(-1)
+    elseif (tonumber(delta) or 0) < 0 then
+      onStep(1)
+    end
+  end))
+end
+
+-- 打开任一二级分析弹窗时自动隐藏其他同类弹窗，避免屏幕叠窗
+local function CloseOtherSubModals(keepKey)
+  if keepKey ~= "unsold" and unsoldFrame and unsoldFrame:IsShown() then unsoldFrame:Hide() end
+  if keepKey ~= "bank" and bankFrame and bankFrame:IsShown() then bankFrame:Hide() end
+  if keepKey ~= "craft" and UI.craftFrame and UI.craftFrame:IsShown() then UI.craftFrame:Hide() end
+  if keepKey ~= "gph" and UI.gphFrame and UI.gphFrame:IsShown() then UI.gphFrame:Hide() end
+end
+
+-- 在三大分析弹窗（资产 / 配方 / 效率）标题栏右侧挂载一键互切标签
+local function AttachModalNav(frame, activeKey)
+  local items = {
+    { key = "bank", label = "资产监控", fn = function() UI.ShowBank() end },
+    { key = "craft", label = "配方利润", fn = function() UI.ShowCraftProfit() end },
+    { key = "gph", label = "效率排行", fn = function() UI.ShowGphRanking() end },
+  }
+  for idx, it in ipairs(items) do
+    local isCur = (it.key == activeKey)
+    local txt = isCur and (C.gold .. it.label .. "|r") or it.label
+    local b = Button(frame, txt, 68, 22, function()
+      if not isCur then it.fn() end
+    end)
+    local rightOff = -48 - (#items - idx) * 72
+    b:SetPoint("TOPRIGHT", frame, "TOPRIGHT", rightOff, -10)
+    if isCur then
+      SetTabButton(b, true)
+    end
+  end
+end
+
+-- 轻量实时搜索框（带占位符提示与右侧清空按钮，完全兼容离线沙盒与正式客户端）
+local function CreateSearchBox(parent, x, y, width, placeholder, onChange)
+  local box = CreateFrame("EditBox", nil, parent)
+  box:SetSize(width, 22)
+  box:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
+  ShadeInset(box, 1, 0.04, 0.05, 0.08, 0.92)
+  ThinBorder(box, C.border[1], C.border[2], C.border[3], 0.55)
+  if box.SetAutoFocus then box:SetAutoFocus(false) end
+  if box.SetMaxLetters then box:SetMaxLetters(40) end
+  if box.SetTextInsets then box:SetTextInsets(8, 22, 0, 0) end
+  if box.SetFontObject and _G.GameFontHighlightSmall then
+    pcall(box.SetFontObject, box, _G.GameFontHighlightSmall)
+  elseif box.SetFont then
+    pcall(box.SetFont, box, STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "")
+  end
+  local ph = AddText(box, C.dim .. (placeholder or "搜索物品...") .. "|r", 8, 2, width - 28, 18, FS_SMALL)
+  local clr = Button(box, "×", 18, 18, function()
+    box:SetText("")
+    if box.ClearFocus then box:ClearFocus() end
+    ph:Show()
+    if onChange then onChange("") end
+  end)
+  clr:SetPoint("RIGHT", box, "RIGHT", -2, 0)
+  clr:Hide()
+  local function syncText()
+    local val = DS.Trim(box:GetText() or "")
+    ph:SetShown(val == "")
+    clr:SetShown(val ~= "")
+    if onChange then onChange(val) end
+  end
+  box:SetScript("OnTextChanged", DS.Try("搜索输入", function()
+    syncText()
+  end))
+  box:SetScript("OnEscapePressed", function(self)
+    if self.ClearFocus then self:ClearFocus() end
+  end)
+  box:SetScript("OnEnterPressed", function(self)
+    if self.ClearFocus then self:ClearFocus() end
+  end)
+  box.SetQuery = function(_, q)
+    box:SetText(q or "")
+    syncText()
+  end
+  return box
+end
+
+-- 二级弹窗可点击排序表头
+local function MakeSortHeader(parent, title, x, y, w, right, onClick)
+  local b = CreateFrame("Button", nil, parent)
+  b:SetSize(w, 20)
+  b:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
+  local fs = Text(b, FS_SMALL, right and "RIGHT" or "LEFT")
+  fs:SetAllPoints(b)
+  b.baseTitle = title
+  b.fs = fs
+  b.UpdateArrow = function(self, active, asc)
+    local arr = active and (asc and "↑" or "↓") or ""
+    self.fs:SetText(C.header .. L(self.baseTitle) .. arr .. "|r")
+  end
+  b:UpdateArrow(false, false)
+  b:SetScript("OnClick", DS.Try("表头排序", function()
+    if onClick then onClick() end
+  end))
+  return b
+end
+
 function UI.ShowSettings()
   if not settingsFrame then
-    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", 460, 466, C.gold .. "CH 收支账本 · 设置|r", "settingsPos")
+    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", 460, 498, C.gold .. "CH 收支账本 · 设置|r", "settingsPos")
 
     local c = {}
     settingsFrame.ctrls = c
@@ -2368,35 +2630,43 @@ function UI.ShowSettings()
     end)
     AttachTip(c.autoScope, { C.gold .. "自动切换统计周期|r", "开启后：进入副本自动切换为「本次」，离开副本自动切换为「今日」" })
 
-    AddText(settingsFrame, C.grey .. "高价值掉落阈值：|r", 18, 282, 140, 20, FS_SMALL)
+    PutBtn("tsHelper", "", 18, 276, 206, function()
+      DS.db.settings.tradeSkillHelper = DS.db.settings.tradeSkillHelper == false and true or false
+      if DS.db.settings.tradeSkillHelper == false and UI.HideTradeSkillHelper then
+        UI.HideTradeSkillHelper()
+      end
+    end)
+    AttachTip(c.tsHelper, { C.gold .. "专业技能侧边利润小助手|r", "开启后：打开裁缝/炼金/锻造等专业窗口时，自动在右侧展示当前最高利 Top 5 配方" })
+
+    AddText(settingsFrame, C.grey .. "高价值掉落阈值：|r", 18, 314, 140, 20, FS_SMALL)
     for i, g in ipairs({ 30, 50, 100, 200 }) do
-      PutBtn("val" .. g, "", 162 + (i - 1) * 70, 278, 64, function()
+      PutBtn("val" .. g, "", 162 + (i - 1) * 70, 310, 64, function()
         DS.db.settings.valuableGold = g
       end)
     end
 
-    Rule(settingsFrame, 18, 314, 424, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(settingsFrame, C.gold .. "面板外观与位置|r", 18, 324, 420, 20, FS_SMALL)
-    PutBtn("hudMode", "", 18, 348, 136, function()
+    Rule(settingsFrame, 18, 346, 424, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(settingsFrame, C.gold .. "面板外观与位置|r", 18, 356, 420, 20, FS_SMALL)
+    PutBtn("hudMode", "", 18, 380, 136, function()
       DS.Slash("hud")
     end)
-    PutBtn("hudLock", "", 160, 348, 142, function()
+    PutBtn("hudLock", "", 160, 380, 142, function()
       DS.db.settings.hudLocked = not DS.db.settings.hudLocked
     end)
-    PutBtn("resetPos", "重置面板位置", 308, 348, 134, function()
+    PutBtn("resetPos", "重置面板位置", 308, 380, 134, function()
       UI.ResetPos()
     end)
 
-    Rule(settingsFrame, 18, 384, 424, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(settingsFrame, C.grey .. "存档瘦身：压缩 90 天前零散明细（保留高价值）|r", 18, 394, 300, 20, FS_SMALL)
-    PutBtn("archive", "归档清理", 326, 390, 116, function()
+    Rule(settingsFrame, 18, 416, 424, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(settingsFrame, C.grey .. "存档瘦身：压缩 90 天前零散明细（保留高价值）|r", 18, 426, 300, 20, FS_SMALL)
+    PutBtn("archive", "归档清理", 326, 422, 116, function()
       DS.Slash("archive 90")
     end)
     AttachTip(c.archive, { C.gold .. "历史明细归档与存档瘦身|r", "将超过 90 天的零散拾取、副本和普通流水压缩为按天统计", "保留全部高价值物品记录，且按天/周/月/合计数据不丢失" })
 
-    Rule(settingsFrame, 18, 422, 424, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(settingsFrame, C.grey .. "危险操作：清空当前角色全部历史与台账|r", 18, 432, 300, 20, FS_SMALL)
-    PutBtn("clear", C.red .. "清空历史|r", 326, 428, 116, function()
+    Rule(settingsFrame, 18, 454, 424, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(settingsFrame, C.grey .. "危险操作：清空当前角色全部历史与台账|r", 18, 464, 300, 20, FS_SMALL)
+    PutBtn("clear", C.red .. "清空历史|r", 326, 460, 116, function()
       if clearArmed > 0 and time() - clearArmed < 6 then
         clearArmed = 0
         DS.Slash("reset 确认")
@@ -2607,14 +2877,19 @@ function UI.ShowUnsold()
       end
     end)
     unsoldFrame.clearIgnore:SetPoint("BOTTOMRIGHT", unsoldFrame, "BOTTOMRIGHT", -18, 14)
+    BindWheelPaging(unsoldFrame, function(step)
+      unsoldPage = math.max(1, unsoldPage + step)
+      RefreshUnsoldUI()
+    end)
   end
+  CloseOtherSubModals("unsold")
   RefreshUnsoldUI()
   unsoldFrame:Show()
   return unsoldFrame
 end
 
 -- 银行/邮箱高价值物品物价波动与材料总价值监控弹窗
-local bankState = { page = 1, filter = "all" }
+local bankState = { page = 1, filter = "all", query = "", sortCol = nil, sortAsc = false }
 local BANK_ROWS = 10
 local BANK_FILTERS = { "all", "alert", "mat" }
 local BANK_FILTER_LABEL = { all = "全部", alert = "仅波动", mat = "仅材料" }
@@ -2643,12 +2918,38 @@ RefreshBankUI = function()
   bankFrame.summary2:SetText(L(string.format(
     "监控阈值：>= %d金  波动 >= ±%d%%   上次扫描：%s%s", minG, pctT, updatedText, ahWarn)))
 
+  local qLower = (bankState.query and bankState.query ~= "") and bankState.query:lower() or nil
   local list = {}
   for _, it in ipairs(bs.items or {}) do
     if bankState.filter == "all"
       or (bankState.filter == "alert" and it.isAlert)
       or (bankState.filter == "mat" and it.isMat) then
-      list[#list + 1] = it
+      if not qLower then
+        list[#list + 1] = it
+      else
+        local nm = (tostring(DS.ItemName(it.id) or "") .. " " .. tostring(it.name or "")):lower()
+        if nm:find(qLower, 1, true) then
+          list[#list + 1] = it
+        end
+      end
+    end
+  end
+  if bankState.sortCol then
+    local sc, asc = bankState.sortCol, bankState.sortAsc
+    table.sort(list, function(a, b)
+      local va, vb
+      if sc == 1 then va, vb = tostring(DS.ItemName(a.id) or ""), tostring(DS.ItemName(b.id) or "")
+      elseif sc == 2 then va, vb = (a.bankCount or 0) + (a.mailCount or 0), (b.bankCount or 0) + (b.mailCount or 0)
+      elseif sc == 3 then va, vb = a.unitPrice or 0, b.unitPrice or 0
+      elseif sc == 4 then va, vb = a.diff or 0, b.diff or 0
+      else va, vb = a.totalPrice or 0, b.totalPrice or 0 end
+      if va == vb then return false end
+      if asc then return va < vb else return va > vb end
+    end)
+  end
+  if bankFrame.sortHeaders then
+    for idx, hb in ipairs(bankFrame.sortHeaders) do
+      hb:UpdateArrow(bankState.sortCol == idx, bankState.sortAsc)
     end
   end
   local pages = math.max(1, math.ceil(#list / BANK_ROWS))
@@ -2717,10 +3018,20 @@ end
 function UI.ShowBank()
   DS.priceCache = {}
   if not bankFrame then
-    bankFrame = ModalPanel("CHGoldStatsBankFrame", 780, 496, C.gold .. "CH 收支账本 · 银行/邮箱资产与物价监控|r", "bankPos")
+    bankFrame = ModalPanel("CHGoldStatsBankFrame", 780, 496, C.gold .. "CH 收支账本 · 银行/邮箱资产监控|r", "bankPos")
+    AttachModalNav(bankFrame, "bank")
+    BindWheelPaging(bankFrame, function(step)
+      bankState.page = math.max(1, bankState.page + step)
+      RefreshBankUI()
+    end)
     bankFrame.summary1 = AddText(bankFrame, "", 18, 46, 744, 18, FS_SMALL)
     bankFrame.summary3 = AddText(bankFrame, "", 18, 66, 744, 18, FS_SMALL)
-    bankFrame.summary2 = AddText(bankFrame, "", 18, 90, 490, 18, FS_SMALL)
+    bankFrame.summary2 = AddText(bankFrame, "", 18, 90, 356, 18, FS_SMALL)
+    bankFrame.searchBox = CreateSearchBox(bankFrame, 378, 86, 152, "搜索物品...", function(q)
+      bankState.query = q
+      bankState.page = 1
+      RefreshBankUI()
+    end)
     bankFrame.minGoldBtn = Button(bankFrame, "阈值：5金", 92, 22, function()
       local s = DS.db and DS.db.settings
       if s then
@@ -2744,11 +3055,23 @@ function UI.ShowBank()
     end)
     bankFrame.filterBtn:SetPoint("TOPRIGHT", bankFrame, "TOPRIGHT", -16, -86)
     Rule(bankFrame, 18, 114, 744, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(bankFrame, C.header .. "物品|r", 18, 120, 212, 18, FS_SMALL)
-    AddText(bankFrame, C.header .. "库存(银/邮)|r", 234, 120, 82, 18, FS_SMALL, "RIGHT")
-    AddText(bankFrame, C.header .. "当前单价|r", 320, 120, 160, 18, FS_SMALL, "RIGHT")
-    AddText(bankFrame, C.header .. "增减/波动|r", 484, 120, 118, 18, FS_SMALL, "RIGHT")
-    AddText(bankFrame, C.header .. "总值|r", 606, 120, 96, 18, FS_SMALL, "RIGHT")
+    local function toggleBankSort(col)
+      if bankState.sortCol == col then
+        bankState.sortAsc = not bankState.sortAsc
+      else
+        bankState.sortCol = col
+        bankState.sortAsc = false
+      end
+      bankState.page = 1
+      RefreshBankUI()
+    end
+    bankFrame.sortHeaders = {
+      MakeSortHeader(bankFrame, "物品", 18, 120, 212, false, function() toggleBankSort(1) end),
+      MakeSortHeader(bankFrame, "库存(银/邮)", 234, 120, 82, true, function() toggleBankSort(2) end),
+      MakeSortHeader(bankFrame, "当前单价", 320, 120, 160, true, function() toggleBankSort(3) end),
+      MakeSortHeader(bankFrame, "增减/波动", 484, 120, 118, true, function() toggleBankSort(4) end),
+      MakeSortHeader(bankFrame, "总值", 606, 120, 96, true, function() toggleBankSort(5) end),
+    }
     bankFrame.rows = {}
     for i = 1, BANK_ROWS do
       local y = 142 + (i - 1) * 28
@@ -2789,6 +3112,7 @@ function UI.ShowBank()
     end)
     bankFrame.resetAll:SetPoint("BOTTOMRIGHT", bankFrame, "BOTTOMRIGHT", -18, 14)
   end
+  CloseOtherSubModals("bank")
   RefreshBankUI()
   bankFrame:Show()
   return bankFrame
@@ -2799,9 +3123,22 @@ function UI.ShowCraftProfit()
   local f = UI.craftFrame
   if not f then
     f = ModalPanel("CHGoldStatsCraftProfitFrame", 700, 446, C.gold .. "CH 收支账本 · 配方制造实时利润榜|r", "craftProfitPos")
+    AttachModalNav(f, "craft")
     f.page = 1
     f.onlyProfit = true
-    f.summary = AddText(f, "", 18, 48, 450, 20, FS_SMALL)
+    f.query = ""
+    f.sortCol = nil
+    f.sortAsc = false
+    BindWheelPaging(f, function(step)
+      f.page = math.max(1, f.page + step)
+      f.Refresh()
+    end)
+    f.summary = AddText(f, "", 18, 48, 360, 20, FS_SMALL)
+    f.searchBox = CreateSearchBox(f, 396, 47, 176, "搜索配方...", function(q)
+      f.query = q
+      f.page = 1
+      f.Refresh()
+    end)
     f.toggleProfit = Button(f, "仅看盈利", 92, 24, function()
       f.onlyProfit = not f.onlyProfit
       f.page = 1
@@ -2810,11 +3147,23 @@ function UI.ShowCraftProfit()
     f.toggleProfit:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
     Rule(f, 18, 76, 664, C.border[1], C.border[2], C.border[3], 0.35)
 
-    AddText(f, C.header .. "配方成品|r", 22, 82, 200, 18, FS_SMALL)
-    AddText(f, C.header .. "材料成本|r", 226, 82, 108, 18, FS_SMALL, "RIGHT")
-    AddText(f, C.header .. "AH最新价|r", 340, 82, 108, 18, FS_SMALL, "RIGHT")
-    AddText(f, C.header .. "扣5%净利|r", 454, 82, 114, 18, FS_SMALL, "RIGHT")
-    AddText(f, C.header .. "利润率|r", 574, 82, 98, 18, FS_SMALL, "RIGHT")
+    local function toggleCraftSort(col)
+      if f.sortCol == col then
+        f.sortAsc = not f.sortAsc
+      else
+        f.sortCol = col
+        f.sortAsc = false
+      end
+      f.page = 1
+      f.Refresh()
+    end
+    f.sortHeaders = {
+      MakeSortHeader(f, "配方成品", 22, 82, 200, false, function() toggleCraftSort(1) end),
+      MakeSortHeader(f, "材料成本", 226, 82, 108, true, function() toggleCraftSort(2) end),
+      MakeSortHeader(f, "AH最新价", 340, 82, 108, true, function() toggleCraftSort(3) end),
+      MakeSortHeader(f, "扣5%净利", 454, 82, 114, true, function() toggleCraftSort(4) end),
+      MakeSortHeader(f, "利润率", 574, 82, 98, true, function() toggleCraftSort(5) end),
+    }
     Rule(f, 18, 102, 664, C.border[1], C.border[2], C.border[3], 0.25)
 
     f.rows = {}
@@ -2874,7 +3223,35 @@ function UI.ShowCraftProfit()
       for _, it in ipairs(allList) do
         if it.profit > 0 then profCnt = profCnt + 1 end
       end
-      local list = f.onlyProfit and DS.CraftProfitRanking(true) or allList
+      local rawList = f.onlyProfit and DS.CraftProfitRanking(true) or allList
+      local qLower = (f.query and f.query ~= "") and f.query:lower() or nil
+      local list = {}
+      for _, it in ipairs(rawList) do
+        if not qLower then
+          list[#list + 1] = it
+        else
+          local nm = (tostring(DS.ItemName(it.itemID) or "") .. " " .. tostring(it.name or "")):lower()
+          if nm:find(qLower, 1, true) then
+            list[#list + 1] = it
+          end
+        end
+      end
+      if f.sortCol then
+        local sc, asc = f.sortCol, f.sortAsc
+        table.sort(list, function(a, b)
+          local va, vb
+          if sc == 1 then va, vb = tostring(a.name or ""), tostring(b.name or "")
+          elseif sc == 2 then va, vb = a.cost or 0, b.cost or 0
+          elseif sc == 3 then va, vb = a.sellPrice or 0, b.sellPrice or 0
+          elseif sc == 4 then va, vb = a.profit or 0, b.profit or 0
+          else va, vb = a.margin or 0, b.margin or 0 end
+          if va == vb then return false end
+          if asc then return va < vb else return va > vb end
+        end)
+      end
+      for idx, hb in ipairs(f.sortHeaders or {}) do
+        hb:UpdateArrow(f.sortCol == idx, f.sortAsc)
+      end
       local pages = math.max(1, math.ceil(#list / CRAFT_ROWS))
       if f.page > pages then f.page = pages end
       f.toggleProfit:SetText(f.onlyProfit and "仅看盈利" or "全部配方")
@@ -2889,7 +3266,11 @@ function UI.ShowCraftProfit()
         local it = list[startIdx + i]
         if it then
           row.item = it
-          SetText(row.name, DS.ItemName(it.itemID) or it.name or "")
+          local dispName = DS.ItemName(it.itemID)
+          if (not dispName or dispName:find("^物品") or dispName:find("^Item")) and it.name and it.name ~= "" then
+            dispName = it.name
+          end
+          SetText(row.name, dispName or it.name or "")
           row.cost:SetText(DS.Money(it.cost))
           row.sell:SetText(C.gold .. DS.Money(it.sellPrice) .. "|r")
           local pc = it.profit >= 0 and C.green or C.red
@@ -2914,6 +3295,7 @@ function UI.ShowCraftProfit()
     end
     UI.craftFrame = f
   end
+  CloseOtherSubModals("craft")
   f.Refresh()
   f:Show()
   return f
@@ -2924,8 +3306,15 @@ function UI.ShowGphRanking()
   local f = UI.gphFrame
   if not f then
     f = ModalPanel("CHGoldStatsGphFrame", 720, 446, C.gold .. "CH 收支账本 · 副本与野外 GPH 效率对比榜|r", "gphRankPos")
+    AttachModalNav(f, "gph")
     f.page = 1
     f.allScope = false
+    f.sortCol = nil
+    f.sortAsc = false
+    BindWheelPaging(f, function(step)
+      f.page = math.max(1, f.page + step)
+      f.Refresh()
+    end)
     f.summary = AddText(f, "", 18, 48, 460, 20, FS_SMALL)
     f.scopeBtn = Button(f, "当前角色", 96, 24, function()
       f.allScope = not f.allScope
@@ -2935,12 +3324,24 @@ function UI.ShowGphRanking()
     f.scopeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
     Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
 
-    AddText(f, C.header .. "类型|r", 22, 82, 48, 18, FS_SMALL)
-    AddText(f, C.header .. "副本 / 野外地图|r", 74, 82, 186, 18, FS_SMALL)
-    AddText(f, C.header .. "次数|r", 264, 82, 48, 18, FS_SMALL, "RIGHT")
-    AddText(f, C.header .. "总用时|r", 318, 82, 90, 18, FS_SMALL, "RIGHT")
-    AddText(f, C.header .. "保底每小时|r", 414, 82, 128, 18, FS_SMALL, "RIGHT")
-    AddText(f, C.header .. "预估每小时(含掉落)|r", 548, 82, 148, 18, FS_SMALL, "RIGHT")
+    local function toggleGphSort(col)
+      if f.sortCol == col then
+        f.sortAsc = not f.sortAsc
+      else
+        f.sortCol = col
+        f.sortAsc = false
+      end
+      f.page = 1
+      f.Refresh()
+    end
+    f.sortHeaders = {
+      MakeSortHeader(f, "类型", 22, 82, 48, false, function() toggleGphSort(1) end),
+      MakeSortHeader(f, "副本 / 野外地图", 74, 82, 186, false, function() toggleGphSort(2) end),
+      MakeSortHeader(f, "次数", 264, 82, 48, true, function() toggleGphSort(3) end),
+      MakeSortHeader(f, "总用时", 318, 82, 90, true, function() toggleGphSort(4) end),
+      MakeSortHeader(f, "保底每小时", 414, 82, 128, true, function() toggleGphSort(5) end),
+      MakeSortHeader(f, "预估每小时(含掉落)", 548, 82, 148, true, function() toggleGphSort(6) end),
+    }
     Rule(f, 18, 102, 684, C.border[1], C.border[2], C.border[3], 0.25)
 
     f.rows = {}
@@ -2997,10 +3398,27 @@ function UI.ShowGphRanking()
     f.Refresh = function()
       if not DS.GphRanking then return end
       local list = DS.GphRanking(f.allScope)
+      local best = list[1]
+      if f.sortCol then
+        local sc, asc = f.sortCol, f.sortAsc
+        table.sort(list, function(a, b)
+          local va, vb
+          if sc == 1 then va, vb = tostring(a.kindLabel or ""), tostring(b.kindLabel or "")
+          elseif sc == 2 then va, vb = tostring(a.name or ""), tostring(b.name or "")
+          elseif sc == 3 then va, vb = a.count or 0, b.count or 0
+          elseif sc == 4 then va, vb = a.secs or 0, b.secs or 0
+          elseif sc == 5 then va, vb = a.gph or 0, b.gph or 0
+          else va, vb = a.estGph or 0, b.estGph or 0 end
+          if va == vb then return false end
+          if asc then return va < vb else return va > vb end
+        end)
+      end
+      for idx, hb in ipairs(f.sortHeaders or {}) do
+        hb:UpdateArrow(f.sortCol == idx, f.sortAsc)
+      end
       local pages = math.max(1, math.ceil(#list / GPH_ROWS))
       if f.page > pages then f.page = pages end
       f.scopeBtn:SetText(f.allScope and "全部角色" or "当前角色")
-      local best = list[1]
       if best then
         f.summary:SetText(string.format("共 %d 条刷金路线  最高效率：%s%s (%s/小时)|r", #list, C.green, best.name, DS.Gold(best.estGph)))
       else
@@ -3037,9 +3455,105 @@ function UI.ShowGphRanking()
     end
     UI.gphFrame = f
   end
+  CloseOtherSubModals("gph")
   f.Refresh()
   f:Show()
   return f
+end
+
+-- 打开专业技能窗口时的轻量侧边小助手（自动附着展示当前最高利 Top 5 配方，关闭专业窗口自动隐藏）
+function UI.ShowTradeSkillHelper()
+  local f = UI.tsHelperFrame
+  if not f then
+    f = Panel("CHGoldStatsTradeHelper", UIParent, 244, 212)
+    f:SetFrameStrata("DIALOG")
+    ShadeInset(f, 2, 0.05, 0.06, 0.09, 0.96)
+    MakeDraggable(f, "tsHelperPos")
+    AddText(f, C.gold .. "CH账本 · 高利配方 Top 5|r", 10, 8, 198, 18, FS_SMALL)
+    local close = Button(f, "X", 22, 18, function()
+      f:Hide()
+    end)
+    close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, -7)
+    Rule(f, 8, 30, 228, C.accent[1], C.accent[2], C.accent[3], 0.35)
+    f.rows = {}
+    for i = 1, 5 do
+      local row = CreateFrame("Button", nil, f)
+      row:SetSize(228, 26)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -(34 + (i - 1) * 28))
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.name = AddText(row, "", 4, 3, 134, 20, FS_SMALL)
+      row.profit = AddText(row, "", 140, 3, 84, 20, FS_SMALL, "RIGHT")
+      row:SetScript("OnClick", DS.Try("打开利润榜", function()
+        UI.ShowCraftProfit()
+      end))
+      AttachTip(row, function()
+        local it = row.item
+        if not it then return nil end
+        local lines = {
+          C.gold .. (DS.ItemName(it.itemID) or it.name or "") .. "|r",
+          string.format("材料成本：%s   AH一口价：%s", DS.Money(it.cost), DS.Money(it.sellPrice)),
+          string.format("扣5%%手续净利：%s%s (%.1f%%)|r", C.green, DS.Money(it.profit, true), it.margin or 0),
+          C.dim .. "点击查看完整配方制造利润榜|r",
+        }
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无盈利配方（请扫描拍卖行）|r", 10, 96, 224, 20, FS_SMALL, "CENTER")
+    local moreBtn = Button(f, "查看完整利润榜", 136, 22, function()
+      UI.ShowCraftProfit()
+    end)
+    moreBtn:SetPoint("BOTTOM", f, "BOTTOM", 0, 8)
+    f.Refresh = function()
+      local anchor = (_G.ProfessionsFrame and _G.ProfessionsFrame:IsShown() and _G.ProfessionsFrame)
+        or (_G.TradeSkillFrame and _G.TradeSkillFrame:IsShown() and _G.TradeSkillFrame)
+      if not (DS.db and DS.db.settings and DS.db.settings.tsHelperPos) then
+        f:ClearAllPoints()
+        if anchor then
+          f:SetPoint("TOPLEFT", anchor, "TOPRIGHT", 6, -12)
+        else
+          f:SetPoint("RIGHT", UIParent, "RIGHT", -24, 60)
+        end
+      end
+      local list = DS.CraftProfitRanking and DS.CraftProfitRanking(true) or {}
+      for i = 1, 5 do
+        local row = f.rows[i]
+        local it = list[i]
+        if it then
+          row.item = it
+          SetText(row.name, string.format("%d. %s", i, DS.ItemName(it.itemID) or it.name or ""))
+          row.profit:SetText(C.green .. DS.Money(it.profit, true) .. "|r")
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+    end
+    UI.tsHelperFrame = f
+  end
+  f.Refresh()
+  f:Show()
+  return f
+end
+
+function UI.UpdateTradeSkillHelper(autoShow)
+  if DS.db and DS.db.settings and DS.db.settings.tradeSkillHelper == false then
+    if UI.tsHelperFrame then UI.tsHelperFrame:Hide() end
+    return
+  end
+  if autoShow then
+    UI.ShowTradeSkillHelper()
+  elseif UI.tsHelperFrame and UI.tsHelperFrame:IsShown() and UI.tsHelperFrame.Refresh then
+    UI.tsHelperFrame.Refresh()
+  end
+end
+
+function UI.HideTradeSkillHelper()
+  if UI.tsHelperFrame then
+    UI.tsHelperFrame:Hide()
+  end
 end
 
 local function BankHoverLines()
@@ -3228,7 +3742,7 @@ local function BuildMain()
     line:SetScript("OnLeave", DS.Try("提示", HideTip))
     main.lock[i] = line
   end
-  main.blocked = AddText(main, "", 28, Y.BLOCKED, MAIN_W - 280, 20, FS_SMALL)
+  main.blocked = AddText(main, "", 28, Y.BLOCKED, 498, 20, FS_SMALL)
 
   -- 右侧净值趋势卡片（x=672..890, y=166..344，完全利用爆本计时右侧空白区）
   do
@@ -3356,30 +3870,75 @@ local function BuildMain()
     return b
   end
   B.tabHistory = AddTab("history", "历史记录", 68, 20)
-  B.tabSummary = AddTab("summary", "按副本", 54, 91)
-  AddTab("day", "按天", 40, 148)
-  AddTab("week", "按周", 40, 191)
-  AddTab("month", "按月", 40, 234)
-  AddTab("incomes", "收入明细", 68, 277)
-  AddTab("expenses", "花费明细", 68, 348)
-  AddTab("trades", "玩家交易", 68, 419)
-  AddTab("valuables", "高价值掉落", 82, 490)
-  AddTab("auction", "拍卖行买卖", 82, 575)
-  AddTab("farms", "野外Farm", 72, 660)
+  B.tabSummary = AddTab("summary", "按副本", 54, 92)
+  B.tabPeriod = Button(main, "周期统计", 68, Y.H_TAB, function()
+    local target = UI.lastPeriodTab or "day"
+    if tab ~= target then
+      tab = target
+      ApplyTab()
+      UI.RefreshMain()
+    end
+  end)
+  B.tabPeriod:SetPoint("TOPLEFT", main, "TOPLEFT", 150, -Y.TAB)
+  do
+    local bar = B.tabPeriod:CreateTexture(nil, "OVERLAY")
+    bar:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.95)
+    bar:SetPoint("BOTTOMLEFT", B.tabPeriod, "BOTTOMLEFT", 4, 1)
+    bar:SetPoint("BOTTOMRIGHT", B.tabPeriod, "BOTTOMRIGHT", -4, 1)
+    bar:SetHeight(2)
+    bar:Hide()
+    B.tabPeriod.accentBar = bar
+  end
+  -- 周期统计子切换胶囊（位于爆本区与页签栏之间的右侧净空区 x=534..662, y=330，仅在选中周期统计时显示）
+  local function AddPeriodSub(key, text, x)
+    local b = Button(main, text, 40, 22, function()
+      if tab ~= key then
+        tab = key
+        ApplyTab()
+        UI.RefreshMain()
+      end
+    end)
+    b:ClearAllPoints()
+    b:SetPoint("TOPLEFT", main, "TOPLEFT", x, -Y.BLOCKED)
+    b:Hide()
+    tabButtons[key] = b
+    return b
+  end
+  AddPeriodSub("day", "按天", 534)
+  AddPeriodSub("week", "按周", 578)
+  AddPeriodSub("month", "按月", 622)
+
+  AddTab("incomes", "收入明细", 68, 222)
+  AddTab("expenses", "花费明细", 68, 294)
+  AddTab("trades", "玩家交易", 68, 366)
+  AddTab("valuables", "高价值掉落", 82, 438)
+  AddTab("auction", "拍卖行买卖", 82, 524)
+  AddTab("farms", "野外Farm", 72, 610)
   main.count = AddText(main, "", 738, Y.TAB + 6, MAIN_W - 758, 20, FS_SMALL, "RIGHT")
 
-  -- 列表的表头和行。列表从窗口左边 20 的地方开始
+  -- 列表的表头和行（表头支持左键点击排序）。主窗口支持鼠标滚轮上下翻页
+  BindWheelPaging(main, function(step)
+    page = math.max(1, page + step)
+    UI.RefreshMain()
+  end)
   local list = CreateFrame("Frame", nil, main)
   main.headerBar = list
+  main.headerBtns = {}
   list:SetSize(MAIN_W - 40, ROW_H)
   list:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -Y.LIST_HEAD)
   for i = 1, 6 do
     local cols = COLS.history
-    local fs = Text(list, FS_SMALL, cols[i].right and "RIGHT" or "LEFT")
-    fs:SetPoint("LEFT", list, "LEFT", cols[i].x, 0)
-    fs:SetWidth(cols[i].w)
-    fs:SetHeight(ROW_H)
+    local hb = CreateFrame("Button", nil, list)
+    hb:SetPoint("LEFT", list, "LEFT", cols[i].x, 0)
+    hb:SetSize(cols[i].w, ROW_H)
+    local colIndex = i
+    hb:SetScript("OnClick", DS.Try("点击表头排序", function()
+      UI.SortByColumn(colIndex)
+    end))
+    local fs = Text(hb, FS_SMALL, cols[i].right and "RIGHT" or "LEFT")
+    fs:SetAllPoints(hb)
     fs:SetText(C.header .. cols[i].title .. "|r")
+    main.headerBtns[i] = hb
     main.headers[i] = fs
   end
   Rule(main, 20, Y.LIST_HEAD + ROW_H - 2, MAIN_W - 40)
@@ -3613,27 +4172,64 @@ end
 -- 鼠标指向游戏内任意物品时，实时在提示框底部显示银行库存与估价波动
 local tooltipHooked = false
 local function AppendBankTooltipLine(tooltip, itemID)
-  if not tooltip or not itemID or not DS.ready or not DS.StorageItemCounts then
+  if not tooltip or not itemID or not DS.ready then
     return
   end
-  local bankCnt, mailCnt = DS.StorageItemCounts(itemID, allChars)
-  if bankCnt <= 0 and mailCnt <= 0 then
-    return
+  local curPrice = (DS.CurrentAssetPrice and DS.CurrentAssetPrice(itemID)) or (DS.ItemPrice and DS.ItemPrice(itemID)) or nil
+
+  -- 1. 银行 / 邮箱实时库存
+  if DS.StorageItemCounts then
+    local bankCnt, mailCnt = DS.StorageItemCounts(itemID, allChars)
+    if bankCnt > 0 or mailCnt > 0 then
+      local parts = {}
+      if bankCnt > 0 then parts[#parts + 1] = string.format("银行 ×%d", bankCnt) end
+      if mailCnt > 0 then parts[#parts + 1] = string.format("邮箱 ×%d", mailCnt) end
+      local cntText = table.concat(parts, "  ")
+      local totalCnt = bankCnt + mailCnt
+      local msg
+      if curPrice and curPrice > 0 then
+        msg = string.format("%s%s|r（单价 %s，总值 %s）", C.gold, cntText, DS.Money(curPrice), DS.Money(curPrice * totalCnt))
+      else
+        msg = string.format("%s%s|r", C.gold, cntText)
+      end
+      tooltip:AddDoubleLine(L("CH账本 库存："), L(msg), 0.55, 0.72, 0.90, 0.95, 0.95, 0.95)
+    end
   end
-  local parts = {}
-  if bankCnt > 0 then parts[#parts + 1] = string.format("银行 ×%d", bankCnt) end
-  if mailCnt > 0 then parts[#parts + 1] = string.format("邮箱 ×%d", mailCnt) end
-  local cntText = table.concat(parts, "  ")
-  local totalCnt = bankCnt + mailCnt
-  local p = DS.CurrentAssetPrice and DS.CurrentAssetPrice(itemID) or (DS.ItemPrice and DS.ItemPrice(itemID)) or nil
-  local msg
-  if p and p > 0 then
-    msg = string.format("%s%s|r（单价 %s，总值 %s）", C.gold, cntText, DS.Money(p), DS.Money(p * totalCnt))
-  else
-    msg = string.format("%s%s|r", C.gold, cntText)
+
+  -- 2. 配方制造成本 & 扣 5% 手续费 AH 预估净利（在裁缝/专业/拍卖行鼠标指向即看）
+  if DS.LiveCraftCost then
+    local craftCost = DS.LiveCraftCost(itemID, nil)
+    if craftCost and craftCost > 0 then
+      if curPrice and curPrice > 0 then
+        local netSell = math.floor(curPrice * 0.95 + 0.5)
+        local profit = netSell - craftCost
+        local pct = profit * 100 / craftCost
+        local col = profit >= 0 and C.green or C.red
+        local msg = string.format("成本 %s%s|r  AH净利 %s%s (%+.0f%%)|r", C.gold, DS.Money(craftCost), col, DS.Money(profit, true), pct)
+        tooltip:AddDoubleLine(L("CH账本 制造："), L(msg), 0.55, 0.72, 0.90, 0.95, 0.95, 0.95)
+      else
+        tooltip:AddDoubleLine(L("CH账本 制造："), L("成本 ") .. C.gold .. DS.Money(craftCost) .. "|r", 0.55, 0.72, 0.90, 0.95, 0.95, 0.95)
+      end
+    end
   end
-  tooltip:AddDoubleLine(L("CH账本 库存："), msg, 0.55, 0.72, 0.90, 0.95, 0.95, 0.95)
+
+  -- 3. 历史拍卖行买入加权均价 & 浮动盈亏
+  if DS.AvgBuyCost then
+    local avgBuy = DS.AvgBuyCost(itemID)
+    if avgBuy and avgBuy > 0 then
+      if curPrice and curPrice > 0 then
+        local diff = curPrice - avgBuy
+        local col = diff >= 0 and C.green or C.red
+        local msg = string.format("买入 %s%s|r  现价 %s (%s%s|r)", C.gold, DS.Money(avgBuy), DS.Money(curPrice), col, DS.Money(diff, true))
+        tooltip:AddDoubleLine(L("CH账本 均价："), L(msg), 0.55, 0.72, 0.90, 0.95, 0.95, 0.95)
+      else
+        tooltip:AddDoubleLine(L("CH账本 均价："), L("买入 ") .. C.gold .. DS.Money(avgBuy) .. "|r", 0.55, 0.72, 0.90, 0.95, 0.95, 0.95)
+      end
+    end
+  end
 end
+
+UI.AppendItemTooltip = AppendBankTooltipLine
 
 if not tooltipHooked then
   tooltipHooked = true
