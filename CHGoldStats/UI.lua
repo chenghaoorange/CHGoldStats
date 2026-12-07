@@ -3195,11 +3195,18 @@ function UI.ShowCraftProfit()
         if not it then return nil end
         local lines = {
           C.gold .. (DS.ItemName(it.itemID) or it.name or "配方") .. "|r",
+          it.prof and (C.grey .. "所属专业：" .. it.prof .. "|r") or nil,
           string.format("材料总成本：%s%s|r", C.gold, DS.Money(it.cost)),
           string.format("AH最新一口价：%s%s|r (%s)", C.gold, DS.Money(it.sellPrice), it.sellSrc or "拍卖行"),
           string.format("扣5%%手续费实收：%s%s|r", C.green, DS.Money(it.netSell)),
           string.format("单件预估净利：%s%s|r (%.1f%%)", it.profit >= 0 and C.green or C.red, DS.Money(it.profit, true), it.margin or 0),
         }
+        -- 压缩 nil 占位
+        local cleanLines = {}
+        for _, ln in ipairs(lines) do
+          if ln then cleanLines[#cleanLines + 1] = ln end
+        end
+        lines = cleanLines
         if type(it.mats) == "table" and #it.mats > 0 then
           lines[#lines + 1] = C.dim .. "所需材料成本明细：|r"
           for _, m in ipairs(it.mats) do
@@ -3479,10 +3486,10 @@ function UI.ShowTradeSkillHelper()
     f:SetFrameStrata("DIALOG")
     ShadeInset(f, 2, 0.05, 0.06, 0.09, 0.96)
     MakeDraggable(f, "tsHelperPos")
-    f.onlyKnown = true
-    AddText(f, C.gold .. "CH账本 · 高利配方 Top 5|r", 10, 8, 174, 18, FS_SMALL)
-    f.knownBtn = Button(f, "仅已会", 64, 18, function()
-      f.onlyKnown = not f.onlyKnown
+    f.filterMode = "active"
+    f.titleText = AddText(f, C.gold .. "CH账本 · 高利配方 Top 5|r", 10, 8, 168, 18, FS_SMALL)
+    f.knownBtn = Button(f, "当前专业", 68, 18, function()
+      f.filterMode = (f.filterMode == "active") and "known" or (f.filterMode == "known" and "all" or "active")
       f.Refresh()
     end)
     f.knownBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -32, -7)
@@ -3523,6 +3530,7 @@ function UI.ShowTradeSkillHelper()
     f.Refresh = function()
       local anchor = (_G.ProfessionsFrame and _G.ProfessionsFrame:IsShown() and _G.ProfessionsFrame)
         or (_G.TradeSkillFrame and _G.TradeSkillFrame:IsShown() and _G.TradeSkillFrame)
+        or (_G.CraftFrame and _G.CraftFrame:IsShown() and _G.CraftFrame)
       if not (DS.db and DS.db.settings and DS.db.settings.tsHelperPos) then
         f:ClearAllPoints()
         if anchor then
@@ -3531,10 +3539,15 @@ function UI.ShowTradeSkillHelper()
           f:SetPoint("RIGHT", UIParent, "RIGHT", -24, 60)
         end
       end
-      if f.knownBtn then
-        f.knownBtn:SetText(f.onlyKnown and "仅已会" or "全部")
+      if f.titleText then
+        local prof = DS.activeTradeProf
+        f.titleText:SetText(C.gold .. (prof and ("CH账本 · " .. prof .. " Top 5") or "CH账本 · 高利配方 Top 5") .. "|r")
       end
-      local list = DS.CraftProfitRanking and DS.CraftProfitRanking(true, f.onlyKnown) or {}
+      if f.knownBtn then
+        local label = f.filterMode == "active" and "当前专业" or (f.filterMode == "known" and "全部已会" or "全部")
+        f.knownBtn:SetText(label)
+      end
+      local list = DS.CraftProfitRanking and DS.CraftProfitRanking(true, f.filterMode == "all" and false or f.filterMode) or {}
       for i = 1, 5 do
         local row = f.rows[i]
         local it = list[i]

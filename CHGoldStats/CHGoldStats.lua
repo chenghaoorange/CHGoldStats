@@ -1350,18 +1350,20 @@ local function StripBrackets(s)
 end
 
 -- 持久化配方制造成本（跨角色共享，供批量制造/小号代卖/历史补全使用）
-function DS.SaveCraftRecipeCost(itemID, itemName, unitCost, mats)
+function DS.SaveCraftRecipeCost(itemID, itemName, unitCost, mats, profName)
   if not DS.db then return end
   local u = math.floor((tonumber(unitCost) or 0) + 0.5)
   if u <= 0 then return end
   DS.db.craftCosts = DS.db.craftCosts or {}
   local id = tonumber(itemID)
   local clean = StripBrackets(itemName)
+  local prev = (id and DS.db.craftCosts["id:" .. id]) or (clean and clean ~= "" and DS.db.craftCosts["name:" .. clean]) or nil
   local entry = {
     itemID = id,
     name = clean,
     cost = u,
-    mats = type(mats) == "table" and mats or nil,
+    mats = type(mats) == "table" and mats or (type(prev) == "table" and prev.mats or nil),
+    prof = (Text(profName) and profName ~= "" and profName) or (type(prev) == "table" and prev.prof or nil),
     at = time(),
   }
   if id then
@@ -2145,13 +2147,19 @@ end
       local outName = type(GetTradeSkillInfo) == "function" and GetTradeSkillInfo(index) or nil
       local made = 1
       if type(GetTradeSkillNumMade) == "function" then
-        local m1 = GetTradeSkillNumMade(index)
-        made = math.max(1, tonumber(m1) or 1)
+        local m1, m2 = GetTradeSkillNumMade(index)
+        local lo = math.max(1, tonumber(m1) or 1)
+        local hi = tonumber(m2)
+        made = (hi and hi > lo) and ((lo + hi) / 2) or lo
       end
       local mats = {}
       local nReag = type(GetTradeSkillNumReagents) == "function" and (tonumber(GetTradeSkillNumReagents(index)) or 0) or 0
       for r = 1, nReag do
-        local rName, _, rCount = type(GetTradeSkillReagentInfo) == "function" and GetTradeSkillReagentInfo(index, r) or nil
+        local rName, rCount
+        if type(GetTradeSkillReagentInfo) == "function" then
+          local n1, _, c3 = GetTradeSkillReagentInfo(index, r)
+          rName, rCount = n1, c3
+        end
         local rLink = type(GetTradeSkillReagentItemLink) == "function" and GetTradeSkillReagentItemLink(index, r) or nil
         local rID = Text(rLink) and tonumber(rLink:match("|Hitem:(%-?%d+)")) or nil
         if (rID or Text(rName)) and (tonumber(rCount) or 0) > 0 then
@@ -2179,6 +2187,30 @@ end
         end
       end
       DS.NoteCraftAttempt(outID, schem.name or (outID and DS.ItemName(outID)), made, mats, repeatCount)
+    end)
+  end
+  if type(DoCraft) == "function" then
+    pcall(hooksecurefunc, "DoCraft", function(index, repeatCount)
+      if not DS.Usable(index) then return end
+      local link = type(GetCraftItemLink) == "function" and GetCraftItemLink(index) or nil
+      local outID = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+      if not outID then return end
+      local outName = type(GetCraftInfo) == "function" and GetCraftInfo(index) or nil
+      local mats = {}
+      local nReag = type(GetCraftNumReagents) == "function" and (tonumber(GetCraftNumReagents(index)) or 0) or 0
+      for r = 1, nReag do
+        local rName, rCount
+        if type(GetCraftReagentInfo) == "function" then
+          local n1, _, c3 = GetCraftReagentInfo(index, r)
+          rName, rCount = n1, c3
+        end
+        local rLink = type(GetCraftReagentItemLink) == "function" and GetCraftReagentItemLink(index, r) or nil
+        local rID = Text(rLink) and tonumber(rLink:match("|Hitem:(%-?%d+)")) or nil
+        if (rID or Text(rName)) and (tonumber(rCount) or 0) > 0 then
+          mats[#mats + 1] = { id = rID, name = Text(rLink) and rLink or rName, count = tonumber(rCount) }
+        end
+      end
+      DS.NoteCraftAttempt(outID, Text(link) and link or outName, 1, mats, repeatCount)
     end)
   end
 end
@@ -2242,11 +2274,24 @@ function DS.IsKnownRecipe(itemID, itemName)
   return false
 end
 
--- 打开专业窗口时自动扫描所有已学配方材料成本，保存到 DS.db.craftCosts 并回填历史卖出成本
+-- 打开专业窗口时自动扫描所有已学配方材料成本（兼容裁缝/炼金/锻造/工程/制皮/烹饪等），保存到 DS.db.craftCosts
 function DS.ScanTradeSkillCosts()
   if not DS.ready or not DS.db then return 0 end
   local scanned = 0
+  local active = {}
+  local profName = nil
+  local function addActive(outID, name)
+    local clean = StripBrackets(name)
+    if outID then active["id:" .. outID] = true end
+    if clean and clean ~= "" then active["name:" .. clean] = true end
+  end
   if type(GetNumTradeSkills) == "function" and type(GetTradeSkillInfo) == "function" then
+    if type(GetTradeSkillLine) == "function" then
+      local okP, pName = pcall(GetTradeSkillLine)
+      if okP and Text(pName) and pName ~= "" and pName ~= "UNKNOWN" then
+        profName = pName
+      end
+    end
     local n = tonumber(GetNumTradeSkills()) or 0
     for i = 1, n do
       local skillName, skillType = GetTradeSkillInfo(i)
@@ -2254,15 +2299,22 @@ function DS.ScanTradeSkillCosts()
         local link = type(GetTradeSkillItemLink) == "function" and GetTradeSkillItemLink(i) or nil
         local outID = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
         DS.MarkKnownRecipe(outID, Text(link) and link or skillName)
+        addActive(outID, Text(link) and link or skillName)
         local made = 1
         if type(GetTradeSkillNumMade) == "function" then
-          local m1 = GetTradeSkillNumMade(i)
-          made = math.max(1, tonumber(m1) or 1)
+          local m1, m2 = GetTradeSkillNumMade(i)
+          local lo = math.max(1, tonumber(m1) or 1)
+          local hi = tonumber(m2)
+          made = (hi and hi > lo) and ((lo + hi) / 2) or lo
         end
         local mats, total = {}, 0
         local nReag = type(GetTradeSkillNumReagents) == "function" and (tonumber(GetTradeSkillNumReagents(i)) or 0) or 0
         for r = 1, nReag do
-          local rName, _, rCount = type(GetTradeSkillReagentInfo) == "function" and GetTradeSkillReagentInfo(i, r) or nil
+          local rName, rCount
+          if type(GetTradeSkillReagentInfo) == "function" then
+            local n1, _, c3 = GetTradeSkillReagentInfo(i, r)
+            rName, rCount = n1, c3
+          end
           local rLink = type(GetTradeSkillReagentItemLink) == "function" and GetTradeSkillReagentItemLink(i, r) or nil
           local rID = Text(rLink) and tonumber(rLink:match("|Hitem:(%-?%d+)")) or nil
           local rc = tonumber(rCount) or 0
@@ -2275,12 +2327,18 @@ function DS.ScanTradeSkillCosts()
         end
         local unitCost = math.floor(total / made + 0.5)
         if unitCost > 0 and (outID or Text(skillName)) then
-          DS.SaveCraftRecipeCost(outID, Text(link) and link or skillName, unitCost, mats)
+          DS.SaveCraftRecipeCost(outID, Text(link) and link or skillName, unitCost, mats, profName)
           scanned = scanned + 1
         end
       end
     end
   elseif type(C_TradeSkillUI) == "table" and type(C_TradeSkillUI.GetAllRecipeIDs) == "function" and type(C_TradeSkillUI.GetRecipeSchematic) == "function" then
+    if type(C_TradeSkillUI.GetBaseProfessionInfo) == "function" then
+      local okP, pInfo = pcall(C_TradeSkillUI.GetBaseProfessionInfo)
+      if okP and type(pInfo) == "table" and Text(pInfo.professionName) and pInfo.professionName ~= "" then
+        profName = pInfo.professionName
+      end
+    end
     local okIds, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
     if okIds and type(ids) == "table" then
       for _, recipeID in ipairs(ids) do
@@ -2296,8 +2354,11 @@ function DS.ScanTradeSkillCosts()
           local outID = tonumber(schem.outputItemID)
           if isLearned then
             DS.MarkKnownRecipe(outID, schem.name or DS.ItemName(outID))
+            addActive(outID, schem.name or DS.ItemName(outID))
           end
-          local made = math.max(1, tonumber(schem.quantityMin) or 1)
+          local lo = math.max(1, tonumber(schem.quantityMin) or 1)
+          local hi = tonumber(schem.quantityMax)
+          local made = (hi and hi > lo) and ((lo + hi) / 2) or lo
           local mats, total = {}, 0
           for _, slot in ipairs(schem.reagentSlotSchematics or {}) do
             if slot.required ~= false and type(slot.reagents) == "table" and slot.reagents[1] then
@@ -2312,12 +2373,74 @@ function DS.ScanTradeSkillCosts()
           end
           local unitCost = math.floor(total / made + 0.5)
           if unitCost > 0 then
-            DS.SaveCraftRecipeCost(outID, schem.name or DS.ItemName(outID), unitCost, mats)
+            DS.SaveCraftRecipeCost(outID, schem.name or DS.ItemName(outID), unitCost, mats, profName)
             scanned = scanned + 1
           end
         end
       end
     end
+  end
+  if next(active) ~= nil then
+    DS.activeTradeRecipes = active
+    DS.activeTradeProf = profName
+  end
+  if scanned > 0 then
+    DS.BackfillCraftCosts()
+    DS.Refresh()
+  end
+  return scanned
+end
+
+-- 经典/永久服附魔(CraftFrame)窗口扫描（如魔棒、巫师之油等可交易制成品）
+function DS.ScanCraftCosts()
+  if not DS.ready or not DS.db or type(GetNumCrafts) ~= "function" or type(GetCraftInfo) ~= "function" then
+    return 0
+  end
+  local scanned, active = 0, {}
+  local profName = "附魔"
+  if type(GetCraftDisplaySkillLine) == "function" then
+    local okP, pName = pcall(GetCraftDisplaySkillLine)
+    if okP and Text(pName) and pName ~= "" then profName = pName end
+  end
+  local n = tonumber(GetNumCrafts()) or 0
+  for i = 1, n do
+    local craftName, _, craftType = GetCraftInfo(i)
+    if craftName and craftType ~= "header" then
+      local link = type(GetCraftItemLink) == "function" and GetCraftItemLink(i) or nil
+      local outID = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+      if outID then
+        DS.MarkKnownRecipe(outID, link or craftName)
+        active["id:" .. outID] = true
+        local clean = StripBrackets(link or craftName)
+        if clean and clean ~= "" then active["name:" .. clean] = true end
+        local mats, total = {}, 0
+        local nReag = type(GetCraftNumReagents) == "function" and (tonumber(GetCraftNumReagents(i)) or 0) or 0
+        for r = 1, nReag do
+          local rName, rCount
+          if type(GetCraftReagentInfo) == "function" then
+            local n1, _, c3 = GetCraftReagentInfo(i, r)
+            rName, rCount = n1, c3
+          end
+          local rLink = type(GetCraftReagentItemLink) == "function" and GetCraftReagentItemLink(i, r) or nil
+          local rID = Text(rLink) and tonumber(rLink:match("|Hitem:(%-?%d+)")) or nil
+          local rc = tonumber(rCount) or 0
+          if (rID or Text(rName)) and rc > 0 then
+            local unit, src = rID and DS.MaterialUnitCost(rID) or 0, nil
+            if rID then unit, src = DS.MaterialUnitCost(rID) end
+            total = total + unit * rc
+            mats[#mats + 1] = { id = rID, name = Text(rLink) and rLink or rName, count = rc, unit = unit, src = src }
+          end
+        end
+        if total > 0 then
+          DS.SaveCraftRecipeCost(outID, link or craftName, math.floor(total + 0.5), mats, profName)
+          scanned = scanned + 1
+        end
+      end
+    end
+  end
+  if next(active) ~= nil then
+    DS.activeTradeRecipes = active
+    DS.activeTradeProf = profName
   end
   if scanned > 0 then
     DS.BackfillCraftCosts()
@@ -2819,16 +2942,21 @@ function DS.AuctionTradeStats(which, now, allChars, sortBy)
 end
 
 -- 配方制造实时利润榜：结合缓存配方材料成本（优先最新平均买入价/市价）与 AH 最新一口价，扣除 5% 手续费计算净利
-function DS.CraftProfitRanking(onlyProfitable, onlyKnown)
+-- knownMode: nil/false=全部, true/"known"=本角色已会, "active"=仅当前打开的专业窗口配方
+function DS.CraftProfitRanking(onlyProfitable, knownMode)
   local cc = DS.db and DS.db.craftCosts
   if type(cc) ~= "table" then return {} end
+  local useActive = (knownMode == "active") and type(DS.activeTradeRecipes) == "table" and next(DS.activeTradeRecipes) ~= nil
+  local useKnown = (knownMode == true or knownMode == "known" or (knownMode == "active" and not useActive))
   local seen, out = {}, {}
   for _, entry in pairs(cc) do
     if type(entry) == "table" and entry.itemID and not seen[entry.itemID] then
       seen[entry.itemID] = true
       local id = tonumber(entry.itemID)
+      local clean = StripBrackets(entry.name)
       local known = DS.IsKnownRecipe(id, entry.name)
-      if not onlyKnown or known then
+      local isActive = useActive and (DS.activeTradeRecipes["id:" .. id] or (clean and DS.activeTradeRecipes["name:" .. clean]))
+      if (not useActive or isActive) and (not useKnown or known) then
       local cost = tonumber(entry.cost) or 0
       local liveMats = {}
       if type(entry.mats) == "table" and #entry.mats > 0 then
@@ -2868,6 +2996,7 @@ function DS.CraftProfitRanking(onlyProfitable, onlyKnown)
           out[#out + 1] = {
             itemID = id,
             name = entry.name or DS.ItemName(id),
+            prof = entry.prof,
             known = known,
             cost = cost,
             sellPrice = sellPrice,
@@ -6108,6 +6237,7 @@ for _, name in ipairs({
   "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
   "AUCTION_HOUSE_SHOW", "AUCTION_ITEM_LIST_UPDATE", "COMMODITY_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
   "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_CLOSE",
+  "CRAFT_SHOW", "CRAFT_UPDATE", "CRAFT_CLOSE",
   "PLAYER_LOGOUT",
 }) do
   pcall(events.RegisterEvent, events, name)
@@ -6192,7 +6322,14 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     if DS.UI and DS.UI.UpdateTradeSkillHelper then
       DS.UI.UpdateTradeSkillHelper(event == "TRADE_SKILL_SHOW")
     end
-  elseif event == "TRADE_SKILL_CLOSE" then
+  elseif event == "CRAFT_SHOW" or event == "CRAFT_UPDATE" then
+    local n = DS.ScanCraftCosts()
+    if DS.UI and DS.UI.UpdateTradeSkillHelper and (event == "CRAFT_SHOW" and n > 0) then
+      DS.UI.UpdateTradeSkillHelper(true)
+    end
+  elseif event == "TRADE_SKILL_CLOSE" or event == "CRAFT_CLOSE" then
+    DS.activeTradeRecipes = nil
+    DS.activeTradeProf = nil
     if DS.UI and DS.UI.HideTradeSkillHelper then
       DS.UI.HideTradeSkillHelper()
     end
