@@ -1166,6 +1166,16 @@ function DS.CheckZone()
     else
       Leave(run, now)
     end
+  elseif DS.data.farm then
+    local farm = DS.data.farm
+    local curZone = ZoneText(GetRealZoneText)
+    if curZone ~= "" and farm.name and farm.name ~= "野外区域" then
+      if curZone ~= farm.name then
+        farm.zoneLeftAt = farm.zoneLeftAt or now
+      else
+        farm.zoneLeftAt = nil
+      end
+    end
   end
   DS.Refresh()
 end
@@ -2401,9 +2411,10 @@ function DS.AllIncomes(allChars, kindFilter)
 end
 
 -- 统一统计指定时段的「拍卖行买卖」收入、买料花费、制造成本、赚取差价与待售库存规划
-function DS.AuctionTradeStats(which, now, allChars)
+function DS.AuctionTradeStats(which, now, allChars, sortBy)
   which = which or "all"
   now = now or time()
+  sortBy = sortBy or (DS.db and DS.db.settings and DS.db.settings.auctionSort) or "amount"
   local dayKey = DS.PeriodKey(now, "day")
   local weekKey = DS.PeriodKey(now, "week")
   local monthKey = DS.PeriodKey(now, "month")
@@ -2425,6 +2436,7 @@ function DS.AuctionTradeStats(which, now, allChars)
       row = {
         name = clean, itemID = itemID, soldCount = 0, soldAmount = 0,
         craftCost = 0, profit = 0, craftedCount = 0, pendingCount = 0, pendingCost = 0,
+        lastAt = 0,
       }
       byKey[clean] = row
       byItem[#byItem + 1] = row
@@ -2443,6 +2455,9 @@ function DS.AuctionTradeStats(which, now, allChars)
       local row = getRow(rawName, inc.itemID)
       row.soldCount = row.soldCount + q
       row.soldAmount = row.soldAmount + amt
+      if (tonumber(inc.at) or 0) > (row.lastAt or 0) then
+        row.lastAt = tonumber(inc.at) or 0
+      end
       if inc.crafted or inc.resale then
         local c = tonumber(inc.cost) or 0
         local p = tonumber(inc.profit) or (amt - c)
@@ -2470,6 +2485,9 @@ function DS.AuctionTradeStats(which, now, allChars)
       local row = getRow(q.name, q.itemID)
       row.pendingCount = row.pendingCount + 1
       row.pendingCost = row.pendingCost + (tonumber(q.cost) or 0)
+      if (tonumber(q.at) or 0) > (row.lastAt or 0) then
+        row.lastAt = tonumber(q.at) or 0
+      end
     end
     for _, lot in ipairs((charData and charData.buyQueue) or {}) do
       local lq = tonumber(lot.qty) or 0
@@ -2480,6 +2498,9 @@ function DS.AuctionTradeStats(which, now, allChars)
         local row = getRow(lot.name, lot.itemID)
         row.pendingCount = row.pendingCount + lq
         row.pendingCost = row.pendingCost + lc
+        if (tonumber(lot.at) or 0) > (row.lastAt or 0) then
+          row.lastAt = tonumber(lot.at) or 0
+        end
       end
     end
   end
@@ -2492,6 +2513,12 @@ function DS.AuctionTradeStats(which, now, allChars)
   end
 
   table.sort(byItem, function(a, b)
+    if sortBy == "time" then
+      if (a.lastAt or 0) ~= (b.lastAt or 0) then
+        return (a.lastAt or 0) > (b.lastAt or 0)
+      end
+      return (a.soldAmount + a.pendingCost) > (b.soldAmount + b.pendingCost)
+    end
     if a.profit ~= b.profit then return a.profit > b.profit end
     if a.soldAmount ~= b.soldAmount then return a.soldAmount > b.soldAmount end
     return a.pendingCost > b.pendingCost
@@ -5418,8 +5445,17 @@ function DS.Tick()
   end
   local farm = DS.data and DS.data.farm
   if farm then
+    local curZone = ZoneText(GetRealZoneText)
+    if curZone ~= "" and farm.name and farm.name ~= "野外区域" then
+      if curZone ~= farm.name then
+        farm.zoneLeftAt = farm.zoneLeftAt or now
+      else
+        farm.zoneLeftAt = nil
+      end
+    end
     local idleLimit = math.max(30, tonumber(DS.db and DS.db.settings and DS.db.settings.farmIdle) or 300)
-    if now - (farm.lastLootAt or farm.startedAt or now) >= idleLimit then
+    if (farm.zoneLeftAt and (now - farm.zoneLeftAt >= 10))
+      or (now - (farm.lastLootAt or farm.startedAt or now) >= idleLimit) then
       DS.FinishFarm(false)
     else
       farm.secs = math.max(0, now - (farm.startedAt or now))

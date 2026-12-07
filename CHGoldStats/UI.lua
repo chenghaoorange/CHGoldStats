@@ -1954,7 +1954,8 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 件  参考 %s", total, Strip(CoinText(sum))))
   elseif tab == "auction" then
-    local st = DS.AuctionTradeStats("all", time(), allChars)
+    local sortBy = (DS.db and DS.db.settings and DS.db.settings.auctionSort) or "amount"
+    local st = DS.AuctionTradeStats("all", time(), allChars, sortBy)
     local list = st.byItem or {}
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
@@ -2472,6 +2473,10 @@ function UI.RefreshMain()
     elseif tab == "incomes" then
       local label = incomeFilter == "all" and "全部" or (DS.INCOME_LABEL[incomeFilter] or incomeFilter)
       B.filter:SetText("筛选：" .. label)
+      B.filter:Show()
+    elseif tab == "auction" then
+      local sortBy = (DS.db and DS.db.settings and DS.db.settings.auctionSort) or "amount"
+      B.filter:SetText(sortBy == "time" and "排序：时间" or "排序：总金额")
       B.filter:Show()
     else
       B.filter:Hide()
@@ -3203,6 +3208,10 @@ local function BuildMain()
         end
       end
       incomeFilter = INCOME_FILTERS[nextIdx]
+    elseif tab == "auction" then
+      if DS.db and DS.db.settings then
+        DS.db.settings.auctionSort = (DS.db.settings.auctionSort == "time") and "amount" or "time"
+      end
     else
       local nextIdx = 1
       for i, k in ipairs(EXPENSE_FILTERS) do
@@ -3217,7 +3226,7 @@ local function BuildMain()
     UI.RefreshMain()
   end)
   B.filter:SetPoint("TOPLEFT", main, "TOPLEFT", 454, -Y.BOTTOM)
-  AttachTip(B.filter, { C.gold .. "按类别筛选明细|r", "在收入明细或花费明细页签下点击切换类别" })
+  AttachTip(B.filter, { C.gold .. "筛选 / 排序明细|r", "在收入/花费页签下切换类别；在拍卖行页签下切换按总金额或时间（最新在前）排序" })
   B.filter:Hide()
 
   B.charScope = Button(main, "当前角色", 88, 30, function()
