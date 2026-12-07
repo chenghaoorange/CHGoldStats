@@ -2429,16 +2429,19 @@ function DS.AuctionTradeStats(which, now, allChars, sortBy)
 
   local soldTotal, buyTotal, craftSoldCost, craftProfit, craftSoldCount = 0, 0, 0, 0, 0
   local byKey, byItem = {}, {}
-  local function getRow(name, itemID)
+  local isTimeMode = (sortBy == "time")
+  local function getRow(name, itemID, at)
     local clean = StripBrackets(name) or (itemID and ("物品#" .. itemID)) or "其他拍品"
-    local row = byKey[clean]
+    local dayBucket = isTimeMode and DS.PeriodKey(tonumber(at) or now, "day") or nil
+    local key = dayBucket and (dayBucket .. "|" .. clean) or clean
+    local row = byKey[key]
     if not row then
       row = {
         name = clean, itemID = itemID, soldCount = 0, soldAmount = 0,
         craftCost = 0, profit = 0, craftedCount = 0, pendingCount = 0, pendingCost = 0,
-        lastAt = 0,
+        lastAt = 0, dayKey = dayBucket,
       }
-      byKey[clean] = row
+      byKey[key] = row
       byItem[#byItem + 1] = row
     elseif not row.itemID and itemID then
       row.itemID = itemID
@@ -2452,7 +2455,7 @@ function DS.AuctionTradeStats(which, now, allChars, sortBy)
       soldTotal = soldTotal + amt
       local q = math.max(1, tonumber(inc.qty) or 1)
       local rawName = inc.itemName or inc.detail:match("^拍卖行售出%s+(.-)%s*[×x]%d+$") or inc.detail:match("^拍卖行售出%s+(.+)$") or inc.detail
-      local row = getRow(rawName, inc.itemID)
+      local row = getRow(rawName, inc.itemID, inc.at)
       row.soldCount = row.soldCount + q
       row.soldAmount = row.soldAmount + amt
       if (tonumber(inc.at) or 0) > (row.lastAt or 0) then
@@ -2478,28 +2481,68 @@ function DS.AuctionTradeStats(which, now, allChars, sortBy)
   end
 
   local pendingCount, pendingCost = 0, 0
+  local hasLiveBag = (type(C_Container) == "table" and type(C_Container.GetContainerNumSlots) == "function"
+    and (tonumber(C_Container.GetContainerNumSlots(0)) or 0) > 0)
+    or (type(GetContainerNumSlots) == "function" and (tonumber(GetContainerNumSlots(0)) or 0) > 0)
+  local liveBagCounts = hasLiveBag and ScanBagItemCounts() or nil
   local function scanPending(charData)
-    for _, q in ipairs((charData and charData.craftQueue) or {}) do
-      pendingCount = pendingCount + 1
-      pendingCost = pendingCost + (tonumber(q.cost) or 0)
-      local row = getRow(q.name, q.itemID)
-      row.pendingCount = row.pendingCount + 1
-      row.pendingCost = row.pendingCost + (tonumber(q.cost) or 0)
-      if (tonumber(q.at) or 0) > (row.lastAt or 0) then
-        row.lastAt = tonumber(q.at) or 0
+    if type(charData) ~= "table" then return end
+    local isCurrent = (charData == DS.data)
+    local hasBankSnap = type(charData.bank) == "table" and charData.bank.updatedAt ~= nil
+    local checkOwned = (isCurrent and (hasLiveBag or hasBankSnap)) or (not isCurrent and hasBankSnap)
+    local ownedLeft = nil
+    if checkOwned then
+      ownedLeft = {}
+      if isCurrent and liveBagCounts then
+        for id, cnt in pairs(liveBagCounts) do
+          ownedLeft[tonumber(id) or id] = (ownedLeft[tonumber(id) or id] or 0) + (tonumber(cnt) or 0)
+        end
+      end
+      if type(charData.bank) == "table" and type(charData.bank.items) == "table" then
+        for id, cnt in pairs(charData.bank.items) do
+          local numId = tonumber(id) or id
+          ownedLeft[numId] = (ownedLeft[numId] or 0) + (tonumber(cnt) or 0)
+        end
       end
     end
-    for _, lot in ipairs((charData and charData.buyQueue) or {}) do
+    local function takeOwned(itemID, wantQty)
+      if not ownedLeft then return wantQty end
+      local id = tonumber(itemID)
+      if not id then return wantQty end
+      local left = ownedLeft[id] or 0
+      if left <= 0 then return 0 end
+      local take = math.min(wantQty, left)
+      ownedLeft[id] = left - take
+      return take
+    end
+
+    for _, q in ipairs(charData.craftQueue or {}) do
+      local take = takeOwned(q.itemID, 1)
+      if take > 0 then
+        pendingCount = pendingCount + 1
+        pendingCost = pendingCost + (tonumber(q.cost) or 0)
+        local row = getRow(q.name, q.itemID, q.at)
+        row.pendingCount = row.pendingCount + 1
+        row.pendingCost = row.pendingCost + (tonumber(q.cost) or 0)
+        if (tonumber(q.at) or 0) > (row.lastAt or 0) then
+          row.lastAt = tonumber(q.at) or 0
+        end
+      end
+    end
+    for _, lot in ipairs(charData.buyQueue or {}) do
       local lq = tonumber(lot.qty) or 0
       if lq > 0 then
-        local lc = (tonumber(lot.unit) or 0) * lq
-        pendingCount = pendingCount + lq
-        pendingCost = pendingCost + lc
-        local row = getRow(lot.name, lot.itemID)
-        row.pendingCount = row.pendingCount + lq
-        row.pendingCost = row.pendingCost + lc
-        if (tonumber(lot.at) or 0) > (row.lastAt or 0) then
-          row.lastAt = tonumber(lot.at) or 0
+        local take = takeOwned(lot.itemID, lq)
+        if take > 0 then
+          local lc = (tonumber(lot.unit) or 0) * take
+          pendingCount = pendingCount + take
+          pendingCost = pendingCost + lc
+          local row = getRow(lot.name, lot.itemID, lot.at)
+          row.pendingCount = row.pendingCount + take
+          row.pendingCost = row.pendingCost + lc
+          if (tonumber(lot.at) or 0) > (row.lastAt or 0) then
+            row.lastAt = tonumber(lot.at) or 0
+          end
         end
       end
     end

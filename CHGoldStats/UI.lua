@@ -1728,6 +1728,9 @@ end
 
 local function AuctionItemTip(item)
   local lines = { C.gold .. (item.name or "拍卖行物品") .. "|r" }
+  if (item.lastAt or 0) > 0 then
+    lines[#lines + 1] = C.dim .. "最近时间：" .. date("%Y-%m-%d %H:%M", item.lastAt) .. "|r"
+  end
   if item.soldCount > 0 then
     lines[#lines + 1] = string.format("已卖出：%d 件   拍卖实收：%s", item.soldCount, DS.Money(item.soldAmount, true))
     if item.craftedCount > 0 then
@@ -1749,6 +1752,9 @@ end
 
 local function FillAuctionItem(row, item, maxProfit)
   local disp = item.itemID and DS.ItemName(item.itemID) or (item.name or "")
+  if item.dayKey and (item.lastAt or 0) > 0 then
+    disp = C.dim .. date("%m-%d", item.lastAt) .. "|r " .. disp
+  end
   row.cells[1]:SetText(disp)
   row.cells[2]:SetText(item.soldCount > 0 and (item.soldCount .. " 件") or "-")
   SetText(row.cells[3], item.craftCost > 0 and DS.Money(item.craftCost) or (C.dim .. "-|r"))
