@@ -2461,12 +2461,18 @@ function UI.RefreshMain()
   if B.bank and DS.BankSummary then
     local bs = DS.BankSummary(allChars)
     if (bs.alertCount or 0) > 0 then
-      B.bank:SetText(string.format("银行资产 · %s%d波动|r", C.red, bs.alertCount))
+      B.bank:SetText(string.format("资产 · %s%d波动|r", C.red, bs.alertCount))
     elseif bs.updatedAt then
-      B.bank:SetText(string.format("材料总值 %s", DS.Gold(bs.totalMatValue or 0)))
+      B.bank:SetText(string.format("材料 %s", DS.Gold(bs.totalMatValue or 0)))
     else
-      B.bank:SetText("银行资产 / 材料")
+      B.bank:SetText("银行资产")
     end
+  end
+  if UI.craftFrame and UI.craftFrame:IsShown() and UI.craftFrame.Refresh then
+    UI.craftFrame.Refresh()
+  end
+  if UI.gphFrame and UI.gphFrame:IsShown() and UI.gphFrame.Refresh then
+    UI.gphFrame.Refresh()
   end
   if B.charScope then
     B.charScope:SetText(allChars and "全部角色" or "当前角色")
@@ -2788,6 +2794,254 @@ function UI.ShowBank()
   return bankFrame
 end
 
+-- 配方制造实时利润榜弹窗（结合缓存配方材料成本与 AH 最新一口价，扣除 5% 手续费）
+function UI.ShowCraftProfit()
+  local f = UI.craftFrame
+  if not f then
+    f = ModalPanel("CHGoldStatsCraftProfitFrame", 700, 446, C.gold .. "CH 收支账本 · 配方制造实时利润榜|r", "craftProfitPos")
+    f.page = 1
+    f.onlyProfit = true
+    f.summary = AddText(f, "", 18, 48, 450, 20, FS_SMALL)
+    f.toggleProfit = Button(f, "仅看盈利", 92, 24, function()
+      f.onlyProfit = not f.onlyProfit
+      f.page = 1
+      f.Refresh()
+    end)
+    f.toggleProfit:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
+    Rule(f, 18, 76, 664, C.border[1], C.border[2], C.border[3], 0.35)
+
+    AddText(f, C.header .. "配方成品|r", 22, 82, 200, 18, FS_SMALL)
+    AddText(f, C.header .. "材料成本|r", 226, 82, 108, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.header .. "AH最新价|r", 340, 82, 108, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.header .. "扣5%净利|r", 454, 82, 114, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.header .. "利润率|r", 574, 82, 98, 18, FS_SMALL, "RIGHT")
+    Rule(f, 18, 102, 664, C.border[1], C.border[2], C.border[3], 0.25)
+
+    f.rows = {}
+    local CRAFT_ROWS = 10
+    for i = 1, CRAFT_ROWS do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(664, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
+      row:EnableMouse(true)
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.bar = row:CreateTexture(nil, "BORDER")
+      row.bar:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -2)
+      row.bar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 2)
+      row.bar:Hide()
+      row.name = AddText(row, "", 4, 4, 200, 20, FS_BODY)
+      row.cost = AddText(row, "", 208, 4, 108, 20, FS_BODY, "RIGHT")
+      row.sell = AddText(row, "", 322, 4, 108, 20, FS_BODY, "RIGHT")
+      row.profit = AddText(row, "", 436, 4, 114, 20, FS_BODY, "RIGHT")
+      row.margin = AddText(row, "", 556, 4, 98, 20, FS_BODY, "RIGHT")
+      AttachTip(row, function()
+        local it = row.item
+        if not it then return nil end
+        local lines = {
+          C.gold .. (DS.ItemName(it.itemID) or it.name or "配方") .. "|r",
+          string.format("材料总成本：%s%s|r", C.gold, DS.Money(it.cost)),
+          string.format("AH最新一口价：%s%s|r (%s)", C.gold, DS.Money(it.sellPrice), it.sellSrc or "拍卖行"),
+          string.format("扣5%%手续费实收：%s%s|r", C.green, DS.Money(it.netSell)),
+          string.format("单件预估净利：%s%s|r (%.1f%%)", it.profit >= 0 and C.green or C.red, DS.Money(it.profit, true), it.margin or 0),
+        }
+        if type(it.mats) == "table" and #it.mats > 0 then
+          lines[#lines + 1] = C.dim .. "所需材料成本明细：|r"
+          for _, m in ipairs(it.mats) do
+            lines[#lines + 1] = string.format("  %s ×%d = %s (%s)", m.name or DS.ItemName(m.id), m.count or 1, DS.Money((m.unit or 0) * (m.count or 1)), m.src or "估价")
+          end
+        end
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无已扫描的配方盈利数据（请先打开裁缝/炼金/锻造等专业窗口并扫描 AH）", 18, 230, 664, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      f.page = math.max(1, f.page - 1)
+      f.Refresh()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    f.pageTxt = AddText(f, "1/1", 88, 408, 60, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      f.page = f.page + 1
+      f.Refresh()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 154, 12)
+
+    f.Refresh = function()
+      if not DS.CraftProfitRanking then return end
+      local allList = DS.CraftProfitRanking(false)
+      local profCnt = 0
+      for _, it in ipairs(allList) do
+        if it.profit > 0 then profCnt = profCnt + 1 end
+      end
+      local list = f.onlyProfit and DS.CraftProfitRanking(true) or allList
+      local pages = math.max(1, math.ceil(#list / CRAFT_ROWS))
+      if f.page > pages then f.page = pages end
+      f.toggleProfit:SetText(f.onlyProfit and "仅看盈利" or "全部配方")
+      f.summary:SetText(string.format("已缓存 %d 个有市价配方  其中可盈利 %s%d 个|r", #allList, C.green, profCnt))
+      local maxP = 1
+      for _, it in ipairs(list) do
+        if math.abs(it.profit) > maxP then maxP = math.abs(it.profit) end
+      end
+      local startIdx = (f.page - 1) * CRAFT_ROWS
+      for i = 1, CRAFT_ROWS do
+        local row = f.rows[i]
+        local it = list[startIdx + i]
+        if it then
+          row.item = it
+          SetText(row.name, DS.ItemName(it.itemID) or it.name or "")
+          row.cost:SetText(DS.Money(it.cost))
+          row.sell:SetText(C.gold .. DS.Money(it.sellPrice) .. "|r")
+          local pc = it.profit >= 0 and C.green or C.red
+          row.profit:SetText(pc .. DS.Money(it.profit, true) .. "|r")
+          row.margin:SetText(string.format("%s%.1f%%|r", pc, it.margin or 0))
+          local ratio = math.min(1, math.abs(it.profit) / maxP)
+          row.bar:SetWidth(math.max(2, math.floor(664 * ratio)))
+          if it.profit >= 0 then
+            row.bar:SetColorTexture(0.25, 0.80, 0.35, 0.14)
+          else
+            row.bar:SetColorTexture(0.85, 0.25, 0.25, 0.14)
+          end
+          row.bar:Show()
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+      f.pageTxt:SetText(string.format("%d / %d", f.page, pages))
+    end
+    UI.craftFrame = f
+  end
+  f.Refresh()
+  f:Show()
+  return f
+end
+
+-- 副本与野外 GPH 效率对比榜弹窗
+function UI.ShowGphRanking()
+  local f = UI.gphFrame
+  if not f then
+    f = ModalPanel("CHGoldStatsGphFrame", 720, 446, C.gold .. "CH 收支账本 · 副本与野外 GPH 效率对比榜|r", "gphRankPos")
+    f.page = 1
+    f.allScope = false
+    f.summary = AddText(f, "", 18, 48, 460, 20, FS_SMALL)
+    f.scopeBtn = Button(f, "当前角色", 96, 24, function()
+      f.allScope = not f.allScope
+      f.page = 1
+      f.Refresh()
+    end)
+    f.scopeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
+    Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
+
+    AddText(f, C.header .. "类型|r", 22, 82, 48, 18, FS_SMALL)
+    AddText(f, C.header .. "副本 / 野外地图|r", 74, 82, 186, 18, FS_SMALL)
+    AddText(f, C.header .. "次数|r", 264, 82, 48, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.header .. "总用时|r", 318, 82, 90, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.header .. "保底每小时|r", 414, 82, 128, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.header .. "预估每小时(含掉落)|r", 548, 82, 148, 18, FS_SMALL, "RIGHT")
+    Rule(f, 18, 102, 684, C.border[1], C.border[2], C.border[3], 0.25)
+
+    f.rows = {}
+    local GPH_ROWS = 10
+    for i = 1, GPH_ROWS do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(684, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
+      row:EnableMouse(true)
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.bar = row:CreateTexture(nil, "BORDER")
+      row.bar:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -2)
+      row.bar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 2)
+      row.bar:Hide()
+      row.kind = AddText(row, "", 4, 4, 48, 20, FS_SMALL)
+      row.name = AddText(row, "", 56, 4, 186, 20, FS_BODY)
+      row.cnt = AddText(row, "", 246, 4, 48, 20, FS_BODY, "RIGHT")
+      row.secs = AddText(row, "", 300, 4, 90, 20, FS_BODY, "RIGHT")
+      row.gph = AddText(row, "", 396, 4, 128, 20, FS_BODY, "RIGHT")
+      row.estGph = AddText(row, "", 530, 4, 148, 20, FS_BODY, "RIGHT")
+      AttachTip(row, function()
+        local r = row.item
+        if not r then return nil end
+        local lines = {
+          string.format("[%s] %s%s|r", r.kindLabel, C.gold, r.name),
+          string.format("累计次数：%d 次   总用时：%s", r.count, DS.Clock(r.secs)),
+          string.format("直接金币：%s%s|r   保底总产出：%s%s|r", C.gold, DS.Money(r.real), C.gold, DS.Money(r.yield)),
+          string.format("含掉落预估总计：%s%s|r", C.green, DS.Money(r.estTotal)),
+          string.format("保底 GPH：%s/小时   预估 GPH：%s/小时", DS.Gold(r.gph), DS.Gold(r.estGph)),
+        }
+        if type(r.topItems) == "table" and #r.topItems > 0 then
+          lines[#lines + 1] = C.dim .. "核心高产物品：|r"
+          for _, ti in ipairs(r.topItems) do
+            lines[#lines + 1] = string.format("  %s ×%d (约 %s)", DS.ItemName(ti.id), ti.count, DS.Money(ti.value))
+          end
+        end
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无副本或野外 Farm 效率数据", 18, 230, 684, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      f.page = math.max(1, f.page - 1)
+      f.Refresh()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    f.pageTxt = AddText(f, "1/1", 88, 408, 60, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      f.page = f.page + 1
+      f.Refresh()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 154, 12)
+
+    f.Refresh = function()
+      if not DS.GphRanking then return end
+      local list = DS.GphRanking(f.allScope)
+      local pages = math.max(1, math.ceil(#list / GPH_ROWS))
+      if f.page > pages then f.page = pages end
+      f.scopeBtn:SetText(f.allScope and "全部角色" or "当前角色")
+      local best = list[1]
+      if best then
+        f.summary:SetText(string.format("共 %d 条刷金路线  最高效率：%s%s (%s/小时)|r", #list, C.green, best.name, DS.Gold(best.estGph)))
+      else
+        f.summary:SetText("共 0 条刷金路线")
+      end
+      local maxG = 1
+      for _, r in ipairs(list) do
+        if (r.estGph or 0) > maxG then maxG = r.estGph end
+      end
+      local startIdx = (f.page - 1) * GPH_ROWS
+      for i = 1, GPH_ROWS do
+        local row = f.rows[i]
+        local r = list[startIdx + i]
+        if r then
+          row.item = r
+          row.kind:SetText((r.kind == "farm" and C.green or C.blue) .. "[" .. r.kindLabel .. "]|r")
+          SetText(row.name, r.name or "")
+          row.cnt:SetText(tostring(r.count))
+          row.secs:SetText(DS.Clock(r.secs))
+          row.gph:SetText(DS.Gold(r.gph) .. "/h")
+          row.estGph:SetText(C.gold .. DS.Gold(r.estGph) .. "/h|r")
+          local ratio = math.min(1, (r.estGph or 0) / maxG)
+          row.bar:SetWidth(math.max(2, math.floor(684 * ratio)))
+          row.bar:SetColorTexture(0.28, 0.78, 0.45, 0.14)
+          row.bar:Show()
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+      f.pageTxt:SetText(string.format("%d / %d", f.page, pages))
+    end
+    UI.gphFrame = f
+  end
+  f.Refresh()
+  f:Show()
+  return f
+end
+
 local function BankHoverLines()
   if not DS.BankSummary then
     return { C.gold .. "银行/邮箱资产与材料监控|r" }
@@ -2948,6 +3202,11 @@ local function BuildMain()
 
   -- 爆本计时（左半区 x=20..662，右侧 x=672..890 留给净值趋势卡片）
   AddText(main, C.gold .. "爆本计时", 20, Y.LOCK_TITLE, 200, 22, FS_SECTION)
+  B.gphRank = Button(main, "效率排行", 88, 22, function()
+    UI.ShowGphRanking()
+  end)
+  B.gphRank:SetPoint("TOPLEFT", main, "TOPLEFT", 574, -(Y.LOCK_TITLE - 2))
+  AttachTip(B.gphRank, { C.gold .. "副本与野外 GPH 效率对比榜|r", "把刷本与野外 Farm 合并排行，直观对比每小时收益及核心产出" })
   Rule(main, 20, Y.LOCK_HEAD + 20, 642, C.border[1], C.border[2], C.border[3], 0.35)
   main.headers = {}
   main.lockHead = {
@@ -3198,11 +3457,17 @@ local function BuildMain()
   end)
   B.next:SetPoint("TOPLEFT", main, "TOPLEFT", 156, -Y.BOTTOM)
 
-  B.bank = Button(main, "银行资产 / 材料", 196, 30, function()
+  B.bank = Button(main, "银行资产", 118, 30, function()
     UI.ShowBank()
   end)
   B.bank:SetPoint("TOPLEFT", main, "TOPLEFT", 240, -Y.BOTTOM)
   AttachTip(B.bank, BankHoverLines)
+
+  B.craftProfit = Button(main, "配方利润", 84, 30, function()
+    UI.ShowCraftProfit()
+  end)
+  B.craftProfit:SetPoint("TOPLEFT", main, "TOPLEFT", 364, -Y.BOTTOM)
+  AttachTip(B.craftProfit, { C.gold .. "配方制造实时利润榜|r", "对比材料均价成本与 AH 最新一口价，计算扣 5% 手续费净利" })
 
   B.filter = Button(main, "筛选：全部", 114, 30, function()
     if tab == "incomes" then

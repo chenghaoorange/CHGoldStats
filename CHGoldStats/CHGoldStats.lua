@@ -2760,6 +2760,176 @@ function DS.AuctionTradeStats(which, now, allChars, sortBy)
   }
 end
 
+-- 配方制造实时利润榜：结合缓存配方材料成本（优先最新平均买入价/市价）与 AH 最新一口价，扣除 5% 手续费计算净利
+function DS.CraftProfitRanking(onlyProfitable)
+  local cc = DS.db and DS.db.craftCosts
+  if type(cc) ~= "table" then return {} end
+  local seen, out = {}, {}
+  for _, entry in pairs(cc) do
+    if type(entry) == "table" and entry.itemID and not seen[entry.itemID] then
+      seen[entry.itemID] = true
+      local id = tonumber(entry.itemID)
+      local cost = tonumber(entry.cost) or 0
+      local liveMats = {}
+      if type(entry.mats) == "table" and #entry.mats > 0 then
+        local sum = 0
+        local allValid = true
+        for _, m in ipairs(entry.mats) do
+          local mid = tonumber(m.id)
+          local cnt = tonumber(m.count) or 0
+          if mid and cnt > 0 then
+            local u, src = DS.MaterialUnitCost(mid)
+            if (u or 0) <= 0 then
+              allValid = false
+              u = tonumber(m.unit) or 0
+            end
+            sum = sum + u * cnt
+            liveMats[#liveMats + 1] = {
+              id = mid,
+              name = m.name or DS.ItemName(mid),
+              count = cnt,
+              unit = u,
+              src = src or m.src or "缓存",
+            }
+          end
+        end
+        if sum > 0 and allValid then
+          cost = math.floor(sum + 0.5)
+        elseif sum > 0 and cost <= 0 then
+          cost = math.floor(sum + 0.5)
+        end
+      end
+      local sellPrice, sellSrc = DS.CurrentAssetPrice(id)
+      if cost > 0 and sellPrice and sellPrice > 0 then
+        local netSell = math.floor(sellPrice * 0.95 + 0.5)
+        local profit = netSell - cost
+        local margin = profit * 100 / cost
+        if not onlyProfitable or profit > 0 then
+          out[#out + 1] = {
+            itemID = id,
+            name = entry.name or DS.ItemName(id),
+            cost = cost,
+            sellPrice = sellPrice,
+            sellSrc = sellSrc or "拍卖行",
+            netSell = netSell,
+            profit = profit,
+            margin = margin,
+            mats = #liveMats > 0 and liveMats or entry.mats,
+          }
+        end
+      end
+    end
+  end
+  table.sort(out, function(a, b)
+    if a.profit ~= b.profit then return a.profit > b.profit end
+    if a.margin ~= b.margin then return a.margin > b.margin end
+    return (a.sellPrice or 0) > (b.sellPrice or 0)
+  end)
+  return out
+end
+
+-- 副本与野外 Farm 综合 GPH 效率对比榜（合并副本与野外记录，按每小时效率降序）
+function DS.GphRanking(allChars)
+  local byKey, list = {}, {}
+  local function ensure(kind, name)
+    local clean = name or (kind == "farm" and "野外区域" or "副本")
+    local key = kind .. ":" .. clean
+    local r = byKey[key]
+    if not r then
+      r = {
+        kind = kind,
+        kindLabel = kind == "farm" and "野外" or "副本",
+        name = clean,
+        count = 0,
+        secs = 0,
+        coin = 0,
+        quest = 0,
+        vendorLoot = 0,
+        loot = 0,
+        itemCounts = {},
+      }
+      byKey[key] = r
+      list[#list + 1] = r
+    end
+    return r
+  end
+  local function addItems(r, rec)
+    if type(rec.items) ~= "table" then return end
+    for k, v in pairs(rec.items) do
+      local id, q
+      if type(v) == "table" then
+        id, q = tonumber(v[1]), tonumber(v[2]) or 0
+      else
+        id, q = tonumber(k), tonumber(v) or 0
+      end
+      if id and q > 0 then
+        r.itemCounts[id] = (r.itemCounts[id] or 0) + q
+      end
+    end
+  end
+  local function scanChar(cd)
+    if type(cd) ~= "table" then return end
+    for _, rec in ipairs(cd.runs or {}) do
+      local f = DS.Figures(rec)
+      if f and (f.secs or 0) > 0 then
+        local r = ensure("dungeon", DS.Group(rec.name))
+        r.count = r.count + 1
+        r.secs = r.secs + f.secs
+        r.coin = r.coin + f.coin
+        r.quest = r.quest + f.quest
+        r.vendorLoot = r.vendorLoot + (f.vendorLoot or 0)
+        r.loot = r.loot + f.loot
+        addItems(r, rec)
+      end
+    end
+    for _, fRec in ipairs(cd.farms or {}) do
+      local secs = tonumber(fRec.secs) or 0
+      if secs > 0 then
+        local r = ensure("farm", fRec.name)
+        r.count = r.count + 1
+        r.secs = r.secs + secs
+        r.coin = r.coin + (tonumber(fRec.coin) or 0)
+        r.vendorLoot = r.vendorLoot + (tonumber(fRec.vendorLoot) or 0)
+        r.loot = r.loot + (tonumber(fRec.loot) or 0)
+        addItems(r, fRec)
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do
+      scanChar(cd)
+    end
+  else
+    scanChar(DS.data)
+  end
+  for _, r in ipairs(list) do
+    local real = r.coin + r.quest
+    local yield = real + r.vendorLoot
+    local estTotal = real + r.loot
+    r.real = real
+    r.yield = yield
+    r.estTotal = estTotal
+    r.gph = r.secs > 0 and (yield * 3600 / r.secs) or 0
+    r.estGph = r.secs > 0 and (estTotal * 3600 / r.secs) or 0
+    local tops = {}
+    for id, cnt in pairs(r.itemCounts) do
+      local p = DS.CurrentAssetPrice(id) or DS.VendorPrice(id) or 0
+      tops[#tops + 1] = { id = id, count = cnt, value = p * cnt }
+    end
+    table.sort(tops, function(a, b) return a.value > b.value end)
+    r.topItems = {}
+    for i = 1, math.min(3, #tops) do
+      r.topItems[i] = tops[i]
+    end
+    r.itemCounts = nil
+  end
+  table.sort(list, function(a, b)
+    if a.estGph ~= b.estGph then return a.estGph > b.estGph end
+    return a.gph > b.gph
+  end)
+  return list
+end
+
 function DS.DeleteIncome(rec)
   local data = DS.data
   if not data or type(data.incomes) ~= "table" or not rec then
@@ -3021,7 +3191,13 @@ function DS.RecordExpense(amount, kind, detail, nowTime)
   local zone = ZoneText(GetRealZoneText)
   local z = zone ~= "" and zone or nil
   local prev = data.expenses[#data.expenses]
-  if prev and prev.kind == k and prev.zone == z and math.abs(at - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
+  local function sameSubKind(d1, d2)
+    if k ~= "auction" then return true end
+    local s1 = tostring(d1 or ""):find("上架", 1, true) ~= nil
+    local s2 = tostring(d2 or ""):find("上架", 1, true) ~= nil
+    return s1 == s2
+  end
+  if prev and prev.kind == k and prev.zone == z and sameSubKind(prev.detail, d) and math.abs(at - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
     MergeExpenseInto(prev, amt, d, at)
     return
   end
@@ -3048,7 +3224,9 @@ function DS.MergeRecentExpenses()
   for i = 2, #data.expenses do
     local cur = data.expenses[i]
     local prev = out[#out]
-    if prev and prev.kind == cur.kind and prev.zone == cur.zone and math.abs((cur.at or 0) - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
+    if prev and prev.kind == cur.kind and prev.zone == cur.zone
+      and (cur.kind ~= "auction" or ((tostring(prev.detail or ""):find("上架", 1, true) ~= nil) == (tostring(cur.detail or ""):find("上架", 1, true) ~= nil)))
+      and math.abs((cur.at or 0) - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
       if type(cur.sub) == "table" then
         for _, it in ipairs(cur.sub) do
           MergeExpenseInto(prev, it.amount or 0, it.text or cur.detail, cur.at)
@@ -5975,6 +6153,8 @@ local HELP = {
   "/chgs share 关键词  名字里带这个词的副本共用一个爆本计时（默认只有“血色修道院”）",
   "/chgs merge  合并历史记录中相近的同 CD 副本记录",
   "/chgs archive [天数]  将超过指定天数（默认 90 天）的零散历史压缩为按天统计并保留高价值记录",
+  "/chgs craft  打开配方制造实时利润榜",
+  "/chgs gph  打开副本与野外 GPH 效率对比榜",
   "/chgs center  将面板和主窗口重置到屏幕中央",
   "/chgs cd  在聊天栏列出各副本的爆本计时",
   "/chgs last  上一次的统计",
@@ -6191,6 +6371,14 @@ function DS.Slash(input)
   elseif cmd == "bank" then
     if DS.UI and DS.UI.ShowBank then
       DS.UI.ShowBank()
+    end
+  elseif cmd == "craft" then
+    if DS.UI and DS.UI.ShowCraftProfit then
+      DS.UI.ShowCraftProfit()
+    end
+  elseif cmd == "gph" then
+    if DS.UI and DS.UI.ShowGphRanking then
+      DS.UI.ShowGphRanking()
     end
   elseif cmd == "sold" then
     local qName, qCount = rest:match("^(.-)%s+(%d+)$")
