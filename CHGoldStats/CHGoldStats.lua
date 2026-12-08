@@ -339,6 +339,7 @@ function DS.OnLoaded()
   DS.db.assetSnapshots = DS.db.assetSnapshots or {}
   DS.db.craftCosts = DS.db.craftCosts or {}
   DS.db.ahPrices = DS.db.ahPrices or {}
+  DS.db.bossRecords = DS.db.bossRecords or {}
   DS.ready = true
   DS.data = DS.Data()
 end
@@ -792,6 +793,7 @@ local function ReopenRun(rec, info, sameCD, now)
     end
   end
   local bossNames = CopyTable(rec.bossNames or {})
+  local bossKills = CopyTable(rec.bossKills or {})
   local bossDone = {}
   for _, bname in ipairs(bossNames) do
     bossDone[bname] = true
@@ -803,7 +805,7 @@ local function ReopenRun(rec, info, sameCD, now)
     secs = rec.secs or 0, syncAt = now, outsideSince = nil, inside = true,
     entries = math.max(1, rec.entries or 1), coin = rec.coin or 0, quest = rec.quest or 0,
     vendor = 0, repair = 0, startMoney = curMoney,
-    bosses = rec.bosses or 0, bossNames = bossNames, bossSeen = {}, bossDone = bossDone, bossAt = {},
+    bosses = rec.bosses or 0, bossNames = bossNames, bossKills = bossKills, bossSeen = {}, bossDone = bossDone, bossAt = {},
     items = items, valuablesRecorded = recorded,
   }
 end
@@ -837,7 +839,7 @@ local function Begin(info, first, noEntry)
     name = info.name, type = info.type, diff = info.diff, id = info.id,
     startedAt = now, secs = 0, syncAt = now, outsideSince = nil, inside = true,
     entries = 0, coin = 0, quest = 0, vendor = 0, repair = 0, startMoney = curMoney,
-    bosses = 0, bossNames = {}, bossSeen = {}, bossDone = {}, bossAt = {},
+    bosses = 0, bossNames = {}, bossKills = {}, bossSeen = {}, bossDone = {}, bossAt = {},
     items = {},
   }
   DS.data.current = run
@@ -977,7 +979,7 @@ function DS.Finish(run, quiet)
     at = run.startedAt, endAt = time(), cdFirstAt = run.cdFirstAt or run.startedAt,
     name = run.name, type = run.type, diff = run.diff, id = run.id,
     secs = secs, coin = run.coin or 0, quest = run.quest or 0, vendorLoot = vendorLoot,
-    bosses = run.bosses, bossNames = run.bossNames,
+    bosses = run.bosses, bossNames = run.bossNames, bossKills = run.bossKills,
     loot = loot, items = items, unpriced = unpriced, entries = run.entries, itemCount = DS.ItemCount(run),
     valuables = #valuables > 0 and #valuables or nil, valuableGold = #valuables > 0 and valuableGold or nil, -- 高价值掉落几件、一共值多少
   }
@@ -6206,6 +6208,12 @@ function DS.MergeSameCDRuns(maxGapMins)
           prev.bossNames[#prev.bossNames + 1] = bn
         end
       end
+      if type(cur.bossKills) == "table" then
+        prev.bossKills = prev.bossKills or {}
+        for _, bk in ipairs(cur.bossKills) do
+          prev.bossKills[#prev.bossKills + 1] = bk
+        end
+      end
       local itemMap = {}
       local function addItems(arr)
         for _, it in ipairs(arr or {}) do
@@ -6532,22 +6540,73 @@ local BOSS_MERGE = 10
 -- 这趟用的几张表（旧版本的存档里正在计时的那一趟没有后两张）
 local function BossTables(run)
   run.bossSeen, run.bossAt, run.bossName = run.bossSeen or {}, run.bossAt or {}, run.bossName or {}
-  run.bossNames, run.bossDone = run.bossNames or {}, run.bossDone or {}
+  run.bossCombatAt, run.bossCombatMono, run.bossUnitKilled = run.bossCombatAt or {}, run.bossCombatMono or {}, run.bossUnitKilled or {}
+  run.bossNames, run.bossDone, run.bossKills = run.bossNames or {}, run.bossDone or {}, run.bossKills or {}
 end
 
--- 这一场打了多久：给了首领单位就从它出现算，没给就从最早出现的那个首领单位算
-local function BossFight(run, unit)
-  local at = unit and run.bossAt and run.bossAt[unit] or nil
-  if unit then
-    return at and math.max(0, time() - at) or nil
-  end
-  for i = 1, 5 do
-    local t = run.bossAt and run.bossAt["boss" .. i]
-    if t and (not at or t < at) then
-      at = t
+local function NowBossMono()
+  if type(GetTime) == "function" then
+    local ok, t = pcall(GetTime)
+    if ok and tonumber(t) then
+      return tonumber(t)
     end
   end
-  return at and math.max(0, time() - at) or nil
+  return time()
+end
+
+-- 判断首领是否已血量归零或确认死亡（返回 "dead" / "alive" / nil），严格避开 secret 值
+local function BossHealthState(unit)
+  if type(UnitIsDead) == "function" then
+    local okD, dead = pcall(UnitIsDead, unit)
+    if okD and DS.Usable(dead) and dead == true then
+      return "dead"
+    end
+  end
+  if type(UnitHealth) == "function" then
+    local okH, hp = pcall(UnitHealth, unit)
+    if okH and DS.Usable(hp) and tonumber(hp) ~= nil then
+      if tonumber(hp) <= 0 then
+        return "dead"
+      end
+      return "alive"
+    end
+  end
+  return nil
+end
+
+local function UnitInCombatSafe(unit)
+  if type(UnitAffectingCombat) == "function" then
+    local ok, inC = pcall(UnitAffectingCombat, unit)
+    if ok and DS.Usable(inC) and type(inC) == "boolean" then
+      return inC
+    end
+  end
+  return nil
+end
+
+-- 这一场打了多久：优先从进战斗开始算（优先高精度单调钟），没有进战斗时间戳再回退 bossAt
+local function BossFight(run, unit)
+  local nowWall = time()
+  local nowMono = NowBossMono()
+  if unit then
+    if run.bossCombatMono and run.bossCombatMono[unit] then
+      return math.max(0, math.floor(nowMono - run.bossCombatMono[unit] + 0.5))
+    end
+    local at = (run.bossCombatAt and run.bossCombatAt[unit]) or (run.bossAt and run.bossAt[unit]) or nil
+    return at and math.max(0, nowWall - at) or nil
+  end
+  local bestMono, bestWall
+  for i = 1, 5 do
+    local u = "boss" .. i
+    local m = run.bossCombatMono and run.bossCombatMono[u]
+    if m and (not bestMono or m < bestMono) then bestMono = m end
+    local w = (run.bossCombatAt and run.bossCombatAt[u]) or (run.bossAt and run.bossAt[u])
+    if w and (not bestWall or w < bestWall) then bestWall = w end
+  end
+  if bestMono then
+    return math.max(0, math.floor(nowMono - bestMono + 0.5))
+  end
+  return bestWall and math.max(0, nowWall - bestWall) or nil
 end
 
 -- 这一场结束了：首领单位忘掉，下一次开打重新记
@@ -6555,7 +6614,56 @@ local function ForgetBosses(run)
   for i = 1, 5 do
     local unit = "boss" .. i
     run.bossSeen[unit], run.bossAt[unit], run.bossName[unit] = nil, nil, nil
+    if run.bossCombatAt then run.bossCombatAt[unit] = nil end
+    if run.bossCombatMono then run.bossCombatMono[unit] = nil end
+    if run.bossUnitKilled then run.bossUnitKilled[unit] = nil end
   end
+end
+
+local function BossRecordKey(run, bossName)
+  local grp = (run and run.name and DS.Group(run.name)) or "副本"
+  return grp .. "::" .. tostring(bossName)
+end
+
+function DS.GetBossRecord(dungeonName, bossName)
+  if not DS.db or type(DS.db.bossRecords) ~= "table" or not Text(bossName) then
+    return nil
+  end
+  local grp = DS.Group(dungeonName or "")
+  return DS.db.bossRecords[grp .. "::" .. bossName]
+end
+
+local function RecordBossKillTime(run, name, fight, now)
+  if not Text(name) or name == "" or name == "首领" or not fight or fight < 0 then
+    return false, nil
+  end
+  DS.db = DS.db or {}
+  DS.db.bossRecords = DS.db.bossRecords or {}
+  local key = BossRecordKey(run, name)
+  local prev = DS.db.bossRecords[key]
+  local isRecord = false
+  local oldBest = prev and tonumber(prev.best) or nil
+
+  if not prev then
+    DS.db.bossRecords[key] = {
+      dungeon = (run and run.name and DS.Group(run.name)) or "副本",
+      boss = name,
+      best = fight,
+      last = fight,
+      kills = 1,
+      bestAt = now,
+    }
+    return false, nil
+  end
+
+  prev.last = fight
+  prev.kills = (tonumber(prev.kills) or 0) + 1
+  if oldBest and fight < oldBest then
+    isRecord = true
+    prev.best = fight
+    prev.bestAt = now
+  end
+  return isRecord, oldBest
 end
 
 -- 记一次首领击杀。按名字认首领。不知道名字的那条（只有单位标签）在 bossNames 里先记成“首领”，
@@ -6574,6 +6682,17 @@ local function NoteBossKill(run, name, fight)
       if named then
         run.bossNames[#run.bossNames] = name
         run.lastName, run.bossDone[name] = name, true
+        local lastKill = run.bossKills and run.bossKills[#run.bossKills]
+        if lastKill and lastKill.name == "首领" then
+          local useFight = lastKill.secs or fight
+          lastKill.name = name
+          local isRec, oldBest = RecordBossKillTime(run, name, useFight, now)
+          lastKill.isRecord = isRec
+          if isRec and oldBest then
+            DS.Print(string.format("|cffffd100★ 刷新首领纪录！|r%s：%s（原纪录 %s，快了 %s）",
+              name, DS.Clock(useFight), DS.Clock(oldBest), DS.Clock(oldBest - useFight)))
+          end
+        end
       end
       return
     end
@@ -6582,31 +6701,72 @@ local function NoteBossKill(run, name, fight)
     end
   end
   run.bosses = run.bosses + 1
-  run.bossNames[#run.bossNames + 1] = named and name or "首领"
+  local dispName = named and name or "首领"
+  run.bossNames[#run.bossNames + 1] = dispName
   if named then
     run.bossDone[name] = true
   end
   run.lastName, run.lastBossAt = named and name or nil, now
-  DS.Print("击杀首领：" .. (named and name or "首领") .. (fight and string.format("（用了 %s）", DS.Clock(fight)) or ""))
+
+  local isRec, oldBest = false, nil
+  if named and fight then
+    isRec, oldBest = RecordBossKillTime(run, name, fight, now)
+  end
+  run.bossKills = run.bossKills or {}
+  run.bossKills[#run.bossKills + 1] = {
+    name = dispName,
+    secs = fight,
+    at = now,
+    isRecord = isRec,
+  }
+
+  DS.Print("击杀首领：" .. dispName .. (fight and string.format("（用了 %s）", DS.Clock(fight)) or ""))
+  if isRec and oldBest and fight then
+    local msg = string.format("★ 刷新首领纪录！%s：%s（原纪录 %s，快了 %s）",
+      dispName, DS.Clock(fight), DS.Clock(oldBest), DS.Clock(oldBest - fight))
+    DS.Print("|cffffd100" .. msg .. "|r")
+    if DS.db and DS.db.settings and DS.db.settings.soundAlert ~= false and type(PlaySound) == "function" then
+      local kit = (type(SOUNDKIT) == "table" and (SOUNDKIT.RAID_WARNING or SOUNDKIT.IG_MAINMENU_OPEN)) or 8959
+      pcall(PlaySound, kit)
+    end
+    local rwf = rawget(_G, "RaidWarningFrame")
+    local addMsg = rawget(_G, "RaidNotice_AddMessage")
+    if rwf and type(addMsg) == "function" then
+      pcall(addMsg, rwf, msg, { r = 1, g = 0.82, b = 0.15 })
+    end
+  elseif named and fight and oldBest then
+    DS.Print(string.format("%s 当前最快纪录：%s", dispName, DS.Clock(oldBest)))
+  end
   DS.Refresh()
 end
 
 -- UNIT_DIED：一个单位死了。参数是单位标签、编号。编号在这个客户端里是 secret，用不着也不碰：
--- 只看单位标签是不是 boss1 到 boss5（是：首领单位死了），别的一概不管
+-- 只看单位标签是不是 boss1 到 boss5（是：首领单位死了），且避免把尚未死透的脱战误当击杀
 function DS.OnUnitDied(tag, guid)
   local run = DS.data and DS.data.current
   if not run or not run.inside then
     return
   end
   local unit = Text(tag) and tag:match("^boss%d+$") or nil
-  if not unit or not run.bossAt or not run.bossAt[unit] then
+  if not unit then
+    return
+  end
+  local started = (run.bossCombatAt and run.bossCombatAt[unit]) or (run.bossAt and run.bossAt[unit])
+  if not started then
+    return
+  end
+  if BossHealthState(unit) == "alive" then
     return
   end
   BossTables(run)
+  if run.bossUnitKilled[unit] then
+    return
+  end
+  run.bossUnitKilled[unit] = true
   NoteBossKill(run, run.bossName and run.bossName[unit] or nil, BossFight(run, unit))
 end
 
--- 首领在客户端里是 boss1 到 boss5 这几个单位。出现的时候记下时刻和名字——按单位标签记，不靠编号
+-- 首领在客户端里是 boss1 到 boss5 这几个单位。只从真正进战斗起算开战时间；若脱战/框体消失且血量未归零则重置，绝不误判为击倒
 function DS.ScanBosses()
   local run = DS.data and DS.data.current
   if not run or not run.inside then
@@ -6620,17 +6780,42 @@ function DS.ScanBosses()
       exists = false
     end
     if exists then
-      if not run.bossSeen[unit] then
-        run.bossSeen[unit] = true
-        run.bossAt[unit] = time()
-        local okN, name = pcall(UnitName, unit)
-        if okN and Text(name) and name ~= "" then
-          run.bossName[unit] = name
+      local okN, name = pcall(UnitName, unit)
+      if okN and Text(name) and name ~= "" then
+        run.bossName[unit] = name
+      end
+      local hpState = BossHealthState(unit)
+      if hpState == "dead" then
+        -- 首领血量已到 0 或明确死亡：如果之前确实处于开战计时中且尚未结算，立刻触发击倒统计
+        if (run.bossCombatAt[unit] or run.bossAt[unit]) and not run.bossUnitKilled[unit] then
+          run.bossUnitKilled[unit] = true
+          NoteBossKill(run, run.bossName and run.bossName[unit] or nil, BossFight(run, unit))
+        end
+      else
+        local inCombat = UnitInCombatSafe(unit)
+        if inCombat == false then
+          -- 明确未进战斗（开怪前或拉脱重置）：清掉开战计时，绝不误计
+          run.bossCombatAt[unit] = nil
+          run.bossCombatMono[unit] = nil
+          run.bossUnitKilled[unit] = nil
+          run.bossSeen[unit] = nil
+          run.bossAt[unit] = nil
+        else
+          -- 明确进战斗(true)，或客户端不支持/secret(nil)时兜底记录
+          if not run.bossSeen[unit] then
+            run.bossSeen[unit] = true
+            run.bossAt[unit] = time()
+          end
+          if not run.bossCombatAt[unit] then
+            run.bossCombatAt[unit] = time()
+            run.bossCombatMono[unit] = NowBossMono()
+          end
         end
       end
     else
-      -- 这个位置上没有首领了（打完了、灭团了）：下一次再有首领时重新记
+      -- 这个位置上没有首领了（脱战消失、灭团回位、切阶段）：绝对不按击杀结算，直接清除等待下次开战
       run.bossSeen[unit], run.bossAt[unit], run.bossName[unit] = nil, nil, nil
+      run.bossCombatAt[unit], run.bossCombatMono[unit], run.bossUnitKilled[unit] = nil, nil, nil
     end
   end
 end
@@ -6988,7 +7173,8 @@ for _, name in ipairs({
 end
 -- 这两个在有的版本里没有，注册不上也不碍事
 for _, name in ipairs({
-  "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
+  "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_START", "ENCOUNTER_END",
+  "PLAYER_REGEN_DISABLED", "UNIT_HEALTH", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
   "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "AUCTION_ITEM_LIST_UPDATE",
   "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
   "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_CLOSE", "TRADE_SKILL_DATA_SOURCE_CHANGED", "TRADE_SKILL_LIST_UPDATE",
@@ -7037,8 +7223,12 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "UNIT_DIED" then
     -- 两个参数：单位标签、编号（编号是 secret，OnUnitDied 里只看单位标签）
     DS.OnUnitDied(arg1, arg2)
-  elseif event == "INSTANCE_ENCOUNTER_ENGAGE_UNIT" then
+  elseif event == "INSTANCE_ENCOUNTER_ENGAGE_UNIT" or event == "ENCOUNTER_START" or event == "PLAYER_REGEN_DISABLED" then
     DS.ScanBosses()
+  elseif event == "UNIT_HEALTH" then
+    if DS.Usable(arg1) and type(arg1) == "string" and arg1:match("^boss%d+$") then
+      DS.ScanBosses()
+    end
   elseif event == "ENCOUNTER_END" then
     DS.OnEncounterEnd(arg2, arg4)
   elseif event == "UNIT_SPELLCAST_START" then
@@ -7303,6 +7493,27 @@ function DS.Slash(input)
     end
   elseif cmd == "scan" then
     DS.StartAHScan()
+  elseif cmd == "boss" then
+    local recs = DS.db and DS.db.bossRecords
+    local list = {}
+    if type(recs) == "table" then
+      for _, r in pairs(recs) do
+        list[#list + 1] = r
+      end
+    end
+    table.sort(list, function(a, b)
+      if (a.dungeon or "") ~= (b.dungeon or "") then return (a.dungeon or "") < (b.dungeon or "") end
+      return (a.best or 0) < (b.best or 0)
+    end)
+    if #list == 0 then
+      DS.Print("还没有首领击倒时长纪录。")
+    else
+      DS.Print(string.format("首领最快击倒纪录（共 %d 个）：", #list))
+      for _, r in ipairs(list) do
+        DS.Print(string.format("  [%s] %s：最快 %s（上次 %s，累计 %d 次）",
+          r.dungeon or "副本", r.boss or "首领", DS.Clock(r.best or 0), DS.Clock(r.last or 0), r.kills or 1))
+      end
+    end
   elseif cmd == "autoreset" then
     -- 副本进去以后多久自动重置：面板上“副本计时”每一行按它倒着数
     local minutes = tonumber(rest)

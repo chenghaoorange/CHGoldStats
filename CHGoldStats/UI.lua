@@ -1397,6 +1397,15 @@ local function HistoryTip(rec)
   end
   local bosses = table.concat(rec.bossNames or {}, "、")
   lines[#lines + 1] = string.format("首领 %d%s，拾到 %d 件东西", rec.bosses or 0, bosses ~= "" and ("：" .. bosses) or "", f.items)
+  if type(rec.bossKills) == "table" and #rec.bossKills > 0 then
+    for _, bk in ipairs(rec.bossKills) do
+      local timeStr = bk.secs and DS.Clock(bk.secs) or "--"
+      local bestRec = DS.GetBossRecord and DS.GetBossRecord(rec.name, bk.name)
+      local bestStr = (bestRec and bestRec.best) and string.format("  最快 %s", DS.Clock(bestRec.best)) or ""
+      local tag = bk.isRecord and ("  " .. C.gold .. "★新纪录|r") or ""
+      lines[#lines + 1] = string.format("   · %s  %s%s%s%s", bk.name or "首领", C.gold, timeStr, "|r", bestStr .. tag)
+    end
+  end
   if (rec.loot or 0) > 0 or (rec.unpriced or 0) > 0 then
     lines[#lines + 1] = string.format("拾取估价（仅供参考）%s%s", DS.Money(rec.loot or 0),
       (rec.unpriced or 0) > 0 and string.format("（另有 %d 件没有价格，没算）", rec.unpriced) or "")
