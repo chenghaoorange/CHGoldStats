@@ -4195,8 +4195,8 @@ local function BuildMain()
   AddTab("valuables", "高价值掉落", 82, 432)
   AddTab("auction", "拍卖行买卖", 82, 517)
   AddTab("farms", "野外Farm", 72, 602)
-  AddTab("raid", "G团记录", 64, 677)
-  main.count = AddText(main, "", 746, Y.TAB + 6, MAIN_W - 766, 20, FS_SMALL, "RIGHT")
+  AddTab("raid", "团本记录", 68, 677)
+  main.count = AddText(main, "", 750, Y.TAB + 6, MAIN_W - 770, 20, FS_SMALL, "RIGHT")
 
   -- 列表的表头和行（表头支持左键点击排序）。主窗口支持鼠标滚轮上下翻页
   BindWheelPaging(main, function(step)
