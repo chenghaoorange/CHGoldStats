@@ -58,6 +58,9 @@ local DEFAULT_SETTINGS = {
   farmIdle = 300, -- 野外 Farm 超过多少秒无拾取自动停止（默认 5 分钟）
   vendorWindow = 300, -- 出本后多少秒内在商人处卖店/修装备，自动归入刚打完的那一趟（默认 5 分钟）
   tradeSkillHelper = true, -- 打开专业技能窗口时自动显示 Top 5 盈利配方侧边小助手
+  lockWarn = true, -- 全本共享名额用尽 / 释放时在屏幕中央弹出醒目提示
+  releaseLead = 1, -- 名额释放前多少分钟提前提醒（0 为不提前提醒）
+  hudScale = 1, -- 常驻面板缩放倍率（0.8 ~ 1.3）
 }
 
 function DS.ApplyAutoSwitchScope(inside)
@@ -7340,6 +7343,59 @@ function DS.OnMessage(text)
   end
 end
 
+-- 醒目提示：聊天栏 + 屏幕中央团队警告文字 +（可选）提示音
+function DS.Alert(msg, r, g, b, withSound)
+  DS.Print(msg)
+  local s = DS.db and DS.db.settings
+  if s and s.lockWarn ~= false then
+    local rwf = rawget(_G, "RaidWarningFrame")
+    local addMsg = rawget(_G, "RaidNotice_AddMessage")
+    if rwf and type(addMsg) == "function" then
+      pcall(addMsg, rwf, "[CH账本] " .. msg, { r = r or 1, g = g or 0.82, b = b or 0.15 })
+    end
+  end
+  if withSound and s and s.soundAlert ~= false and type(PlaySound) == "function" then
+    local kit = (type(SOUNDKIT) == "table" and (SOUNDKIT.RAID_WARNING or SOUNDKIT.IG_MAINMENU_OPEN)) or 8959
+    pcall(PlaySound, kit)
+  end
+end
+
+-- 全本共享名额监视：用尽时预警、释放前提前提醒、释放时提醒。第一次观察只记基线不提醒
+function DS.WatchGlobalLock(now)
+  local s = DS.db and DS.db.settings
+  if not (s and s.lockGlobal and DS.GlobalLockStatus) then
+    DS.lockWatch = nil
+    return
+  end
+  local g = DS.GlobalLockStatus(now)
+  if not g then
+    return
+  end
+  local used, limit = g.used or 0, g.limit or 2
+  local w = DS.lockWatch
+  local leadFor = w and w.leadFor
+  if w then
+    if used >= limit and w.used < limit then
+      local tail = g.nextAt and string.format("最早 %s 释放1次", date("%H:%M", g.nextAt)) or string.format("出本后 %d 分钟才释放", s.window)
+      DS.Alert(string.format("全本共享名额已用完（%d/%d），%s；重进当前进度不受影响。", used, limit, tail), 1, 0.35, 0.3, false)
+    elseif used == limit - 1 and used > w.used and limit > 1 then
+      DS.Print(string.format("全本共享已用 %d/%d，还能再进 1 个新进度。", used, limit))
+    end
+    if w.blocked and not g.blocked then
+      DS.Alert(string.format("全本共享名额已释放，现在可以进新副本了（已用 %d/%d）。", used, limit), 0.3, 1, 0.3, true)
+      leadFor = nil
+    end
+  end
+  local lead = math.max(0, tonumber(s.releaseLead) or 1) * 60
+  if g.blocked and g.nextAt and lead > 0 and g.nextAt - now <= lead and g.nextAt > now and leadFor ~= g.nextAt then
+    if w then
+      DS.Alert(string.format("全本共享将在 %s 后（%s）释放1次名额，可以准备进本了。", DS.Clock(g.nextAt - now), date("%H:%M", g.nextAt)), 1, 0.82, 0.15, false)
+    end
+    leadFor = g.nextAt
+  end
+  DS.lockWatch = { used = used, blocked = g.blocked and true or false, leadFor = leadFor }
+end
+
 -- ---------------------------------------------------------------------------
 -- 每秒一次
 -- ---------------------------------------------------------------------------
@@ -7382,10 +7438,13 @@ function DS.Tick()
       farm.secs = math.max(0, now - (farm.startedAt or now))
     end
   end
+  DS.WatchGlobalLock(now)
   for group, at in pairs(DS.alerted) do
     if now >= at then
       DS.alerted[group] = nil
-      if not (run and DS.Group(run.name) == group) then -- 人已经在这个副本里了就不用提醒
+      if DS.db.settings.lockGlobal then
+        -- 全本共享模式下由 WatchGlobalLock 统一提醒，这里不再重复播报
+      elseif not (run and DS.Group(run.name) == group) then -- 人已经在这个副本里了就不用提醒
         DS.Print(string.format("%s 过了计时窗口，现在可以再进了。", group))
         if DS.db.settings.soundAlert ~= false and type(PlaySound) == "function" then
           local kit = (type(SOUNDKIT) == "table" and (SOUNDKIT.RAID_WARNING or SOUNDKIT.IG_MAINMENU_OPEN)) or 8959

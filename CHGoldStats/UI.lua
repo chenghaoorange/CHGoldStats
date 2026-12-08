@@ -42,7 +42,30 @@ local allChars = false -- 主窗口视角：false 当前角色，true 全部角�
 local expenseFilter, incomeFilter = "all", "all" -- 明细筛选
 local EXPENSE_FILTERS = { "all", "repair", "auction", "merchant", "trade", "mail", "other" }
 local INCOME_FILTERS = { "all", "auction", "trade", "vendor", "quest", "loot", "mail" }
+UI.HISTORY_FILTERS = { "all", "today", "week", "party", "raid" }
+UI.HISTORY_LABEL = { all = "全部", today = "今天", week = "本周", party = "五人本", raid = "团队本" }
+UI.historyFilter = "all"
+UI.mainQuery = ""
 local RULE_PRESETS = { { 5, 60, false, false, false }, { 10, 60, false, false, false }, { 3, 60, false, false, false }, { 2, 60, false, true, true }, { 1, 60, false, false, false } }
+-- 爆本规则预设（右键菜单、设置窗口共用）：limit, window, 出本起算, 全本共享
+UI.RULE_CHOICES = {
+  { key = "infinite", label = "无限服：全本共享 2次/60分（出本起算）", limit = 2, window = 60, leave = true, global = true },
+  { key = "classic", label = "怀旧服：同一副本 5次/60分", limit = 5, window = 60, leave = false, global = false },
+  { key = "retail", label = "正式服：同一副本 10次/60分", limit = 10, window = 60, leave = false, global = false },
+  { key = "strict", label = "严格：同一副本 1次/60分", limit = 1, window = 60, leave = false, global = false },
+}
+function UI.RuleIs(p)
+  local s = DS.db and DS.db.settings
+  if not s then return false end
+  return s.limit == p.limit and s.window == p.window and (s.lockByLeave == true) == p.leave
+    and (s.lockGlobal == true) == p.global and not s.lockByReset
+end
+function UI.ApplyRule(p)
+  local s = DS.db.settings
+  s.limit, s.window, s.lockByLeave, s.lockGlobal, s.lockByReset, s.ruleSet = p.limit, p.window, p.leave, p.global, false, true
+  DS.lockWatch = nil
+  DS.Refresh()
+end
 local clearArmed = 0
 local rows = {}
 local B = {} -- 主窗口按钮集合（合表以控制 Lua 5.1 upvalue 数量远低于 60 上限）
@@ -579,6 +602,7 @@ local KC = {
   silver = "|cffc7c7c7", -- 银
   copper = "|cffefa25a", -- 铜
   zero = "|cff9a9a9a", -- 值是 0 的时候：灰一点，让不是 0 的那几行显眼
+  warn = "|cffff9900", -- 提醒：橙（只剩 1 次名额）
 }
 
 -- 报表的行，从上到下。key 用在设置里（不显示哪一行）
@@ -641,6 +665,19 @@ local function LayoutHud()
     value:SetSize(m.w - vx - HUD_EDGE, m.row)
     label:SetFont(font, m.font, flags)
     value:SetFont(font, m.font, flags)
+  end
+  UI.ApplyHudScale()
+end
+
+-- 常驻面板整体缩放（0.7 ~ 1.5），不影响字号与布局计算
+function UI.ApplyHudScale()
+  if not hud or not DS.db then
+    return
+  end
+  local sc = tonumber(DS.db.settings.hudScale) or 1
+  sc = math.max(0.7, math.min(1.5, sc))
+  if hud.SetScale then
+    pcall(hud.SetScale, hud, sc)
   end
 end
 
@@ -1074,10 +1111,10 @@ local function LockRows(now)
         value = KC.timer .. HudClock(st.nextAt - now) .. " 后可进|r"
       elseif st.nextAt then
         local remain = math.max(0, (st.limit or 0) - (st.used or 0))
-        value = KC.reset .. string.format("剩%d次 %s释", remain, DS.Clock(math.max(0, st.nextAt - now))) .. "|r"
+        value = (remain <= 1 and KC.warn or KC.reset) .. string.format("剩%d次 %s释", remain, DS.Clock(math.max(0, st.nextAt - now))) .. "|r"
       elseif (st.used or 0) > 0 then
         local remain = math.max(0, (st.limit or 0) - (st.used or 0))
-        value = KC.reset .. string.format("剩%d/%d名额", remain, st.limit or 0) .. "|r"
+        value = (remain <= 1 and KC.warn or KC.reset) .. string.format("剩%d/%d名额", remain, st.limit or 0) .. "|r"
       else
         value = KC.reset .. "可进|r"
       end
@@ -1145,6 +1182,21 @@ local function FillNotice(menu)
     DS.db.settings.soundAlert = DS.db.settings.soundAlert == false and true or false
     return KeepOpen()
   end)
+  menu:CreateCheckbox("名额用尽/释放时屏幕中央提醒", function()
+    return DS.db.settings.lockWarn ~= false
+  end, function()
+    DS.db.settings.lockWarn = DS.db.settings.lockWarn == false and true or false
+    return KeepOpen()
+  end)
+  menu:CreateDivider()
+  for _, m in ipairs({ 0, 1, 3, 5 }) do
+    menu:CreateRadio(m == 0 and "释放前不提前提醒" or string.format("释放前 %d 分钟提醒", m), function()
+      return (tonumber(DS.db.settings.releaseLead) or 1) == m
+    end, function()
+      DS.db.settings.releaseLead = m
+      return KeepOpen()
+    end)
+  end
 end
 
 -- 设置 → 外观：面板什么时候显示、锁定、透明度、小地图按钮、字的大小
@@ -1200,6 +1252,16 @@ local function FillLook(menu)
       -- 设置马上改（菜单按它重画，新字号那项变成选中）；面板重排挪到下一帧
       DS.db.settings.hudFont = size
       Later(UI.RebuildHud)
+      return KeepOpen()
+    end)
+  end
+  menu:CreateDivider()
+  for _, sc in ipairs({ 0.8, 0.9, 1, 1.1, 1.25 }) do
+    menu:CreateRadio(string.format("面板缩放 %d%%", math.floor(sc * 100 + 0.5)), function()
+      return math.abs((tonumber(DS.db.settings.hudScale) or 1) - sc) < 0.01
+    end, function()
+      DS.db.settings.hudScale = sc
+      UI.ApplyHudScale()
       return KeepOpen()
     end)
   end
@@ -1271,8 +1333,20 @@ local function FillOther(menu)
 end
 
 -- 设置：五个子菜单
+local function FillRules(menu)
+  for _, p in ipairs(UI.RULE_CHOICES) do
+    menu:CreateRadio(p.label, function()
+      return UI.RuleIs(p)
+    end, function()
+      UI.ApplyRule(p)
+      return KeepOpen()
+    end)
+  end
+end
+
 local function FillSettings(menu)
   FillShowLines(menu:CreateButton("显示信息"))
+  FillRules(menu:CreateButton("爆本规则"))
   FillPrices(menu:CreateButton("物品价格"))
   FillNotice(menu:CreateButton("通知"))
   FillLook(menu:CreateButton("外观"))
@@ -1297,6 +1371,20 @@ function UI.ShowHudMenu()
   end
   MenuUtil.CreateContextMenu(hud, function(_, root)
     root:CreateTitle("CH 收支账本 [/chgs]")
+    local st = DS.db.settings
+    if st.lockGlobal and DS.GlobalLockStatus then
+      local g = DS.GlobalLockStatus(time())
+      if g then
+        local remain = math.max(0, (g.limit or 2) - (g.used or 0))
+        if g.blocked and g.nextAt then
+          root:CreateTitle(string.format("已爆本 · %s 可进新本", date("%H:%M", g.nextAt)))
+        elseif g.blocked then
+          root:CreateTitle("名额已满 · 出本后开始冷却")
+        else
+          root:CreateTitle(string.format("全本共享 已用%d/%d · 还能进%d次", g.used or 0, g.limit or 2, remain))
+        end
+      end
+    end
     root:CreateButton("打开主窗口", function()
       Later(UI.Show)
       return MenuResponse.CloseAll
@@ -2048,6 +2136,93 @@ end
 UI.listSort = { col = nil, asc = false }
 UI.lastPeriodTab = "day"
 
+local function MatchQuery(q, ...)
+  for i = 1, select("#", ...) do
+    local s = select(i, ...)
+    if type(s) == "string" and s ~= "" then
+      if string.lower(Strip(s)):find(q, 1, true) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function FilterMainList(tName, srcList)
+  local list = srcList or {}
+  local out = list
+  if tName == "history" and UI.historyFilter ~= "all" then
+    local hf = UI.historyFilter
+    local now = time()
+    local minAt = 0
+    if hf == "today" and DS.DayStart then
+      minAt = DS.DayStart(now)
+    elseif hf == "week" and DS.WeekStart then
+      minAt = DS.WeekStart(now)
+    end
+    out = {}
+    for _, rec in ipairs(list) do
+      local ok = false
+      if hf == "today" or hf == "week" then
+        ok = (rec.at or 0) >= minAt
+      elseif hf == "party" then
+        ok = (rec.type == "party" or rec.type == nil)
+      elseif hf == "raid" then
+        ok = (rec.type == "raid")
+      end
+      if ok then
+        out[#out + 1] = rec
+      end
+    end
+  end
+  local q = string.lower(DS.Trim(UI.mainQuery or ""))
+  if q == "" then
+    return out
+  end
+  local matched = {}
+  for _, item in ipairs(out) do
+    local hit = false
+    if tName == "history" then
+      hit = MatchQuery(q, item.name)
+      if not hit and type(item.bossNames) == "table" then
+        for _, bn in ipairs(item.bossNames) do
+          if MatchQuery(q, bn) then hit = true break end
+        end
+      end
+      if not hit and type(item.items) == "table" and DS.ItemName then
+        for id in pairs(item.items) do
+          if MatchQuery(q, DS.ItemName(id)) then hit = true break end
+        end
+      end
+    elseif tName == "summary" then
+      hit = MatchQuery(q, item.name)
+    elseif tName == "incomes" then
+      hit = MatchQuery(q, DS.ResolveItemText(item.detail), item.zone, DS.INCOME_LABEL and DS.INCOME_LABEL[item.kind])
+    elseif tName == "expenses" then
+      hit = MatchQuery(q, DS.ResolveItemText(item.detail), item.zone, DS.EXPENSE_LABEL and DS.EXPENSE_LABEL[item.kind])
+    elseif tName == "trades" then
+      hit = MatchQuery(q, item.partner, TradeItemsText(item))
+    elseif tName == "valuables" then
+      local iname = item.item and DS.ItemName and DS.ItemName(item.item) or ""
+      hit = MatchQuery(q, item.name, iname, item.item)
+    elseif tName == "auction" then
+      local iname = item.id and DS.ItemName and DS.ItemName(item.id) or ""
+      hit = MatchQuery(q, item.name, iname)
+    elseif tName == "farms" then
+      hit = MatchQuery(q, item.name)
+    elseif tName == "raid" then
+      local iname = item.link or item.name or (item.id and DS.ItemName and DS.ItemName(item.id)) or ""
+      hit = MatchQuery(q, item.raid, iname, item.partner, item.char)
+    else
+      hit = MatchQuery(q, item.label)
+    end
+    if hit then
+      matched[#matched + 1] = item
+    end
+  end
+  return matched
+end
+
 local function RefreshMainHeaderLabels()
   if not main or not main.headers then return end
   local cols = COLS[tab]
@@ -2219,24 +2394,46 @@ local function RefreshList()
   local total
   if tab == "history" then
     local rawRuns = data.runs or {}
-    total = #rawRuns
-    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
-    local sorted = UI.listSort.col and ApplyMainListSort("history", rawRuns, false) or nil
-    for i = 1, ROWS do
-      local idx = (page - 1) * ROWS + i
-      local rec = sorted and sorted[idx] or RunAt(idx)
-      rows[i].tip = nil
-      if rec then
-        FillHistory(rows[i], rec)
-      else
-        rows[i]:Hide()
+    local isFiltered = (UI.historyFilter ~= "all") or (DS.Trim(UI.mainQuery or "") ~= "")
+    if isFiltered then
+      local filtered = FilterMainList("history", rawRuns)
+      total = #filtered
+      page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+      local list = ApplyMainListSort("history", filtered, true)
+      local sumReal, sumSecs = 0, 0
+      for _, rec in ipairs(filtered) do
+        sumReal = sumReal + (rec.coin or 0) + (rec.quest or 0) + (rec.vendor or 0) - (rec.repair or 0)
+        sumSecs = sumSecs + (rec.secs or 0)
       end
+      for i = 1, ROWS do
+        local rec = list[(page - 1) * ROWS + i]
+        rows[i].tip = nil
+        if rec then
+          FillHistory(rows[i], rec)
+        else
+          rows[i]:Hide()
+        end
+      end
+      main.count:SetText(string.format("%d 次  用时 %s  %s", total, DS.Clock(sumSecs), Strip(CoinText(sumReal))))
+    else
+      total = #rawRuns
+      page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+      local sorted = UI.listSort.col and ApplyMainListSort("history", rawRuns, false) or nil
+      for i = 1, ROWS do
+        local idx = (page - 1) * ROWS + i
+        local rec = sorted and sorted[idx] or RunAt(idx)
+        rows[i].tip = nil
+        if rec then
+          FillHistory(rows[i], rec)
+        else
+          rows[i]:Hide()
+        end
+      end
+      local t = DS.Totals("all") -- 主窗口的合计是全部记录
+      main.count:SetText(string.format("%d 次  %s", total, Strip(CoinText(t.real))))
     end
-    local t = DS.Totals("all") -- 主窗口的合计是全部记录
-    -- 这一格只有 230 宽（左边是六个页签）：写全部收入合计
-    main.count:SetText(string.format("%d 次  %s", total, Strip(CoinText(t.real))))
   elseif tab == "summary" then
-    local list = ApplyMainListSort("summary", DS.Summary(), false)
+    local list = ApplyMainListSort("summary", FilterMainList("summary", DS.Summary()), false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
@@ -2251,7 +2448,7 @@ local function RefreshList()
     local t = DS.Totals("all")
     main.count:SetText(string.format("%d 个副本  %s", total, Strip(CoinText(t.real))))
   elseif tab == "incomes" then
-    local rawList = DS.AllIncomes(allChars, incomeFilter)
+    local rawList = FilterMainList("incomes", DS.AllIncomes(allChars, incomeFilter))
     local sum, maxAmt = 0, 0
     for _, inc in ipairs(rawList) do
       local amt = inc.amount or 0
@@ -2272,7 +2469,7 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 笔  收入 %s", total, DS.Money(sum, true)))
   elseif tab == "expenses" then
-    local rawList = DS.AllExpenses(allChars, expenseFilter)
+    local rawList = FilterMainList("expenses", DS.AllExpenses(allChars, expenseFilter))
     local sum, maxAmt = 0, 0
     for _, ex in ipairs(rawList) do
       local amt = ex.amount or 0
@@ -2293,7 +2490,7 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 笔  花费 %s", total, DS.Money(sum)))
   elseif tab == "trades" then
-    local rawList = DS.AllTrades(allChars)
+    local rawList = FilterMainList("trades", DS.AllTrades(allChars))
     local sumNet, maxAmt = 0, 0
     for _, tr in ipairs(rawList) do
       local net = (tr.takeMoney or 0) - (tr.giveMoney or 0)
@@ -2315,7 +2512,7 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 笔  净收支 %s", total, Strip(CoinText(sumNet))))
   elseif tab == "valuables" then
-    local rawList = data.valuables or {}
+    local rawList = FilterMainList("valuables", data.valuables or {})
     local sum = 0
     for _, v in ipairs(rawList) do
       sum = sum + (v.v or 0)
@@ -2336,7 +2533,7 @@ local function RefreshList()
   elseif tab == "auction" then
     local sortBy = (DS.db and DS.db.settings and DS.db.settings.auctionSort) or "amount"
     local st = DS.AuctionTradeStats("all", time(), allChars, sortBy)
-    local list = ApplyMainListSort("auction", st.byItem or {}, false)
+    local list = ApplyMainListSort("auction", FilterMainList("auction", st.byItem or {}), false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     local maxProfit = 0
@@ -2355,7 +2552,7 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%s %s  待售 %d件", st.craftProfit >= 0 and "盈" or "亏", DS.Money(math.abs(st.craftProfit)), st.pendingCount))
   elseif tab == "farms" then
-    local rawList = (DS.data and DS.data.farms) or {}
+    local rawList = FilterMainList("farms", (DS.data and DS.data.farms) or {})
     local sumVal, maxVal = 0, 0
     for _, f in ipairs(rawList) do
       local v = (f.coin or 0) + (f.loot or 0)
@@ -2377,6 +2574,7 @@ local function RefreshList()
     main.count:SetText(string.format("%d 次  合计 %s", total, DS.Money(sumVal)))
   elseif tab == "raid" then
     local rawList, totalPaid, pricedCount = DS.RaidLootList(allChars)
+    rawList = FilterMainList("raid", rawList)
     local maxVal = 0
     for _, it in ipairs(rawList) do
       if (it.paid or 0) > maxVal then maxVal = it.paid end
@@ -2395,7 +2593,7 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 件(%d已定价)  %s", total, pricedCount, DS.Money(totalPaid)))
   else
-    local rawList = DS.Periods(tab, time(), allChars)
+    local rawList = FilterMainList(tab, DS.Periods(tab, time(), allChars))
     local sumReal, maxReal = 0, 0
     for _, r in ipairs(rawList) do
       local real = r.real or 0
@@ -2501,9 +2699,70 @@ local function RefreshLock()
   local list = DS.LockList()
   local now = time()
   local s = DS.db.settings
+  local gAll = s.lockGlobal and DS.GlobalLockStatus(now) or nil
+  if gAll and #list == 0 then
+    list = { gAll }
+  end
+  -- 表头：全本共享模式下三列的含义不同
+  if main.lockHead then
+    if gAll then
+      main.lockHead[1]:SetText(C.header .. "名额 / 副本|r")
+      main.lockHead[2]:SetText(C.header .. "状态|r")
+      main.lockHead[3]:SetText(C.header .. "释放时间|r")
+    else
+      main.lockHead[1]:SetText(C.header .. "副本|r")
+      main.lockHead[2]:SetText(C.header .. "倒计时|r")
+      main.lockHead[3]:SetText(C.header .. "几点能进|r")
+    end
+  end
+  -- 名额条
+  local sb = main.slotBar
+  if sb then
+    if gAll then
+      local limit = math.min(5, gAll.limit or 2)
+      local slots = gAll.activeSlots or {}
+      for i = 1, 5 do
+        local p = sb.pips[i]
+        if i <= limit then
+          local slot = slots[i]
+          if not slot then
+            p:SetColorTexture(0.25, 0.80, 0.35, 0.95)
+          elseif slot.inside then
+            p:SetColorTexture(0.95, 0.75, 0.20, 0.95)
+          else
+            p:SetColorTexture(0.90, 0.30, 0.30, 0.95)
+          end
+          p:Show()
+        else
+          p:Hide()
+        end
+      end
+      sb.text:ClearAllPoints()
+      sb.text:SetPoint("LEFT", sb, "LEFT", limit * 30 + 6, 0)
+      sb.text:SetWidth(440 - limit * 30 - 6)
+      local remain = math.max(0, (gAll.limit or 2) - (gAll.used or 0))
+      local msg
+      if gAll.blocked and gAll.nextAt then
+        msg = string.format("%s已爆本|r %s· %s 后（%s）可进新本|r", C.red, C.grey, DS.Clock(math.max(0, gAll.nextAt - now)), date("%H:%M", gAll.nextAt))
+      elseif gAll.blocked then
+        msg = string.format("%s名额已满|r %s· 出本后 %d 分钟释放|r", C.red, C.grey, s.window)
+      elseif remain == 1 and (gAll.limit or 2) > 1 then
+        msg = string.format("%s还能进 1 次新本|r %s· 用完要等释放|r", C.orange, C.grey)
+      else
+        msg = string.format("%s还能进 %d 次新本|r", C.green, remain)
+      end
+      sb.text:SetText(msg)
+      sb.tip = EntryTips(gAll, s)
+      sb:Show()
+    else
+      sb.tip = nil
+      sb:Hide()
+    end
+  end
   for i = 1, LOCK_ROWS do
     local line = main.lock[i]
     line.tip = nil
+    line.accent:Hide()
     local status = list[i]
     if i == LOCK_ROWS and #list > LOCK_ROWS then
       line.name:SetText(C.grey .. string.format("还有 %d 个副本在冷却", #list - LOCK_ROWS + 1))
@@ -2513,6 +2772,8 @@ local function RefreshLock()
     elseif status then
       line.tip = EntryTips(status, s)
       if status.globalMode then
+        line.accent:SetColorTexture(status.blocked and 0.9 or 0.25, status.blocked and 0.3 or 0.8, status.blocked and 0.3 or 0.35, 0.95)
+        line.accent:Show()
         SetText(line.name, string.format("全本共享 (已用 %d/%d)", status.used or 0, status.limit or 2))
         if status.blocked and status.nextAt then
           line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. " 后可进|r")
@@ -2670,30 +2931,57 @@ local function RefreshSettingsUI()
   if not settingsFrame or not DS.db then return end
   local s = DS.db.settings
   local c = settingsFrame.ctrls
-  c.rule5:SetText((s.limit == 5 and s.window == 60 and not s.lockByReset and not s.lockByLeave) and (C.gold .. "怀旧 5次/60分|r") or "怀旧 5次/60分")
-  c.rule10:SetText((s.limit == 10 and s.window == 60 and not s.lockByReset and not s.lockByLeave) and (C.gold .. "正式 10次/60分|r") or "正式 10次/60分")
-  c.rule1r:SetText((s.limit == 2 and s.window == 60 and s.lockByLeave and s.lockGlobal) and (C.gold .. "无限 2次/时(出本算)|r") or "无限 2次/时(出本算)")
-  c.rule1:SetText((s.limit == 1 and s.window == 60 and not s.lockByReset and not s.lockByLeave) and (C.gold .. "严格 1次/60分|r") or "严格 1次/60分")
+  local function OnOff(v)
+    return v and (C.green .. "开|r") or (C.grey .. "关|r")
+  end
+  local function Pick(btn, active, text)
+    btn.plain = text
+    SetTabButton(btn, active)
+  end
+  for _, p in ipairs(UI.RULE_CHOICES) do
+    local b = c["rule_" .. p.key]
+    if b then
+      Pick(b, UI.RuleIs(p), b.ruleText)
+    end
+  end
+  c.limitVal:SetText(string.format("%s%d次|r", C.gold, s.limit or 0))
+  c.windowVal:SetText(string.format("%s%d分|r", C.gold, s.window or 0))
+  c.leaveMode:SetText("计时起点：" .. (s.lockByLeave and (C.gold .. "出本|r") or (C.white .. "进本|r")))
+  c.globalMode:SetText("范围：" .. (s.lockGlobal and (C.gold .. "全本共享|r") or (C.white .. "单个副本|r")))
   for _, m in ipairs({ 15, 30, 60 }) do
-    local b = c["rst" .. m]
-    b:SetText((tonumber(s.resetMinutes) or 30) == m and (C.gold .. m .. "分钟|r") or (m .. "分钟"))
+    Pick(c["rst" .. m], (tonumber(s.resetMinutes) or 30) == m, m .. "分钟")
   end
-  c.raids:SetText("团队本计入爆本：" .. (s.countRaids and (C.green .. "开|r") or (C.grey .. "关|r")))
-  c.auction:SetText("拾取按拍卖行价：" .. (s.lootByAuction ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
-  c.sound:SetText("爆本解除提示音：" .. (s.soundAlert ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
-  c.announce:SetText("打完聊天栏播报：" .. (s.announce ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
-  c.epic:SetText("紫装默认高价值：" .. (s.epicValuable ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
-  c.autoScope:SetText("进出本自动切换：" .. (s.autoSwitchScope and (C.green .. "开|r") or (C.grey .. "关|r")))
-  if c.tsHelper then
-    c.tsHelper:SetText("专业侧边助手：" .. (s.tradeSkillHelper ~= false and (C.green .. "开|r") or (C.grey .. "关|r")))
+  c.lockWarn:SetText("用尽/释放弹窗：" .. OnOff(s.lockWarn ~= false))
+  c.sound:SetText("提示音：" .. OnOff(s.soundAlert ~= false))
+  for _, m in ipairs({ 0, 1, 3, 5 }) do
+    Pick(c["lead" .. m], (tonumber(s.releaseLead) or 1) == m, m == 0 and "不提前" or (m .. "分钟"))
   end
+  c.raids:SetText("团本计爆本：" .. OnOff(s.countRaids))
+  c.auction:SetText("按拍卖价估：" .. OnOff(s.lootByAuction ~= false))
+  c.announce:SetText("打完播报：" .. OnOff(s.announce ~= false))
+  c.epic:SetText("紫装高价值：" .. OnOff(s.epicValuable ~= false))
+  c.autoScope:SetText("自动切周期：" .. OnOff(s.autoSwitchScope))
+  c.tsHelper:SetText("专业助手：" .. OnOff(s.tradeSkillHelper ~= false))
   local vg = tonumber(s.valuableGold) or 50
   for _, g in ipairs({ 30, 50, 100, 200 }) do
-    local b = c["val" .. g]
-    b:SetText(vg == g and (C.gold .. g .. "金|r") or (g .. "金"))
+    Pick(c["val" .. g], vg == g, g .. "金")
   end
   c.hudMode:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
-  c.hudLock:SetText("锁定位置：" .. (s.hudLocked and (C.green .. "已锁定|r") or (C.grey .. "可拖动|r")))
+  c.hudLock:SetText("位置：" .. (s.hudLocked and (C.green .. "已锁定|r") or (C.grey .. "可拖动|r")))
+  c.minimap:SetText("小地图按钮：" .. OnOff(s.minimapBtn ~= false))
+  local sc = tonumber(s.hudScale) or 1
+  for _, v in ipairs({ 80, 90, 100, 110, 125 }) do
+    Pick(c["scale" .. v], math.abs(sc * 100 - v) < 1, v .. "%")
+  end
+  local fs = s.hudFont or HUD_FS
+  for _, v in ipairs({ 12, 13, 14, 15, 16 }) do
+    Pick(c["font" .. v], fs == v, v .. "号")
+  end
+  local a = tonumber(s.hudAlpha)
+  if a == nil then a = 0.82 end
+  for _, v in ipairs({ 0, 50, 82, 95 }) do
+    Pick(c["alpha" .. v], math.abs(a * 100 - v) < 2, v .. "%")
+  end
   if c.clear then
     c.clear:SetText(clearArmed > 0 and time() - clearArmed < 6 and (C.red .. "再点一次确认|r") or (C.red .. "清空历史|r"))
   end
@@ -2834,51 +3122,104 @@ end
 
 function UI.ShowSettings()
   if not settingsFrame then
-    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", 460, 498, C.gold .. "CH 收支账本 · 设置|r", "settingsPos")
+    local W, H = 660, 520
+    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", W, H, C.gold .. "CH 收支账本 · 设置|r", "settingsPos")
 
     local c = {}
     settingsFrame.ctrls = c
-    local function PutBtn(key, text, x, y, w, fn)
-      local b = Button(settingsFrame, text, w, 26, function()
+    local function PutBtn(key, text, x, y, w, fn, tip)
+      local b = Button(settingsFrame, text, w, 24, function()
         fn()
         RefreshSettingsUI()
         DS.Refresh()
       end)
       b:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", x, -y)
       c[key] = b
+      if tip then
+        AttachTip(b, tip)
+      end
+      return b
     end
+    local function Section(text, x, y, w)
+      AddText(settingsFrame, C.gold .. text .. "|r", x, y, w, 20, FS_SMALL)
+      Rule(settingsFrame, x, y + 20, w, C.accent[1], C.accent[2], C.accent[3], 0.30)
+    end
+    local function Label(text, x, y, w)
+      AddText(settingsFrame, C.grey .. text .. "|r", x, y + 4, w, 18, FS_SMALL)
+    end
+    local s = function() return DS.db.settings end
 
-    AddText(settingsFrame, C.gold .. "爆本规则（按区服一键切换）|r", 18, 52, 420, 20, FS_SMALL)
-    PutBtn("rule5", "", 18, 76, 96, function()
-      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockByLeave, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 5, 60, false, false, false, true
-    end)
-    PutBtn("rule10", "", 118, 76, 98, function()
-      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockByLeave, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 10, 60, false, false, false, true
-    end)
-    PutBtn("rule1r", "", 220, 76, 132, function()
-      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockByLeave, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 2, 60, false, true, true, true
-    end)
-    PutBtn("rule1", "", 356, 76, 86, function()
-      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockByLeave, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 1, 60, false, false, false, true
-    end)
+    -- 左栏：爆本规则 + 提醒
+    local LX, LW = 18, 300
+    Section("爆本规则（点一下切换）", LX, 50, LW)
+    local short = {
+      infinite = "无限服 全本共享2次/时(出本算)",
+      classic = "怀旧服 同副本5次/60分",
+      retail = "正式服 同副本10次/60分",
+      strict = "严格 同副本1次/60分",
+    }
+    for i, p in ipairs(UI.RULE_CHOICES) do
+      local b = PutBtn("rule_" .. p.key, "", LX, 76 + (i - 1) * 28, LW, function()
+        UI.ApplyRule(p)
+      end, { C.gold .. p.label .. "|r", "点击立即生效，倒计时与提醒按新规则重新计算" })
+      b.ruleText = short[p.key] or p.label
+    end
+    c.rule1r, c.rule5, c.rule10, c.rule1 = c.rule_infinite, c.rule_classic, c.rule_retail, c.rule_strict
 
-    AddText(settingsFrame, C.grey .. "自动重置倒计时：|r", 18, 114, 140, 20, FS_SMALL)
+    Label("次数", LX, 192, 36)
+    PutBtn("limitDec", "-", LX + 40, 192, 26, function()
+      s().limit = math.max(1, (s().limit or 1) - 1); s().ruleSet = true; DS.lockWatch = nil
+    end)
+    c.limitVal = AddText(settingsFrame, "", LX + 68, 196, 54, 18, FS_SMALL, "CENTER")
+    PutBtn("limitInc", "+", LX + 124, 192, 26, function()
+      s().limit = math.min(30, (s().limit or 1) + 1); s().ruleSet = true; DS.lockWatch = nil
+    end)
+    Label("时间窗", LX + 158, 192, 50)
+    PutBtn("windowDec", "-", LX + 206, 192, 26, function()
+      s().window = math.max(10, (s().window or 60) - 10); s().ruleSet = true; DS.lockWatch = nil
+    end)
+    c.windowVal = AddText(settingsFrame, "", LX + 234, 196, 38, 18, FS_SMALL, "CENTER")
+    PutBtn("windowInc", "+", LX + 274, 192, 26, function()
+      s().window = math.min(240, (s().window or 60) + 10); s().ruleSet = true; DS.lockWatch = nil
+    end)
+    PutBtn("leaveMode", "", LX, 222, 148, function()
+      s().lockByLeave = not s().lockByLeave; s().lockByReset = false; s().ruleSet = true; DS.lockWatch = nil
+    end, { C.gold .. "计时起点|r", "出本：从最终离开/重置副本的时刻起算（无限服实测）", "进本：从进入副本的时刻起算（怀旧/正式服）" })
+    PutBtn("globalMode", "", LX + 152, 222, 148, function()
+      s().lockGlobal = not s().lockGlobal; s().ruleSet = true; DS.lockWatch = nil
+    end, { C.gold .. "限制范围|r", "全本共享：全账号所有五人本共用名额（无限服）", "单个副本：每个副本各自计数" })
+
+    Label("自动重置倒计时：", LX, 254, 110)
     for i, m in ipairs({ 15, 30, 60 }) do
-      PutBtn("rst" .. m, "", 162 + (i - 1) * 76, 110, 70, function()
-        DS.db.settings.resetMinutes = m
+      PutBtn("rst" .. m, "", LX + 114 + (i - 1) * 62, 254, 58, function()
+        s().resetMinutes = m
       end)
     end
 
-    Rule(settingsFrame, 18, 146, 424, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(settingsFrame, C.gold .. "统计与提醒|r", 18, 156, 420, 20, FS_SMALL)
-    PutBtn("raids", "", 18, 180, 206, function()
-      DS.db.settings.countRaids = not DS.db.settings.countRaids
+    Section("爆本提醒", LX, 290, LW)
+    PutBtn("lockWarn", "", LX, 316, 172, function()
+      s().lockWarn = s().lockWarn == false and true or false
+    end, { C.gold .. "屏幕中央醒目提醒|r", "名额用完、即将释放、已释放时在屏幕中央弹出团队警告文字" })
+    PutBtn("sound", "", LX + 176, 316, 124, function()
+      s().soundAlert = s().soundAlert == false and true or false
     end)
-    PutBtn("auction", "", 236, 180, 206, function()
-      DS.db.settings.lootByAuction = DS.db.settings.lootByAuction == false and true or false
+    Label("释放前提醒：", LX, 346, 80)
+    for i, m in ipairs({ 0, 1, 3, 5 }) do
+      PutBtn("lead" .. m, "", LX + 82 + (i - 1) * 55, 346, 51, function()
+        s().releaseLead = m
+      end)
+    end
+
+    -- 右栏：统计 + 面板外观
+    local RX, RW = 342, 300
+    Section("统计", RX, 50, RW)
+    PutBtn("raids", "", RX, 76, 148, function()
+      s().countRaids = not s().countRaids
+    end, { C.gold .. "团队副本是否计入爆本|r" })
+    PutBtn("auction", "", RX + 152, 76, 148, function()
+      s().lootByAuction = s().lootByAuction == false and true or false
       DS.priceCache, DS.priceSource, DS.marketCache, DS.marketFrom = {}, {}, {}, {}
-    end)
-    AttachTip(c.auction, function()
+    end, function()
       return {
         C.gold .. "拾取参考估价方式|r",
         DS.PriceSourceStatus(),
@@ -2886,63 +3227,77 @@ function UI.ShowSettings()
         "关闭：全部按 NPC 商人收购价保守估算（仅作参考，不计入真实收入）",
       }
     end)
-    PutBtn("sound", "", 18, 212, 206, function()
-      DS.db.settings.soundAlert = DS.db.settings.soundAlert == false and true or false
-    end)
-    PutBtn("announce", "", 236, 212, 206, function()
-      DS.db.settings.announce = DS.db.settings.announce == false and true or false
-    end)
-    PutBtn("epic", "", 18, 244, 206, function()
-      DS.db.settings.epicValuable = DS.db.settings.epicValuable == false and true or false
-    end)
-    AttachTip(c.epic, { C.gold .. "紫装默认收录|r", "开启后，所有紫色及以上品质掉落均自动记入「高价值掉落」，不受金币阈值限制" })
-    PutBtn("autoScope", "", 236, 244, 206, function()
-      local nextVal = not DS.db.settings.autoSwitchScope
-      DS.db.settings.autoSwitchScope = nextVal
+    PutBtn("announce", "", RX, 104, 148, function()
+      s().announce = s().announce == false and true or false
+    end, { C.gold .. "打完一趟在聊天栏播报收益|r" })
+    PutBtn("epic", "", RX + 152, 104, 148, function()
+      s().epicValuable = s().epicValuable == false and true or false
+    end, { C.gold .. "紫装默认收录|r", "开启后，所有紫色及以上品质掉落均自动记入「高价值掉落」，不受金币阈值限制" })
+    PutBtn("autoScope", "", RX, 132, 148, function()
+      local nextVal = not s().autoSwitchScope
+      s().autoSwitchScope = nextVal
       if nextVal then
         local run = DS.data and DS.data.current
         DS.ApplyAutoSwitchScope(run and run.inside == true)
       end
-    end)
-    AttachTip(c.autoScope, { C.gold .. "自动切换统计周期|r", "开启后：进入副本自动切换为「本次」，离开副本自动切换为「今日」" })
-
-    PutBtn("tsHelper", "", 18, 276, 206, function()
-      DS.db.settings.tradeSkillHelper = DS.db.settings.tradeSkillHelper == false and true or false
-      if DS.db.settings.tradeSkillHelper == false and UI.HideTradeSkillHelper then
+    end, { C.gold .. "自动切换统计周期|r", "开启后：进入副本自动切换为「本次」，离开副本自动切换为「今日」" })
+    PutBtn("tsHelper", "", RX + 152, 132, 148, function()
+      s().tradeSkillHelper = s().tradeSkillHelper == false and true or false
+      if s().tradeSkillHelper == false and UI.HideTradeSkillHelper then
         UI.HideTradeSkillHelper()
       end
-    end)
-    AttachTip(c.tsHelper, { C.gold .. "专业技能侧边利润小助手|r", "开启后：打开裁缝/炼金/锻造等专业窗口时，自动在右侧展示当前最高利 Top 5 配方" })
-
-    AddText(settingsFrame, C.grey .. "高价值掉落阈值：|r", 18, 314, 140, 20, FS_SMALL)
+    end, { C.gold .. "专业技能侧边利润小助手|r", "开启后：打开裁缝/炼金/锻造等专业窗口时，自动在右侧展示当前最高利 Top 5 配方" })
+    Label("高价值阈值：", RX, 162, 80)
     for i, g in ipairs({ 30, 50, 100, 200 }) do
-      PutBtn("val" .. g, "", 162 + (i - 1) * 70, 310, 64, function()
-        DS.db.settings.valuableGold = g
+      PutBtn("val" .. g, "", RX + 82 + (i - 1) * 55, 162, 51, function()
+        s().valuableGold = g
       end)
     end
 
-    Rule(settingsFrame, 18, 346, 424, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(settingsFrame, C.gold .. "面板外观与位置|r", 18, 356, 420, 20, FS_SMALL)
-    PutBtn("hudMode", "", 18, 380, 136, function()
+    Section("面板外观与位置", RX, 198, RW)
+    PutBtn("hudMode", "", RX, 224, 148, function()
       DS.Slash("hud")
+    end, { C.gold .. "常驻面板显示方式|r", "依次切换：常驻 → 副本内 → 不显示" })
+    PutBtn("hudLock", "", RX + 152, 224, 148, function()
+      s().hudLocked = not s().hudLocked
     end)
-    PutBtn("hudLock", "", 160, 380, 142, function()
-      DS.db.settings.hudLocked = not DS.db.settings.hudLocked
-    end)
-    PutBtn("resetPos", "重置面板位置", 308, 380, 134, function()
+    PutBtn("resetPos", "重置面板位置", RX, 252, 148, function()
       UI.ResetPos()
     end)
-
-    Rule(settingsFrame, 18, 416, 424, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(settingsFrame, C.grey .. "存档瘦身：压缩 90 天前零散明细（保留高价值）|r", 18, 426, 300, 20, FS_SMALL)
-    PutBtn("archive", "归档清理", 326, 422, 116, function()
-      DS.Slash("archive 90")
+    PutBtn("minimap", "", RX + 152, 252, 148, function()
+      s().minimapBtn = s().minimapBtn == false and true or false
+      UpdateMinimapBtn()
     end)
-    AttachTip(c.archive, { C.gold .. "历史明细归档与存档瘦身|r", "将超过 90 天的零散拾取、副本和普通流水压缩为按天统计", "保留全部高价值物品记录，且按天/周/月/合计数据不丢失" })
+    Label("缩放：", RX, 282, 40)
+    for i, v in ipairs({ 80, 90, 100, 110, 125 }) do
+      PutBtn("scale" .. v, "", RX + 42 + (i - 1) * 52, 282, 48, function()
+        s().hudScale = v / 100
+        UI.ApplyHudScale()
+      end)
+    end
+    Label("字号：", RX, 310, 40)
+    for i, v in ipairs({ 12, 13, 14, 15, 16 }) do
+      PutBtn("font" .. v, "", RX + 42 + (i - 1) * 52, 310, 48, function()
+        s().hudFont = v
+        UI.RebuildHud()
+      end)
+    end
+    Label("背景：", RX, 338, 40)
+    for i, v in ipairs({ 0, 50, 82, 95 }) do
+      PutBtn("alpha" .. v, "", RX + 42 + (i - 1) * 65, 338, 61, function()
+        s().hudAlpha = v / 100
+        ApplyHudAlpha()
+      end)
+    end
 
-    Rule(settingsFrame, 18, 454, 424, C.border[1], C.border[2], C.border[3], 0.35)
-    AddText(settingsFrame, C.grey .. "危险操作：清空当前角色全部历史与台账|r", 18, 464, 300, 20, FS_SMALL)
-    PutBtn("clear", C.red .. "清空历史|r", 326, 460, 116, function()
+    -- 底部：数据维护
+    Rule(settingsFrame, 18, 414, W - 36, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(settingsFrame, C.grey .. "存档瘦身：压缩 90 天前零散明细（保留高价值）|r", 18, 428, 380, 20, FS_SMALL)
+    PutBtn("archive", "归档清理", W - 18 - 130, 424, 130, function()
+      DS.Slash("archive 90")
+    end, { C.gold .. "历史明细归档与存档瘦身|r", "将超过 90 天的零散拾取、副本和普通流水压缩为按天统计", "保留全部高价值物品记录，且按天/周/月/合计数据不丢失" })
+    AddText(settingsFrame, C.grey .. "危险操作：清空当前角色全部历史与台账|r", 18, 462, 380, 20, FS_SMALL)
+    PutBtn("clear", C.red .. "清空历史|r", W - 18 - 130, 458, 130, function()
       if clearArmed > 0 and time() - clearArmed < 6 then
         clearArmed = 0
         DS.Slash("reset 确认")
@@ -2957,8 +3312,8 @@ function UI.ShowSettings()
           end)
         end
       end
-    end)
-    AttachTip(c.clear, { C.red .. "清空当前角色数据|r", "清空副本记录、爆本计时、高价值掉落与花费明细", "需在 6 秒内连续点击两次确认，防止误删" })
+    end, { C.red .. "清空当前角色数据|r", "清空副本记录、爆本计时、高价值掉落与花费明细", "需在 6 秒内连续点击两次确认，防止误删" })
+    AddText(settingsFrame, C.dim .. "所有设置即时生效；悬停按钮可查看说明|r", 18, 492, W - 36, 18, FS_SMALL)
   end
   RefreshSettingsUI()
   settingsFrame:Show()
@@ -3032,7 +3387,11 @@ function UI.RefreshMain()
     B.charScope:SetText(allChars and "全部角色" or "当前角色")
   end
   if B.filter then
-    if tab == "expenses" then
+    if tab == "history" then
+      local label = UI.HISTORY_LABEL[UI.historyFilter] or "全部"
+      B.filter:SetText("筛选：" .. label)
+      B.filter:Show()
+    elseif tab == "expenses" then
       local label = expenseFilter == "all" and "全部" or (DS.EXPENSE_LABEL[expenseFilter] or expenseFilter)
       B.filter:SetText("筛选：" .. label)
       B.filter:Show()
@@ -4102,12 +4461,34 @@ local function BuildMain()
   main.topInfo = AddText(top, "", 16, 74, MAIN_W - 40 - 32, 18, FS_SMALL, "RIGHT")
 
   -- 爆本计时（左半区 x=20..662，右侧 x=672..890 留给净值趋势卡片）
-  AddText(main, C.gold .. "爆本计时", 20, Y.LOCK_TITLE, 200, 22, FS_SECTION)
+  AddText(main, C.gold .. "爆本计时", 20, Y.LOCK_TITLE, 86, 22, FS_SECTION)
   B.gphRank = Button(main, "效率排行", 88, 22, function()
     UI.ShowGphRanking()
   end)
   B.gphRank:SetPoint("TOPLEFT", main, "TOPLEFT", 574, -(Y.LOCK_TITLE - 2))
   AttachTip(B.gphRank, { C.gold .. "副本与野外 GPH 效率对比榜|r", "把刷本与野外 Farm 合并排行，直观对比每小时收益及核心产出" })
+  -- 全本共享名额条：每个名额一格（绿=空闲，金=本内进行中，红=冷却中），右边一句话说清现在能不能进
+  do
+    local sb = CreateFrame("Frame", nil, main)
+    sb:SetSize(440, 20)
+    sb:SetPoint("TOPLEFT", main, "TOPLEFT", 112, -(Y.LOCK_TITLE + 1))
+    sb:EnableMouse(true)
+    sb.pips = {}
+    for i = 1, 5 do
+      local p = sb:CreateTexture(nil, "ARTWORK")
+      p:SetSize(26, 10)
+      p:SetPoint("LEFT", sb, "LEFT", (i - 1) * 30, 0)
+      p:SetColorTexture(0.3, 0.3, 0.3, 0.6)
+      p:Hide()
+      sb.pips[i] = p
+    end
+    sb.text = Text(sb, FS_SMALL)
+    sb.text:SetPoint("LEFT", sb, "LEFT", 64, 0)
+    sb.text:SetSize(370, 20)
+    sb:SetScript("OnEnter", DS.Try("提示", ShowTip))
+    sb:SetScript("OnLeave", DS.Try("提示", HideTip))
+    main.slotBar = sb
+  end
   Rule(main, 20, Y.LOCK_HEAD + 20, 642, C.border[1], C.border[2], C.border[3], 0.35)
   main.headers = {}
   main.lockHead = {
@@ -4122,11 +4503,25 @@ local function BuildMain()
     line:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -(Y.LOCK + (i - 1) * Y.LOCK_STEP))
     line:EnableMouse(true)
     Shade(line, 1, 1, 1, i % 2 == 0 and 0.04 or 0)
+    line.hl = Shade(line, 1, 0.85, 0.35, 0.10)
+    line.hl:Hide()
+    line.accent = line:CreateTexture(nil, "OVERLAY")
+    line.accent:SetPoint("TOPLEFT", line, "TOPLEFT", 0, 0)
+    line.accent:SetPoint("BOTTOMLEFT", line, "BOTTOMLEFT", 0, 0)
+    line.accent:SetWidth(3)
+    line.accent:SetColorTexture(0.3, 0.8, 0.3, 0.9)
+    line.accent:Hide()
     line.name = AddText(line, "", 8, 1, 292, 24, FS_BODY)
     line.left = AddText(line, "", 316, 1, 120, 24, FS_BODY, "RIGHT")
     line.at = AddText(line, "", 446, 1, 174, 24, FS_BODY, "RIGHT")
-    line:SetScript("OnEnter", DS.Try("提示", ShowTip))
-    line:SetScript("OnLeave", DS.Try("提示", HideTip))
+    line:SetScript("OnEnter", DS.Try("提示", function(self)
+      if self.tip then self.hl:Show() end
+      ShowTip(self)
+    end))
+    line:SetScript("OnLeave", DS.Try("提示", function(self)
+      self.hl:Hide()
+      HideTip()
+    end))
     main.lock[i] = line
   end
   main.blocked = AddText(main, "", 28, Y.BLOCKED, 498, 20, FS_SMALL)
@@ -4302,7 +4697,14 @@ local function BuildMain()
   AddTab("auction", "拍卖行买卖", 82, 517)
   AddTab("farms", "野外Farm", 72, 602)
   AddTab("raid", "团本记录", 68, 677)
-  main.count = AddText(main, "", 20, Y.COUNT, MAIN_W - 40, 20, FS_SMALL, "RIGHT")
+  main.searchBox = CreateSearchBox(main, 20, Y.COUNT - 1, 230, "搜索副本 / 物品 / 明细...", function(q)
+    if (UI.mainQuery or "") ~= q then
+      UI.mainQuery = q
+      page = 1
+      RefreshList()
+    end
+  end)
+  main.count = AddText(main, "", 260, Y.COUNT, MAIN_W - 280, 20, FS_SMALL, "RIGHT")
 
   -- 列表的表头和行（表头支持左键点击排序）。主窗口支持鼠标滚轮上下翻页
   BindWheelPaging(main, function(step)
@@ -4426,7 +4828,16 @@ local function BuildMain()
   AttachTip(B.craftProfit, { C.gold .. "配方制造实时利润榜|r", "对比材料均价成本与 AH 最新一口价，计算扣 5% 手续费净利" })
 
   B.filter = Button(main, "筛选：全部", 114, 30, function()
-    if tab == "incomes" then
+    if tab == "history" then
+      local nextIdx = 1
+      for i, k in ipairs(UI.HISTORY_FILTERS) do
+        if k == UI.historyFilter then
+          nextIdx = i % #UI.HISTORY_FILTERS + 1
+          break
+        end
+      end
+      UI.historyFilter = UI.HISTORY_FILTERS[nextIdx]
+    elseif tab == "incomes" then
       local nextIdx = 1
       for i, k in ipairs(INCOME_FILTERS) do
         if k == incomeFilter then
@@ -4453,7 +4864,7 @@ local function BuildMain()
     UI.RefreshMain()
   end)
   B.filter:SetPoint("TOPLEFT", main, "TOPLEFT", 454, -Y.BOTTOM)
-  AttachTip(B.filter, { C.gold .. "筛选 / 排序明细|r", "在收入/花费页签下切换类别；在拍卖行页签下切换按总金额或时间（最新在前）排序" })
+  AttachTip(B.filter, { C.gold .. "筛选 / 排序明细|r", "在历史/收入/花费页签下切换时间或类别；在拍卖行页签下切换按总金额或时间（最新在前）排序" })
   B.filter:Hide()
 
   B.charScope = Button(main, "当前角色", 88, 30, function()
@@ -4557,6 +4968,12 @@ end
 function UI.ResetFilters()
   allChars = false
   expenseFilter = "all"
+  incomeFilter = "all"
+  UI.historyFilter = "all"
+  UI.mainQuery = ""
+  if main and main.searchBox and main.searchBox.SetQuery then
+    main.searchBox:SetQuery("")
+  end
 end
 
 -- 给诊断和测试用的
