@@ -24,8 +24,9 @@ _G.CHGoldStats = DS
 local PREFIX = "|cff33ccff[CH账本]|r "
 
 local DEFAULT_SETTINGS = {
-  limit = 1, -- 同一个副本在 window 分钟内最多进几次（默认严格 1 次/60 分）
+  limit = 1, -- 同一个副本在 window 分钟内最多进/重置几次（默认 1 次/60 分）
   window = 60, -- 计时的窗口，分钟
+  lockByReset = false, -- 为 true 时按“每 window 分钟最多重置 limit 次”计算（如无限服：1 小时可重置 1 次 = 可打原本 + 重置进第 2 趟，从重置/第 2 趟起算锁 1 小时）
   resetMinutes = 60, -- 副本进去以后多久自动重置（默认 60 分钟）
   hud = "always", -- 面板：always 一直显示（默认），instance 只在副本里显示，off 不显示
   minRun = 60, -- 在副本里待的时间不到这么多秒的，不记进历史（进本的次数照记）
@@ -369,6 +370,7 @@ function DS.Data()
   end
   d.runs = d.runs or {}
   d.entries = d.entries or {}
+  d.resetLog = d.resetLog or {} -- [副本] = { at, ... } 主动点击重置/服务器报告重置的时刻，用于按重置次数算爆本
   d.blocked = d.blocked or {}
   d.resetAt = d.resetAt or {} -- [副本] = 服务器说“已重置”的时刻（"*" 表示主动点击重置所有副本）
   d.activeCD = d.activeCD or {} -- [副本] = 最近一次未重置副本的 CD 信息（用于识别灭团/出本重进同一 CD）
@@ -546,16 +548,54 @@ local function RunTitle(run)
 end
 DS.RunTitle = RunTitle
 
--- 某个副本现在的爆本状态：window 分钟内进了几次、按规则现在能不能进、最早什么时候空出一次
+function DS.RecordResetEvent(group, nowTime)
+  local data = DS.data
+  if not data or not Text(group) or group == "" then
+    return false
+  end
+  nowTime = nowTime or time()
+  local entries = data.entries and data.entries[group]
+  if type(entries) ~= "table" or #entries == 0 then
+    return false
+  end
+  local lastEntry = entries[#entries]
+  if not lastEntry or (nowTime - (lastEntry.at or 0)) > (DS.db and DS.db.settings and DS.db.settings.window or 60) * 60 then
+    return false
+  end
+  data.resetLog = data.resetLog or {}
+  local rlog = data.resetLog[group]
+  if type(rlog) ~= "table" then
+    rlog = {}
+    data.resetLog[group] = rlog
+  end
+  local prev = rlog[#rlog]
+  -- 防止连点两次“重置所有副本”或同时触发 ResetInstances + 系统提示导致重复记 1 次重置
+  if prev and (nowTime - prev <= 5 or prev >= lastEntry.at) then
+    return false
+  end
+  rlog[#rlog + 1] = nowTime
+  data.resetAt = data.resetAt or {}
+  data.resetAt[group] = nowTime
+  if type(data.activeCD) == "table" then
+    data.activeCD[group] = nil
+  end
+  return true
+end
+
+-- 某个副本现在的爆本状态：window 分钟内进了几次（或重置了几次）、按规则现在能不能进、最早什么时候空出一次
 function DS.LockStatus(group, now)
   now = now or time()
   local s = DS.db.settings
   local window = s.window * 60
+  local limit = math.max(1, s.limit)
+  local byReset = s.lockByReset == true
   local list = (DS.data and DS.data.entries[group]) or {}
   local used, oldest, last = 0, nil, nil
+  local winEntries = {}
   for _, e in ipairs(list) do
     if now - e.at < window then
       used = used + 1
+      winEntries[#winEntries + 1] = e.at
       if not oldest or e.at < oldest then
         oldest = e.at
       end
@@ -563,6 +603,57 @@ function DS.LockStatus(group, now)
     if not last or e.at > last then
       last = e.at
     end
+  end
+  table.sort(winEntries)
+
+  local blocked, nextAt, nextLeft
+  local usedResets = 0
+  if byReset then
+    -- 按“重置次数”计算（例如无限服 1 小时可重置 1 次）：
+    -- 第 1 次进本占用初始进度（不消耗重置）；点重置或进入第 2+ 次新本才真正消耗 1 次重置名额，并从消耗时刻起算 window 冷却
+    local rlog = (DS.data and DS.data.resetLog and DS.data.resetLog[group]) or {}
+    local winResets = {}
+    for _, rt in ipairs(rlog) do
+      if now - rt < window then
+        winResets[#winResets + 1] = rt
+      end
+    end
+    table.sort(winResets)
+
+    local consumes = {}
+    local rIdx = 1
+    for i = 1, #winEntries - 1 do
+      local eCur, eNext = winEntries[i], winEntries[i + 1]
+      local matchedR = nil
+      while rIdx <= #winResets and winResets[rIdx] <= eNext do
+        if winResets[rIdx] >= eCur and not matchedR then
+          matchedR = winResets[rIdx]
+        end
+        rIdx = rIdx + 1
+      end
+      consumes[#consumes + 1] = matchedR or eNext
+    end
+    -- 若最后一次进本之后已经主动点过重置（准备进下一趟），该重置名额也已消耗
+    if #winEntries > 0 then
+      local lastE = winEntries[#winEntries]
+      while rIdx <= #winResets do
+        if winResets[rIdx] >= lastE then
+          consumes[#consumes + 1] = winResets[rIdx]
+          break
+        end
+        rIdx = rIdx + 1
+      end
+    end
+    table.sort(consumes)
+    usedResets = #consumes
+    blocked = usedResets >= limit
+    local oldestConsume = consumes[1]
+    nextAt = oldestConsume and (oldestConsume + window) or nil
+    nextLeft = oldestConsume and math.max(0, oldestConsume + window - now) or 0
+  else
+    blocked = used >= limit
+    nextAt = oldest and (oldest + window) or nil
+    nextLeft = oldest and math.max(0, oldest + window - now) or 0
   end
   -- 自动重置：副本在“这一轮”第一次进本的 resetMinutes 分钟后重置，之后再进去就是新的一轮。
   -- 进去一下就出来、隔一会儿又进去，只要离这一轮的第一次还不到 resetMinutes 分钟，算同一轮；
@@ -599,10 +690,10 @@ function DS.LockStatus(group, now)
     dungeon = DS.KnownDungeon(group)
   end
   return {
-    group = group, used = used, limit = math.max(1, s.limit), window = window, last = last,
-    blocked = used >= math.max(1, s.limit),
-    nextAt = oldest and (oldest + window) or nil, -- 最近这一次过期的时刻
-    nextLeft = oldest and math.max(0, oldest + window - now) or 0, -- 还有多久空出一次
+    group = group, used = used, usedResets = usedResets, resetMode = byReset, limit = limit, window = window, last = last,
+    blocked = blocked,
+    nextAt = nextAt, -- 最近这一次过期的时刻
+    nextLeft = nextLeft, -- 还有多久空出一次
     count = #list,
     resetAt = (resetFrom and not resetDone) and (resetFrom + resetSecs) or nil, -- 什么时候自动重置
     resetLeft = (resetFrom and not resetDone) and math.max(0, resetFrom + resetSecs - now) or 0, -- 还有多久自动重置
@@ -625,6 +716,18 @@ function DS.PurgeEntries(now)
     end
     if #list == 0 then
       DS.data.entries[group] = nil
+    end
+  end
+  if type(DS.data.resetLog) == "table" then
+    for group, rlog in pairs(DS.data.resetLog) do
+      for i = #rlog, 1, -1 do
+        if now - rlog[i] > keep then
+          table.remove(rlog, i)
+        end
+      end
+      if #rlog == 0 then
+        DS.data.resetLog[group] = nil
+      end
     end
   end
 end
@@ -1933,9 +2036,14 @@ function DS.HookSpendSources()
     pcall(hooksecurefunc, "ResetInstances", function()
       local data = DS.data or (DS.ready and DS.Data()) or nil
       if data then
+        local now = time()
         data.resetAt = data.resetAt or {}
-        data.resetAt["*"] = time()
+        data.resetAt["*"] = now
         data.activeCD = {}
+        local lastGrp = DS.LastGroup and DS.LastGroup() or nil
+        if lastGrp and DS.RecordResetEvent then
+          DS.RecordResetEvent(lastGrp, now)
+        end
       end
     end)
   end
@@ -6916,6 +7024,9 @@ function DS.OnResetMessage(text)
   local group = DS.Group(name)
   data.resetAt = data.resetAt or {}
   data.resetAt[group] = time()
+  if DS.RecordResetEvent then
+    DS.RecordResetEvent(group, data.resetAt[group])
+  end
   if type(data.activeCD) == "table" then
     data.activeCD[group] = nil
   end
@@ -7132,6 +7243,17 @@ end
 -- 一行爆本状态的文字，带颜色
 function DS.LockText(status, now)
   now = now or time()
+  if status.resetMode then
+    local text = string.format("%s  %d 分钟内已重置 %d/%d 次", DS.Cut(status.group, 14), DS.db.settings.window, status.usedResets or 0, status.limit)
+    if (status.usedResets or 0) == 0 then
+      text = text .. string.format("  |cff33dd33还可重置 %d 次|r", status.limit)
+    elseif status.blocked and status.nextAt then
+      text = text .. string.format("  |cffff5050%s 后可再重置（%s）|r", DS.Clock(status.nextAt - now), ClockText(status.nextAt))
+    elseif status.nextAt then
+      text = text .. string.format("  |cff33dd33还可重置|r  |cff888888%s 后空出一次|r", DS.Clock(status.nextAt - now))
+    end
+    return text
+  end
   local text = string.format("%s  %d 分钟内已进 %d/%d 次", DS.Cut(status.group, 14), DS.db.settings.window, status.used, status.limit)
   if status.used == 0 then
     text = text .. "  |cff33dd33现在可以进|r"
@@ -7384,17 +7506,30 @@ function DS.Slash(input)
     DS.Print("面板：" .. (names[s.hud] or s.hud) .. "。点面板打开主窗口，可以拖着走。")
     DS.Refresh()
   elseif cmd == "rule" then
+    local countR, minutesR = rest:match("^(%d+)[rR]%s+(%d+)$")
     local count, minutes = rest:match("^(%d+)%s+(%d+)$")
     if rest == "" then
-      DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟", s.window, s.limit))
+      if s.lockByReset then
+        DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多重置 %d 次（可打初始+重置1次）。改：/chgs rule 次数 分钟 或 /chgs rule 1r 60", s.window, s.limit))
+      else
+        DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟（或 /chgs rule 1r 60 按重置算）", s.window, s.limit))
+      end
+    elseif countR then
+      s.limit = math.max(1, tonumber(countR))
+      s.window = math.max(1, tonumber(minutesR))
+      s.lockByReset = true
+      s.ruleSet = true
+      DS.Print(string.format("爆本规则改成：同一个副本 %d 分钟内最多重置 %d 次（按重置次数计算）。", s.window, s.limit))
+      DS.Refresh()
     elseif count then
       s.limit = math.max(1, tonumber(count))
       s.window = math.max(1, tonumber(minutes))
+      s.lockByReset = false
       s.ruleSet = true -- 自己改过，以后默认值变了也不动它
       DS.Print(string.format("爆本规则改成：同一个副本 %d 分钟内最多进 %d 次。", s.window, s.limit))
       DS.Refresh()
     else
-      DS.Print("用法：/chgs rule 次数 分钟，例如 /chgs rule 5 60。")
+      DS.Print("用法：/chgs rule 次数 分钟（如 /chgs rule 5 60），或 /chgs rule 1r 60（1小时1次重置）。")
     end
   elseif cmd == "share" then
     if rest == "" then
@@ -7458,7 +7593,7 @@ function DS.Slash(input)
     DS.Print(s.countRaids and "团队副本的进本次数也记入爆本计时。" or "团队副本的进本次数不记入爆本计时。")
   elseif cmd == "reset" then
     if rest == "确认" then
-      DS.data.runs, DS.data.entries, DS.data.blocked, DS.data.resetAt, DS.data.activeCD = {}, {}, {}, {}, {}
+      DS.data.runs, DS.data.entries, DS.data.resetLog, DS.data.blocked, DS.data.resetAt, DS.data.activeCD = {}, {}, {}, {}, {}, {}
       DS.data.valuables = {}
       DS.data.ledger = {}
       DS.data.incomes = {}
