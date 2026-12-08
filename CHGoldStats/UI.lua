@@ -125,6 +125,14 @@ local COLS = {
     { x = 516, w = 132, title = "拾取参考", right = true },
     { x = 654, w = 116, title = "每小时", right = true },
   },
+  raid = {
+    { x = 0, w = 96, title = "时间" },
+    { x = 102, w = 128, title = "团本" },
+    { x = 236, w = 236, title = "获得物品" },
+    { x = 478, w = 44, title = "数量", right = true },
+    { x = 528, w = 132, title = "入手价格", right = true },
+    { x = 666, w = 104, title = "来源/对象", right = true },
+  },
 }
 -- 按天、按周、按月的页签：页签上的字、列表第一列的标题
 local PERIOD_TABS = {
@@ -1817,6 +1825,151 @@ local function FillFarm(row, rec, maxAmt)
   row:Show()
 end
 
+local raidPricePopup
+function UI.RaidPricePopup()
+  return raidPricePopup
+end
+
+function UI.OpenRaidPricePopup(item)
+  if not item then
+    return nil
+  end
+  local raw = item.raw or item
+  if not raidPricePopup then
+    local f = Panel("CHGoldStatsRaidPricePopup", main or UIParent, 330, 152)
+    f:SetFrameStrata("FULLSCREEN_DIALOG")
+    f:SetPoint("CENTER", main or UIParent, "CENTER", 0, 20)
+    MakeDraggable(f)
+    Rule(f, 16, 36, 298, C.accent[1], C.accent[2], C.accent[3], 0.45)
+    f.title = AddText(f, C.gold .. L("设置 G 团入手价格"), 16, 12, 240, 20, FS_SECTION)
+    Button(f, "X", 20, 20, function() f:Hide() end):SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -10)
+    f.itemText = AddText(f, "", 16, 44, 298, 20, FS_CELL)
+    AddText(f, C.grey .. "输入价格（纯数字默认金，如 500 或 500金20银）：", 16, 68, 298, 18, FS_SMALL)
+
+    local box = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+    box:SetSize(286, 24)
+    box:SetPoint("TOPLEFT", f, "TOPLEFT", 22, -90)
+    box:SetAutoFocus(true)
+    if box.SetMaxLetters then box:SetMaxLetters(24) end
+    f.editBox = box
+
+    local function CommitPrice()
+      local target = f.targetEntry
+      if not target then return end
+      local txt = DS.Trim(box:GetText() or "")
+      if txt == "" then
+        DS.SetRaidLootPrice(target, 0)
+        f:Hide()
+        return
+      end
+      local copper = DS.ParseGoldInput(txt)
+      if copper == nil then
+        DS.Print("价格格式无法识别，请输入例如 500、500.5 或 500金20银。")
+        return
+      end
+      DS.SetRaidLootPrice(target, copper)
+      f:Hide()
+    end
+
+    box:SetScript("OnEnterPressed", CommitPrice)
+    box:SetScript("OnEscapePressed", function() f:Hide() end)
+
+    local bOk = Button(f, "确定", 80, 22, CommitPrice)
+    bOk:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    local bClear = Button(f, "清空价格", 86, 22, function()
+      if f.targetEntry then
+        DS.SetRaidLootPrice(f.targetEntry, 0)
+      end
+      f:Hide()
+    end)
+    bClear:SetPoint("LEFT", bOk, "RIGHT", 10, 0)
+    local bCancel = Button(f, "取消", 72, 22, function() f:Hide() end)
+    bCancel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -18, 12)
+    raidPricePopup = f
+  end
+  raidPricePopup.targetEntry = raw
+  local dispName = (raw.link and raw.link ~= "" and raw.link) or raw.name or "团本物品"
+  raidPricePopup.itemText:SetText(string.format("%s ×%d  (%s)", dispName, raw.qty or 1, raw.raid or "团队副本"))
+  local curPaid = tonumber(raw.paid) or 0
+  if curPaid > 0 then
+    local g = curPaid / 10000
+    if curPaid % 10000 == 0 then
+      raidPricePopup.editBox:SetText(tostring(math.floor(g)))
+    else
+      raidPricePopup.editBox:SetText(string.format("%.2f", g))
+    end
+  else
+    raidPricePopup.editBox:SetText("")
+  end
+  raidPricePopup:Show()
+  if raidPricePopup.editBox.SetFocus then
+    raidPricePopup.editBox:SetFocus()
+  end
+  if raidPricePopup.editBox.HighlightText then
+    raidPricePopup.editBox:HighlightText()
+  end
+  return raidPricePopup
+end
+
+local function RaidLootTip(item)
+  local disp = item.link or item.name or (item.id and DS.ItemName(item.id)) or "团本物品"
+  local lines = {
+    disp .. ((item.qty or 1) > 1 and (" ×" .. item.qty) or ""),
+    string.format("%s团本：|r%s   %s时间：|r%s", C.dim, item.raid or "团队副本", C.dim, date("%m-%d %H:%M", item.at or 0)),
+  }
+  if (item.paid or 0) > 0 then
+    local fromStr = item.priceFrom == "trade" and "交易自动记录" or "手动设置"
+    lines[#lines + 1] = string.format("%s入手价格：|r%s%s|r（%s）", C.dim, C.gold, DS.Money(item.paid), fromStr)
+  else
+    lines[#lines + 1] = C.grey .. "入手价格：待设置|r"
+  end
+  if item.partner and item.partner ~= "" then
+    lines[#lines + 1] = string.format("%s交易对象：|r%s", C.dim, item.partner)
+  end
+  if item.id and DS.CurrentAssetPrice then
+    local ref = DS.CurrentAssetPrice(item.id)
+    if ref and ref > 0 then
+      lines[#lines + 1] = string.format("%s参考市价：|r%s", C.dim, DS.Money(ref))
+    end
+  end
+  lines[#lines + 1] = C.dim .. "左键点击：设置/修改价格  ·  Shift+右键：删除记录|r"
+  return lines
+end
+
+local function FillRaidLoot(row, item, maxAmt)
+  row.cells[1]:SetText(C.grey .. date("%m-%d %H:%M", item.at or 0) .. "|r")
+  local raidLabel = item.raid or "团队副本"
+  if item.char then raidLabel = item.char .. "·" .. raidLabel end
+  row.cells[2]:SetText(DS.Cut(raidLabel, 14))
+  local itemName = item.link or item.name or (item.id and DS.ItemName(item.id)) or "团本物品"
+  row.cells[3]:SetText(itemName)
+  row.cells[4]:SetText(C.gold .. tostring(item.qty or 1) .. "|r")
+  if (item.paid or 0) > 0 then
+    row.cells[5]:SetText(C.gold .. DS.Money(item.paid) .. "|r")
+  else
+    row.cells[5]:SetText(C.grey .. "点击设置|r")
+  end
+  local srcText = ""
+  if item.priceFrom == "trade" then
+    srcText = C.green .. (item.partner and DS.Cut(item.partner, 8) or "交易检测") .. "|r"
+  elseif item.priceFrom == "manual" then
+    srcText = C.gold .. "手动设置|r"
+  elseif item.partner then
+    srcText = C.dim .. DS.Cut(item.partner, 10) .. "|r"
+  else
+    srcText = C.dim .. "掉落获得|r"
+  end
+  row.cells[6]:SetText(srcText)
+  row.tip = RaidLootTip(item)
+  row.record, row.recordKind = item, "raidLoot"
+  if maxAmt and maxAmt > 0 and (item.paid or 0) > 0 then
+    SetRowBar(row, COLS.raid[5], (item.paid or 0) / maxAmt, 0.90, 0.65, 0.15, 0.18)
+  else
+    SetRowBar(row, nil)
+  end
+  row:Show()
+end
+
 -- 切换页签：列的位置和标题跟着换（表头与数据列共用同一套坐标/宽度）
 local function ApplyColLayout(fs, parent, col)
   fs:ClearAllPoints()
@@ -1918,6 +2071,13 @@ local function MainColValue(tName, colIdx, item)
     elseif colIdx == 4 then return item.coin or 0
     elseif colIdx == 5 then return tot
     else return ph end
+  elseif tName == "raid" then
+    if colIdx == 1 then return item.at or 0
+    elseif colIdx == 2 then return tostring(item.raid or "")
+    elseif colIdx == 3 then return tostring(item.name or "")
+    elseif colIdx == 4 then return item.qty or 1
+    elseif colIdx == 5 then return item.paid or 0
+    else return tostring(item.priceFrom or "") end
   else
     -- day / week / month
     if colIdx == 1 then return item.start or 0
@@ -2150,6 +2310,25 @@ local function RefreshList()
       end
     end
     main.count:SetText(string.format("%d 次  合计 %s", total, DS.Money(sumVal)))
+  elseif tab == "raid" then
+    local rawList, totalPaid, pricedCount = DS.RaidLootList(allChars)
+    local maxVal = 0
+    for _, it in ipairs(rawList) do
+      if (it.paid or 0) > maxVal then maxVal = it.paid end
+    end
+    local list = ApplyMainListSort("raid", rawList, false)
+    total = #list
+    page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    for i = 1, ROWS do
+      local item = list[(page - 1) * ROWS + i]
+      rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
+      if item then
+        FillRaidLoot(rows[i], item, maxVal)
+      else
+        rows[i]:Hide()
+      end
+    end
+    main.count:SetText(string.format("%d 件(%d已定价)  %s", total, pricedCount, DS.Money(totalPaid)))
   else
     local rawList = DS.Periods(tab, time(), allChars)
     local sumReal, maxReal = 0, 0
@@ -3972,7 +4151,7 @@ local function BuildMain()
     return b
   end
   B.tabHistory = AddTab("history", "历史记录", 68, 20)
-  B.tabSummary = AddTab("summary", "按副本", 54, 92)
+  B.tabSummary = AddTab("summary", "按副本", 54, 91)
   B.tabPeriod = Button(main, "周期统计", 68, Y.H_TAB, function()
     local target = UI.lastPeriodTab or "day"
     if tab ~= target then
@@ -3981,7 +4160,7 @@ local function BuildMain()
       UI.RefreshMain()
     end
   end)
-  B.tabPeriod:SetPoint("TOPLEFT", main, "TOPLEFT", 150, -Y.TAB)
+  B.tabPeriod:SetPoint("TOPLEFT", main, "TOPLEFT", 148, -Y.TAB)
   do
     local bar = B.tabPeriod:CreateTexture(nil, "OVERLAY")
     bar:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.95)
@@ -4010,13 +4189,14 @@ local function BuildMain()
   AddPeriodSub("week", "按周", 578)
   AddPeriodSub("month", "按月", 622)
 
-  AddTab("incomes", "收入明细", 68, 222)
-  AddTab("expenses", "花费明细", 68, 294)
-  AddTab("trades", "玩家交易", 68, 366)
-  AddTab("valuables", "高价值掉落", 82, 438)
-  AddTab("auction", "拍卖行买卖", 82, 524)
-  AddTab("farms", "野外Farm", 72, 610)
-  main.count = AddText(main, "", 738, Y.TAB + 6, MAIN_W - 758, 20, FS_SMALL, "RIGHT")
+  AddTab("incomes", "收入明细", 68, 219)
+  AddTab("expenses", "花费明细", 68, 290)
+  AddTab("trades", "玩家交易", 68, 361)
+  AddTab("valuables", "高价值掉落", 82, 432)
+  AddTab("auction", "拍卖行买卖", 82, 517)
+  AddTab("farms", "野外Farm", 72, 602)
+  AddTab("raid", "G团记录", 64, 677)
+  main.count = AddText(main, "", 746, Y.TAB + 6, MAIN_W - 766, 20, FS_SMALL, "RIGHT")
 
   -- 列表的表头和行（表头支持左键点击排序）。主窗口支持鼠标滚轮上下翻页
   BindWheelPaging(main, function(step)
@@ -4054,10 +4234,17 @@ local function BuildMain()
     row.hl = Shade(row, 1, 0.85, 0.35, 0.14)
     row.hl:Hide()
     if row.RegisterForClicks then
-      row:RegisterForClicks("RightButtonUp")
+      row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     end
-    row:SetScript("OnClick", DS.Try("删除记录", function(self, button)
-      if button ~= "RightButton" or not self.record or not self.recordKind then
+    row:SetScript("OnClick", DS.Try("记录操作", function(self, button)
+      if not self.record or not self.recordKind then
+        return
+      end
+      if button == "LeftButton" and self.recordKind == "raidLoot" then
+        UI.OpenRaidPricePopup(self.record)
+        return
+      end
+      if button ~= "RightButton" then
         return
       end
       local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown()
@@ -4080,6 +4267,8 @@ local function BuildMain()
         ok = DS.ClearPendingCraft(self.record.name, self.record.itemID) > 0
       elseif self.recordKind == "farm" then
         ok = DS.DeleteFarm(self.record)
+      elseif self.recordKind == "raidLoot" then
+        ok = DS.DeleteRaidLoot(self.record.raw or self.record)
       end
       if ok then
         HideTip()

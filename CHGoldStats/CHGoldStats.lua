@@ -376,6 +376,7 @@ function DS.Data()
   d.incomes = d.incomes or {} -- 收入明细：{ at, amount, kind, detail, zone, count, sub }，旧的在前
   d.expenses = d.expenses or {} -- 花费明细：{ at, amount, kind, detail, zone }，旧的在前
   d.trades = d.trades or {} -- 玩家交易记录：{ at, target, giveMoney, takeMoney, giveItems, takeItems, zone }，旧的在前
+  d.raidLoot = d.raidLoot or {} -- 团本掉落/G团获取记录：{ id, link, name, quality, qty, at, raid, paid, priceFrom, partner, note }
   d.soldByDay = d.soldByDay or {} -- 按天已卖出/核销物品：[YYYY-MM-DD] = { [itemID] = qty }
   d.ignoredUnsold = d.ignoredUnsold or {} -- 手动忽略估价的物品：[itemID] = true
   d.bank = d.bank or { items = {}, updatedAt = nil } -- 银行库存快照：{ items = { [itemID] = count }, updatedAt = ts }
@@ -2511,6 +2512,230 @@ local function FormatTradeDetail(tr)
   return "与 " .. (tr.target or "玩家") .. " 交易物品" .. itemNote
 end
 
+local MAX_RAID_LOOT = 500
+local recentTradeLoot = {}
+
+-- 友好解析金币输入（支持 "500" / "500.5" / "500g" / "500金20银" / "20银" / "100c"，纯数字默认为金）
+function DS.ParseGoldInput(text)
+  if type(text) == "number" then
+    return text >= 0 and math.floor(text * 10000 + 0.5) or nil
+  end
+  local s = DS.Trim(tostring(text or ""))
+  if s == "" then
+    return nil
+  end
+  local pure = tonumber(s)
+  if pure ~= nil then
+    if pure < 0 then return nil end
+    return math.floor(pure * 10000 + 0.5)
+  end
+  local lower = s:lower():gsub("%s+", "")
+  local hasUnit = false
+  local total = 0
+  local g = tonumber(lower:match("([%d%.]+)g") or lower:match("([%d%.]+)金"))
+  if g then
+    total = total + g * 10000
+    hasUnit = true
+  end
+  local sl = tonumber(lower:match("([%d%.]+)s") or lower:match("([%d%.]+)银"))
+  if sl then
+    total = total + sl * 100
+    hasUnit = true
+  end
+  local c = tonumber(lower:match("([%d%.]+)c") or lower:match("([%d%.]+)铜"))
+  if c then
+    total = total + c
+    hasUnit = true
+  end
+  if hasUnit and total >= 0 then
+    return math.floor(total + 0.5)
+  end
+  return nil
+end
+
+function DS.HasRecentRaidLoot(nowTime, windowSecs)
+  local list = DS.data and DS.data.raidLoot
+  if type(list) ~= "table" or #list == 0 then
+    return false
+  end
+  nowTime = nowTime or time()
+  local win = windowSecs or 1800
+  local last = list[#list]
+  return last and last.at and (nowTime - last.at) <= win or false
+end
+
+local function ConsumeRecentTradeLoot(itemID, nowTime)
+  local rec = recentTradeLoot[itemID]
+  if not rec then
+    return false
+  end
+  if (nowTime - rec.at) <= 5 then
+    recentTradeLoot[itemID] = nil
+    return true
+  end
+  recentTradeLoot[itemID] = nil
+  return false
+end
+
+-- 记录团本掉落并获得的物品（用于 G 团账本）
+function DS.RecordRaidLoot(itemID, qty, link, nowTime, raidName, paid, priceFrom, partner)
+  local data = DS.data
+  local id = tonumber(itemID)
+  if not data or not id then
+    return nil
+  end
+  data.raidLoot = data.raidLoot or {}
+  nowTime = nowTime or time()
+  local q = math.max(1, tonumber(qty) or 1)
+  local info = DS.GetItemInfo(id)
+  local itemName = (info and info.itemName) or (Text(link) and link:match("|h%[(.-)%]|h")) or ("物品" .. tostring(id))
+  local itemLink = (Text(link) and link ~= "" and link) or (info and info.itemLink) or itemName
+  local quality = (info and info.quality) or 1
+  local raidTitle = Text(raidName) and raidName ~= "" and raidName
+    or (data.current and data.current.type == "raid" and data.current.name)
+    or ZoneText(GetRealZoneText)
+    or "团队副本"
+
+  -- 若同一件物品在最近短时间内刚获得且尚未填价，按规则：如果是从交易补价，则直接更新价格而不是重复记一条
+  local paidNum = tonumber(paid) or 0
+  if priceFrom == "trade" then
+    for i = #data.raidLoot, 1, -1 do
+      local e = data.raidLoot[i]
+      if e.id == id and (nowTime - (e.at or 0)) <= 1800 and (e.paid or 0) == 0 and not e.priceFrom then
+        e.paid = math.max(0, math.floor(paidNum + 0.5))
+        e.priceFrom = "trade"
+        e.partner = Text(partner) and partner or e.partner
+        if Text(link) and link ~= "" then e.link = link end
+        DS.Refresh()
+        return e
+      end
+    end
+  end
+
+  local rec = {
+    id = id,
+    link = itemLink,
+    name = itemName,
+    quality = quality,
+    qty = q,
+    at = nowTime,
+    raid = raidTitle,
+    paid = math.max(0, math.floor(paidNum + 0.5)),
+    priceFrom = priceFrom,
+    partner = Text(partner) and partner or nil,
+  }
+  data.raidLoot[#data.raidLoot + 1] = rec
+  while #data.raidLoot > MAX_RAID_LOOT do
+    table.remove(data.raidLoot, 1)
+  end
+  DS.Refresh()
+  return rec
+end
+
+function DS.MatchPendingRaidLootByTrade(netPaid, partner, nowTime)
+  local list = DS.data and DS.data.raidLoot
+  if type(list) ~= "table" or #list == 0 or (tonumber(netPaid) or 0) <= 0 then
+    return nil
+  end
+  nowTime = nowTime or time()
+  -- 优先找最近 30 分钟内还未定价的较高品质装备（>=3），没有则找最近一条未定价记录
+  local bestIdx = nil
+  for i = #list, 1, -1 do
+    local e = list[i]
+    if (nowTime - (e.at or 0)) <= 1800 and (e.paid or 0) == 0 and not e.priceFrom then
+      if (e.quality or 1) >= 3 then
+        bestIdx = i
+        break
+      elseif not bestIdx then
+        bestIdx = i
+      end
+    end
+  end
+  if not bestIdx then
+    return nil
+  end
+  local target = list[bestIdx]
+  target.paid = math.floor(netPaid + 0.5)
+  target.priceFrom = "trade"
+  target.partner = Text(partner) and partner or target.partner
+  DS.Print(string.format("G团交易关联：已将支付给 %s 的 %s 记为 %s 的入手价格。",
+    target.partner or "玩家", DS.Money(target.paid), target.link or target.name or "物品"))
+  DS.Refresh()
+  return target
+end
+
+function DS.SetRaidLootPrice(entry, copper, note)
+  if type(entry) ~= "table" then
+    return false
+  end
+  local p = math.max(0, math.floor((tonumber(copper) or 0) + 0.5))
+  entry.paid = p
+  entry.priceFrom = p > 0 and "manual" or nil
+  if note ~= nil then
+    local trimmed = DS.Trim(tostring(note))
+    entry.note = trimmed ~= "" and trimmed or nil
+  end
+  DS.Refresh()
+  return true
+end
+
+function DS.DeleteRaidLoot(entry)
+  local list = DS.data and DS.data.raidLoot
+  if type(list) ~= "table" or not entry then
+    return false
+  end
+  for i = #list, 1, -1 do
+    if list[i] == entry then
+      table.remove(list, i)
+      DS.Refresh()
+      return true
+    end
+  end
+  return false
+end
+
+function DS.RaidLootList(allChars)
+  local out = {}
+  local totalPaid, pricedCount = 0, 0
+  local function addFrom(charData, charName)
+    for _, e in ipairs((charData and charData.raidLoot) or {}) do
+      out[#out + 1] = {
+        raw = e,
+        id = e.id,
+        link = e.link,
+        name = e.name,
+        quality = e.quality or 1,
+        qty = e.qty or 1,
+        at = e.at or 0,
+        raid = e.raid or "团队副本",
+        paid = e.paid or 0,
+        priceFrom = e.priceFrom,
+        partner = e.partner,
+        note = e.note,
+        char = charName,
+      }
+      if (e.paid or 0) > 0 then
+        totalPaid = totalPaid + (e.paid or 0)
+        pricedCount = pricedCount + 1
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for key, charData in pairs(DS.db.chars) do
+      if type(charData) == "table" then
+        local short = key == DS.key and nil or (key:match("^([^%-]+)") or key)
+        addFrom(charData, short)
+      end
+    end
+  else
+    addFrom(DS.data, nil)
+  end
+  table.sort(out, function(x, y)
+    return (x.at or 0) > (y.at or 0)
+  end)
+  return out, totalPaid, pricedCount
+end
+
 function DS.CommitPendingTrade(nowTime)
   local tr = DS.pendingTrade
   local data = DS.data
@@ -2553,6 +2778,36 @@ function DS.CommitPendingTrade(nowTime)
     local sq = tonumber(tostring(itemStr):match("×(%d+)$")) or 1
     if sid then
       DS.NoteSoldItem(sid, sq)
+    end
+  end
+  -- G团交易价格检测：在团队副本内（或刚离开团本30分钟内）交易获得装备或支付金币时自动记录/关联入手价
+  local inRaidNow = (data.current and data.current.type == "raid")
+  local raidCtx = inRaidNow or DS.HasRecentRaidLoot(nowTime, 1800)
+  local netPaid = math.max(0, gm - tm)
+  if raidCtx then
+    local parsedTake = {}
+    for _, itemStr in ipairs(ti) do
+      local sid = tonumber(tostring(itemStr):match("|Hitem:(%-?%d+)"))
+      local sq = tonumber(tostring(itemStr):match("×(%d+)$")) or 1
+      local slink = tostring(itemStr):gsub("×%d+$", "")
+      if sid then
+        parsedTake[#parsedTake + 1] = { id = sid, qty = sq, link = slink }
+      end
+    end
+    if #parsedTake > 0 then
+      local raidName = (data.current and data.current.type == "raid" and data.current.name) or (zone ~= "" and zone) or "团队副本"
+      for idx, tk in ipairs(parsedTake) do
+        local assignPaid = (idx == 1 and netPaid > 0) and netPaid or 0
+        local assignFrom = assignPaid > 0 and "trade" or nil
+        DS.RecordRaidLoot(tk.id, tk.qty, tk.link, nowTime, raidName, assignPaid, assignFrom, rec.target)
+        recentTradeLoot[tk.id] = { at = nowTime, qty = tk.qty }
+      end
+      if netPaid > 0 then
+        DS.Print(string.format("G团交易记录：已记入 %s（价格 %s，交易对象 %s）。",
+          parsedTake[1].link, DS.Money(netPaid), rec.target))
+      end
+    elseif netPaid > 0 then
+      DS.MatchPendingRaidLootByTrade(netPaid, rec.target, nowTime)
     end
   end
   DS.Refresh()
@@ -4111,6 +4366,10 @@ function DS.OnLoot(msg)
   end
   if inDungeon then
     run.items[itemID] = (run.items[itemID] or 0) + qty
+    if run.type == "raid" and not ConsumeRecentTradeLoot(itemID, nowTime) then
+      local link = msg:match("(|c%x+|Hitem:.-|h%[.-%]|h|r)") or msg:match("(|Hitem:.-|h%[.-%]|h)")
+      DS.RecordRaidLoot(itemID, qty, link, nowTime, run.name)
+    end
   elseif canFarm then
     local farm = DS.TouchFarm(time())
     if farm then
@@ -7018,6 +7277,7 @@ function DS.Slash(input)
       DS.data.craftQueue = {}
       DS.data.buyQueue = {}
       DS.data.trades = {}
+      DS.data.raidLoot = {}
       DS.data.farms = {}
       DS.data.farm = nil
       DS.data.soldToday = nil
