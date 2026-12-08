@@ -9,7 +9,7 @@ local UI = {}
 DS.UI = UI
 local function L(s) return (DS.L and DS.L(s)) or s end
 
-local MAIN_W, MAIN_H = 910, 824
+local MAIN_W, MAIN_H = 910, 844
 local ROWS, ROW_H = 11, 30
 local LOCK_ROWS = 4
 
@@ -2955,10 +2955,11 @@ local Y = {
   LOCK_TITLE = 166, LOCK_HEAD = 192,
   LOCK = 214, LOCK_STEP = 28,
   TAB = 358, H_TAB = 30,
-  LIST_HEAD = 394, LIST = 424,
+  COUNT = 392,
+  LIST_HEAD = 414, LIST = 446,
 }
 Y.BLOCKED = Y.LOCK + LOCK_ROWS * Y.LOCK_STEP + 4
-Y.BOTTOM = Y.LIST + ROWS * ROW_H + 18
+Y.BOTTOM = Y.LIST + ROWS * ROW_H + 14
 Y.BOTTOM2 = Y.BOTTOM + Y.H_TAB + 8
 
 -- 未卖出物品管理弹窗：查看价格来源，快捷核销（已卖/自用/分解）或忽略估价
@@ -4077,7 +4078,7 @@ local function BuildMain()
       tb.bars[i] = bar
     end
 
-    tb.deltaText = AddText(tb, "", 10, 130, 198, 20, FS_BODY, "LEFT")
+    tb.deltaText = AddText(tb, "", 10, 130, 198, 20, FS_SMALL, "LEFT")
     tb.hintText = AddText(tb, C.dim .. "每日上线/下线自动记录快照|r", 10, 152, 198, 18, FS_SMALL, "LEFT")
 
     tb.Refresh = function()
@@ -4196,7 +4197,7 @@ local function BuildMain()
   AddTab("auction", "拍卖行买卖", 82, 517)
   AddTab("farms", "野外Farm", 72, 602)
   AddTab("raid", "团本记录", 68, 677)
-  main.count = AddText(main, "", 750, Y.TAB + 6, MAIN_W - 770, 20, FS_SMALL, "RIGHT")
+  main.count = AddText(main, "", 20, Y.COUNT, MAIN_W - 40, 20, FS_SMALL, "RIGHT")
 
   -- 列表的表头和行（表头支持左键点击排序）。主窗口支持鼠标滚轮上下翻页
   BindWheelPaging(main, function(step)
