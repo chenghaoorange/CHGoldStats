@@ -3595,6 +3595,69 @@ function UI.HideTradeSkillHelper()
   end
 end
 
+-- 打开拍卖行时在右上角角落弹出「统计总价值」小按钮：一键扫描背包与银行物品最低一口价
+function UI.ShowAuctionHelper()
+  local anchor = rawget(_G, "AuctionHouseFrame") or rawget(_G, "AuctionFrame")
+  if not anchor or (type(anchor.IsShown) == "function" and not anchor:IsShown()) then
+    return nil
+  end
+  local btn = UI.ahHelperBtn
+  if not btn then
+    btn = Button(UIParent, L("统计总价值"), 108, 22, function()
+      if DS.StartAHScan then
+        DS.StartAHScan()
+      end
+    end)
+    btn:SetFrameStrata("HIGH")
+    btn:SetScript("OnEnter", function(self)
+      local st = DS.AHScanState and DS.AHScanState() or {}
+      local cnt, scanAt = 0, nil
+      if DS.BuiltinAHStats then
+        cnt, scanAt = DS.BuiltinAHStats()
+      end
+      local totalVal = DS.TotalAssetsValue and DS.TotalAssetsValue(false) or 0
+      local queue = DS.CollectOwnedScanItems and DS.CollectOwnedScanItems() or {}
+      local lines = {
+        C.gold .. L("CH账本 · 轻量物价扫描") .. "|r",
+        "只扫描自己背包和已存银行中的可交易物品，",
+        "自动记录拍卖行最低一口价（无需第三方插件）。",
+        string.format("本次待扫：%s%d|r 种   已缓存：%s%d|r 种（更新于 %s）",
+          C.gold, #queue, C.green, cnt, scanAt and date("%m-%d %H:%M", scanAt) or "未扫描"),
+        string.format("当前角色总资产估价：%s%s|r", C.gold, DS.Money(totalVal)),
+        C.dim .. (st.active and "正在扫描中，点击可停止" or "点击开始扫描，扫完自动刷新总价值") .. "|r",
+      }
+      ShowLines(self, lines, "ANCHOR_BOTTOMLEFT")
+    end)
+    btn:SetScript("OnLeave", HideTip)
+    UI.ahHelperBtn = btn
+  end
+  btn:ClearAllPoints()
+  btn:SetPoint("TOPRIGHT", anchor, "TOPRIGHT", -36, -2)
+  local st = DS.AHScanState and DS.AHScanState()
+  if st and st.active then
+    btn:SetText(string.format(L("扫描 %d/%d"), st.index or 0, st.total or 0))
+  else
+    btn:SetText(L("统计总价值"))
+  end
+  btn:Show()
+  return btn
+end
+
+function UI.UpdateAuctionHelper()
+  local anchor = rawget(_G, "AuctionHouseFrame") or rawget(_G, "AuctionFrame")
+  if anchor and (type(anchor.IsShown) ~= "function" or anchor:IsShown()) then
+    UI.ShowAuctionHelper()
+  elseif UI.ahHelperBtn then
+    UI.ahHelperBtn:Hide()
+  end
+end
+
+function UI.HideAuctionHelper()
+  if UI.ahHelperBtn then
+    UI.ahHelperBtn:Hide()
+  end
+end
+
 local function BankHoverLines()
   if not DS.BankSummary then
     return { C.gold .. "银行/邮箱资产与材料监控|r" }

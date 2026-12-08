@@ -338,6 +338,7 @@ function DS.OnLoaded()
   DS.db.chars = DS.db.chars or {}
   DS.db.assetSnapshots = DS.db.assetSnapshots or {}
   DS.db.craftCosts = DS.db.craftCosts or {}
+  DS.db.ahPrices = DS.db.ahPrices or {}
   DS.ready = true
   DS.data = DS.Data()
 end
@@ -568,6 +569,10 @@ function DS.LockStatus(group, now)
   -- 16:56 那一轮到 17:26 就到期了，17:26 这次是新一轮，到 17:56 才重置
   local resetSecs = math.max(1, tonumber(s.resetMinutes) or 30) * 60
   local saidAt = DS.data and DS.data.resetAt and DS.data.resetAt[group] or nil
+  local allAt = DS.data and DS.data.resetAt and DS.data.resetAt["*"] or nil
+  if allAt and (not saidAt or allAt > saidAt) then
+    saidAt = allAt
+  end
   local times = {}
   for _, e in ipairs(list) do
     times[#times + 1] = e.at
@@ -1387,6 +1392,10 @@ function DS.FindCraftRecipeCost(itemID, itemName)
   end
   if type(e) == "table" and (tonumber(e.cost) or 0) > 0 then
     return tonumber(e.cost), e.mats
+  end
+  local builtin = DS.BuiltinAHPrice(itemID)
+  if builtin and builtin > 0 then
+    return math.floor(builtin * 0.95 + 0.5), "ch_ah"
   end
   return nil, nil
 end
@@ -4255,7 +4264,460 @@ local function ScanMailItems()
   return counts, goldTotal
 end
 
--- 获取资产当前真实市场单价（不打折、不用3天历史中位数，优先直接读取 Auctionator/TSM/GPH 最新当前价）
+local function AHRealmKey()
+  local realm = type(GetRealmName) == "function" and GetRealmName() or nil
+  if Text(realm) and realm ~= "" then
+    return realm
+  end
+  return "default"
+end
+
+local function AHPriceBucket(create)
+  if not DS.db then
+    return nil
+  end
+  if type(DS.db.ahPrices) ~= "table" then
+    if not create then return nil end
+    DS.db.ahPrices = {}
+  end
+  local key = AHRealmKey()
+  local bucket = DS.db.ahPrices[key]
+  if type(bucket) ~= "table" then
+    if not create then return nil end
+    bucket = {}
+    DS.db.ahPrices[key] = bucket
+  end
+  return bucket
+end
+
+-- 读取内置扫描缓存的单件拍卖行最低一口价（未扣手续费，返回 price, scannedAt）
+function DS.BuiltinAHPrice(itemID)
+  local id = tonumber(itemID)
+  if not id then
+    return nil, nil
+  end
+  local bucket = AHPriceBucket(false)
+  local entry = bucket and bucket[id]
+  if type(entry) == "table" and tonumber(entry.price) and entry.price > 0 then
+    return math.floor(entry.price + 0.5), tonumber(entry.at)
+  end
+  return nil, nil
+end
+
+function DS.SaveBuiltinAHPrice(itemID, price, now)
+  local id = tonumber(itemID)
+  local p = tonumber(price)
+  if not id or not p or p <= 0 then
+    return false
+  end
+  local bucket = AHPriceBucket(true)
+  if not bucket then
+    return false
+  end
+  bucket[id] = { price = math.floor(p + 0.5), at = now or time() }
+  DS.priceCache[id] = nil
+  DS.marketCache[id] = nil
+  return true
+end
+
+function DS.BuiltinAHStats()
+  local bucket = AHPriceBucket(false)
+  local count, newest = 0, nil
+  if bucket then
+    for _, entry in pairs(bucket) do
+      if type(entry) == "table" and tonumber(entry.price) and entry.price > 0 then
+        count = count + 1
+        local at = tonumber(entry.at)
+        if at and (not newest or at > newest) then
+          newest = at
+        end
+      end
+    end
+  end
+  local scanAt = DS.db and tonumber(DS.db.ahLastScanAt) or nil
+  if scanAt and (not newest or scanAt > newest) then
+    newest = scanAt
+  end
+  return count, newest
+end
+
+function DS.HasBuiltinAHPrices()
+  local count = DS.BuiltinAHStats()
+  return count > 0
+end
+
+function DS.IsAuctionHouseOpen()
+  return FrameShown("AuctionHouseFrame") or FrameShown("AuctionFrame")
+end
+
+-- 检查物品是否可上拍卖行扫描：跳过灰色垃圾与拾取绑定物品；背包里若全为已绑定状态也跳过
+local function IsBagItemAllBound(targetID)
+  if type(C_Container) ~= "table" or type(C_Container.GetContainerNumSlots) ~= "function"
+    or type(C_Container.GetContainerItemID) ~= "function"
+    or type(C_Item) ~= "table" or type(C_Item.IsBound) ~= "function"
+    or type(ItemLocation) ~= "table" or type(ItemLocation.CreateFromBagAndSlot) ~= "function" then
+    return false
+  end
+  local found, anyUnbound = false, false
+  local maxBag = tonumber(rawget(_G, "NUM_BAG_SLOTS")) or 4
+  for bag = 0, maxBag + 1 do
+    local okN, slots = pcall(C_Container.GetContainerNumSlots, bag)
+    if okN and tonumber(slots) and slots > 0 then
+      for slot = 1, slots do
+        local okID, id = pcall(C_Container.GetContainerItemID, bag, slot)
+        if okID and tonumber(id) == targetID then
+          found = true
+          local okLoc, loc = pcall(ItemLocation.CreateFromBagAndSlot, ItemLocation, bag, slot)
+          if okLoc and loc then
+            local okB, bound = pcall(C_Item.IsBound, loc)
+            if okB and bound == false then
+              anyUnbound = true
+            end
+          else
+            anyUnbound = true
+          end
+        end
+      end
+    end
+  end
+  return found and not anyUnbound
+end
+
+-- 收集当前角色背包、已存银行及邮箱中待扫描的可交易物品列表（去重并排序）
+function DS.CollectOwnedScanItems(overrideBag, overrideBank, overrideMail)
+  local seen = {}
+  local bagCounts = type(overrideBag) == "table" and overrideBag or ScanBagItemCounts()
+  local data = DS.data
+  local bankCounts = type(overrideBank) == "table" and overrideBank or (data and data.bank and data.bank.items) or {}
+  local mailCounts = type(overrideMail) == "table" and overrideMail or (data and data.mail and data.mail.items) or {}
+
+  for _, src in ipairs({ bagCounts, bankCounts, mailCounts }) do
+    if type(src) == "table" then
+      for itemID, qty in pairs(src) do
+        local id = tonumber(itemID)
+        if id and (tonumber(qty) or 0) > 0 then
+          seen[id] = true
+        end
+      end
+    end
+  end
+
+  local queue = {}
+  for id in pairs(seen) do
+    local info = DS.GetItemInfo(id)
+    local skip = false
+    if info then
+      if info.quality == 0 or info.bindType == 1 then
+        skip = true
+      end
+    end
+    if not skip and not overrideBag and IsBagItemAllBound(id) then
+      skip = true
+    end
+    if not skip then
+      queue[#queue + 1] = id
+    end
+  end
+  table.sort(queue)
+  return queue
+end
+
+local ahScan = {
+  active = false,
+  queue = {},
+  index = 0,
+  total = 0,
+  updated = 0,
+  missing = 0,
+  currentID = nil,
+  waiting = false,
+  sentAt = 0,
+}
+
+function DS.AHScanState()
+  return ahScan
+end
+
+local function FinishAHScan(cancelled)
+  if not ahScan.active then
+    return
+  end
+  local updated, total, missing = ahScan.updated, ahScan.total, ahScan.missing
+  ahScan.active = false
+  ahScan.waiting = false
+  ahScan.currentID = nil
+  local now = time()
+  if DS.db and updated > 0 then
+    DS.db.ahLastScanAt = now
+    DS.db.ahLastSeenAt = now
+  end
+  DS.priceCache = {}
+  DS.marketCache = {}
+  if DS.RecordAssetSnapshot then
+    DS.RecordAssetSnapshot(now, true)
+  end
+  if cancelled then
+    DS.Print(string.format("已停止背包/银行物价扫描（已完成 %d/%d，更新 %d 种市价）。", math.min(ahScan.index, total), total, updated))
+  else
+    local totalVal = DS.TotalAssetsValue and DS.TotalAssetsValue(false) or 0
+    DS.Print(string.format("物价扫描完成：共扫描 %d 种背包/银行物品（更新 %d 种市价，%d 种暂无挂单），当前角色总资产估价 %s。",
+      total, updated, missing, DS.Money(totalVal)))
+  end
+  if DS.UI and DS.UI.UpdateAuctionHelper then
+    DS.UI.UpdateAuctionHelper()
+  end
+  DS.Refresh()
+end
+
+function DS.StopAHScan(silent)
+  if not ahScan.active then
+    return false
+  end
+  if silent then
+    ahScan.active = false
+    ahScan.waiting = false
+    ahScan.currentID = nil
+    if DS.UI and DS.UI.UpdateAuctionHelper then
+      DS.UI.UpdateAuctionHelper()
+    end
+    return true
+  end
+  FinishAHScan(true)
+  return true
+end
+
+local StepNextAHScan
+
+local function ScheduleNextAHScan(delay)
+  if C_Timer and C_Timer.After then
+    C_Timer.After(delay or 0.3, function()
+      if ahScan.active and not ahScan.waiting then
+        StepNextAHScan()
+      end
+    end)
+  end
+end
+
+StepNextAHScan = function()
+  if not ahScan.active then
+    return
+  end
+  if not DS.IsAuctionHouseOpen() then
+    FinishAHScan(true)
+    return
+  end
+  if ahScan.index >= ahScan.total then
+    FinishAHScan(false)
+    return
+  end
+
+  local nextIdx = ahScan.index + 1
+  local itemID = ahScan.queue[nextIdx]
+  if not itemID then
+    FinishAHScan(false)
+    return
+  end
+
+  local cah = rawget(_G, "C_AuctionHouse")
+  if type(cah) == "table" and type(cah.SendSearchQuery) == "function" then
+    ahScan.index = nextIdx
+    ahScan.currentID = itemID
+    ahScan.waiting = true
+    ahScan.sentAt = time()
+    local itemKey = type(cah.MakeItemKey) == "function" and cah.MakeItemKey(itemID) or { itemID = itemID }
+    local ok = pcall(cah.SendSearchQuery, itemKey, {}, false)
+    if not ok then
+      ahScan.waiting = false
+      ahScan.missing = ahScan.missing + 1
+      ScheduleNextAHScan(0.1)
+    elseif DS.UI and DS.UI.UpdateAuctionHelper then
+      DS.UI.UpdateAuctionHelper()
+    end
+    return
+  end
+
+  if type(QueryAuctionItems) == "function" then
+    local canQuery = type(CanSendAuctionQuery) ~= "function" or CanSendAuctionQuery()
+    if not canQuery then
+      ahScan.waiting = false
+      return
+    end
+    local info = DS.GetItemInfo(itemID)
+    local name = info and info.itemName
+    if not name or name == "" then
+      if type(C_Item) == "table" and type(C_Item.RequestLoadItemDataByID) == "function" then
+        pcall(C_Item.RequestLoadItemDataByID, itemID)
+      end
+      ahScan.index = nextIdx
+      ahScan.missing = ahScan.missing + 1
+      ScheduleNextAHScan(0.15)
+      return
+    end
+    ahScan.index = nextIdx
+    ahScan.currentID = itemID
+    ahScan.waiting = true
+    ahScan.sentAt = time()
+    local ok = pcall(QueryAuctionItems, name, nil, nil, 0, nil, nil, false, true, nil)
+    if not ok then
+      ahScan.waiting = false
+      ahScan.missing = ahScan.missing + 1
+      ScheduleNextAHScan(0.2)
+    elseif DS.UI and DS.UI.UpdateAuctionHelper then
+      DS.UI.UpdateAuctionHelper()
+    end
+    return
+  end
+
+  FinishAHScan(true)
+end
+
+function DS.StartAHScan()
+  if not DS.ready then
+    return false
+  end
+  if ahScan.active then
+    DS.StopAHScan(false)
+    return false
+  end
+  if not DS.IsAuctionHouseOpen() then
+    DS.Print("请先站在拍卖行旁并打开拍卖行窗口，再点击「统计总价值」扫描背包和银行物价。")
+    return false
+  end
+  local queue = DS.CollectOwnedScanItems()
+  if #queue == 0 then
+    DS.Print("当前背包和已缓存银行中没有可拍卖估价的物品。")
+    return false
+  end
+  ahScan.active = true
+  ahScan.queue = queue
+  ahScan.index = 0
+  ahScan.total = #queue
+  ahScan.updated = 0
+  ahScan.missing = 0
+  ahScan.currentID = nil
+  ahScan.waiting = false
+  ahScan.sentAt = 0
+  DS.Print(string.format("开始轻量扫描：共 %d 种背包/银行物品，请保持拍卖行窗口开启...", #queue))
+  if DS.UI and DS.UI.UpdateAuctionHelper then
+    DS.UI.UpdateAuctionHelper()
+  end
+  StepNextAHScan()
+  return true
+end
+
+function DS.TickAHScan(now)
+  if not ahScan.active then
+    return
+  end
+  if not DS.IsAuctionHouseOpen() then
+    FinishAHScan(true)
+    return
+  end
+  now = now or time()
+  if ahScan.waiting and (now - (ahScan.sentAt or 0)) >= 3 then
+    ahScan.waiting = false
+    ahScan.missing = ahScan.missing + 1
+    StepNextAHScan()
+  elseif not ahScan.waiting and type(rawget(_G, "C_AuctionHouse")) ~= "table" then
+    StepNextAHScan()
+  end
+end
+
+-- 收到拍卖行查询结果时：不仅支持主动队列，也在玩家手动逛拍卖行时顺手记录最新最低一口价
+function DS.OnAuctionEvent(event, arg1)
+  local now = time()
+  local cah = rawget(_G, "C_AuctionHouse")
+  local scannedID, minPrice = nil, nil
+
+  if event == "COMMODITY_SEARCH_RESULTS_UPDATED" and type(cah) == "table" then
+    local itemID = DS.Usable(arg1) and tonumber(arg1) or nil
+    if itemID and type(cah.GetCommoditySearchResultsQuantity) == "function"
+      and type(cah.GetCommoditySearchResultInfo) == "function" then
+      scannedID = itemID
+      local okQ, qty = pcall(cah.GetCommoditySearchResultsQuantity, itemID)
+      if okQ and tonumber(qty) and qty > 0 then
+        local okR, res = pcall(cah.GetCommoditySearchResultInfo, itemID, 1)
+        if okR and type(res) == "table" and tonumber(res.unitPrice) and res.unitPrice > 0 then
+          minPrice = tonumber(res.unitPrice)
+        end
+      end
+    end
+  elseif event == "ITEM_SEARCH_RESULTS_UPDATED" and type(cah) == "table" then
+    local itemKey = type(arg1) == "table" and arg1 or nil
+    local itemID = itemKey and DS.Usable(itemKey.itemID) and tonumber(itemKey.itemID) or nil
+    if itemID and type(cah.GetItemSearchResultsQuantity) == "function"
+      and type(cah.GetItemSearchResultInfo) == "function" then
+      scannedID = itemID
+      local okQ, qty = pcall(cah.GetItemSearchResultsQuantity, itemKey)
+      local n = okQ and tonumber(qty) or 0
+      for i = 1, math.min(n, 20) do
+        local okR, res = pcall(cah.GetItemSearchResultInfo, itemKey, i)
+        if okR and type(res) == "table" and tonumber(res.buyoutAmount) and res.buyoutAmount > 0 then
+          local cnt = math.max(1, tonumber(res.quantity) or 1)
+          local unit = math.floor(res.buyoutAmount / cnt + 0.5)
+          if unit > 0 and (not minPrice or unit < minPrice) then
+            minPrice = unit
+          end
+        end
+      end
+    end
+  elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" and type(cah) == "table" then
+    if type(cah.GetBrowseResults) == "function" then
+      local okB, results = pcall(cah.GetBrowseResults)
+      if okB and type(results) == "table" then
+        for _, res in ipairs(results) do
+          if type(res) == "table" and type(res.itemKey) == "table" then
+            local bid = DS.Usable(res.itemKey.itemID) and tonumber(res.itemKey.itemID) or nil
+            local p = tonumber(res.minPrice)
+            if bid and p and p > 0 then
+              DS.SaveBuiltinAHPrice(bid, p, now)
+            end
+          end
+        end
+      end
+    end
+  elseif event == "AUCTION_ITEM_LIST_UPDATE" and type(GetNumAuctionItems) == "function" and type(GetAuctionItemInfo) == "function" then
+    local okN, shown = pcall(GetNumAuctionItems, "list")
+    local n = okN and tonumber(shown) or 0
+    local bestByID = {}
+    for i = 1, math.min(n, 50) do
+      local okL, link = pcall(GetAuctionItemLink, "list", i)
+      local id = okL and Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+      if id then
+        local okI, _, _, count, _, _, _, _, _, _, buyoutPrice = pcall(GetAuctionItemInfo, "list", i)
+        if okI and tonumber(buyoutPrice) and buyoutPrice > 0 then
+          local unit = math.floor(buyoutPrice / math.max(1, tonumber(count) or 1) + 0.5)
+          if unit > 0 and (not bestByID[id] or unit < bestByID[id]) then
+            bestByID[id] = unit
+          end
+        end
+      end
+    end
+    for id, unit in pairs(bestByID) do
+      DS.SaveBuiltinAHPrice(id, unit, now)
+    end
+    if ahScan.active and ahScan.waiting and ahScan.currentID then
+      scannedID = ahScan.currentID
+      minPrice = bestByID[scannedID]
+    end
+  end
+
+  if scannedID and minPrice and minPrice > 0 then
+    DS.SaveBuiltinAHPrice(scannedID, minPrice, now)
+  end
+
+  if ahScan.active and ahScan.waiting and scannedID and scannedID == ahScan.currentID then
+    ahScan.waiting = false
+    if minPrice and minPrice > 0 then
+      ahScan.updated = ahScan.updated + 1
+    else
+      ahScan.missing = ahScan.missing + 1
+    end
+    ScheduleNextAHScan(0.3)
+  end
+end
+
+-- 获取资产当前真实市场单价（不打折、不用3天历史中位数，优先直接读取 Auctionator/TSM/GPH 最新当前价，其次内置扫描价）
 function DS.CurrentAssetPrice(itemID)
   local id = tonumber(itemID)
   if not id then
@@ -4291,10 +4753,18 @@ function DS.CurrentAssetPrice(itemID)
         end
       end
     end
+    local builtin = DS.BuiltinAHPrice(id)
+    if builtin and builtin > 0 then
+      return builtin, "ch_ah"
+    end
   end
   local sell = DS.VendorPrice(id)
   if sell and sell > 0 then
     return sell, "vendor"
+  end
+  local builtin = DS.BuiltinAHPrice(itemID)
+  if builtin and builtin > 0 then
+    return math.floor(builtin * 0.95 + 0.5), "ch_ah"
   end
   return nil, nil
 end
@@ -5344,6 +5814,10 @@ local function DirectAuctionPrice(itemID)
       end
     end
   end
+  local builtin = DS.BuiltinAHPrice(itemID)
+  if builtin and builtin > 0 then
+    return math.floor(builtin * 0.95 + 0.5), "ch_ah"
+  end
   return nil, nil
 end
 
@@ -5362,7 +5836,7 @@ function DS.MarketPrice(itemID)
       price, source = p, type(from) == "string" and from or nil
     end
   end
-  if not price and byAuction and type(gph) ~= "table" then
+  if not price and byAuction then
     price, source = DirectAuctionPrice(itemID)
   end
   local safe = DS.ItemPrice(itemID)
@@ -5591,7 +6065,7 @@ function DS.ItemPrice(itemID)
       price, source = p, type(from) == "string" and from or nil
     end
   end
-  if not price and byAuction and type(gph) ~= "table" then
+  if not price and byAuction then
     price, source = DirectAuctionPrice(itemID)
   end
   if not price then
@@ -5647,7 +6121,7 @@ function DS.ResolveItemText(text)
 end
 
 -- 价钱是按什么算的（/chgs diag 里写给人看的）
-DS.PRICE_LABEL = { manual = "手动价", auction = "拍卖行", auctionator = "拍卖行", tsm = "TSM", vendor = "商人", epic = "紫装" }
+DS.PRICE_LABEL = { manual = "手动价", auction = "拍卖行", auctionator = "拍卖行", tsm = "TSM", ch_ah = "内置扫描", vendor = "商人", epic = "紫装" }
 
 -- 返回当前“拾取参考”的估价来源说明，避免玩家误解
 function DS.TouchAuctionSeen(nowTime)
@@ -5671,9 +6145,11 @@ function DS.AuctionDataStatus(now)
   local gph = rawget(_G, "GoldPerHour")
   local auc = rawget(_G, "Auctionator")
   local tsm = rawget(_G, "TSM_API")
+  local hasBuiltin = DS.HasBuiltinAHPrices()
   local hasSource = (type(gph) == "table" and type(gph.GetNetPrice) == "function")
     or (type(auc) == "table" and type(auc.API) == "table")
     or (type(tsm) == "table" and type(tsm.GetCustomPriceValue) == "function")
+    or hasBuiltin
 
   -- 优先读取 Auctionator 数据库的样本价格天数（若存在）
   local minAucAge = nil
@@ -5688,7 +6164,7 @@ function DS.AuctionDataStatus(now)
     end
   end
 
-  local seenAt = DS.db and tonumber(DS.db.ahLastSeenAt) or nil
+  local seenAt = DS.db and (tonumber(DS.db.ahLastScanAt) or tonumber(DS.db.ahLastSeenAt)) or nil
   local seenDays = seenAt and math.floor((now - seenAt) / 86400) or nil
   -- 若两者都有，以较新的为准；若只有其一则看该项
   local effectiveDays = nil
@@ -5719,7 +6195,12 @@ function DS.PriceSourceStatus()
   if (type(auc) == "table" and type(auc.API) == "table") or (type(tsm) == "table" and type(tsm.GetCustomPriceValue) == "function") then
     return "估价来源：Auctionator / TSM 本地拍卖行扫描数据（需定期扫拍卖行，仅供参考）"
   end
-  return "未检测到 Auctionator / TSM 等拍卖行插件，当前仅按 NPC 商人保底价估算"
+  if DS.HasBuiltinAHPrices() then
+    local cnt, scanAt = DS.BuiltinAHStats()
+    local timeStr = scanAt and date("%m-%d %H:%M", scanAt) or "近期"
+    return string.format("估价来源：CH账本内置扫描（已缓存 %d 种背包/银行物品，更新于 %s，扣 5%% 手续费）", cnt, timeStr)
+  end
+  return "未检测到 Auctionator / TSM 等拍卖行插件，当前仅按 NPC 商人保底价估算（可在拍卖行点「统计总价值」）"
 end
 
 -- 这一趟（或者记进历史的某一次）拾到的东西里最值钱的几样各值多少、按什么价算的。
@@ -6081,6 +6562,7 @@ function DS.Tick()
   if DS.data then
     DS.PurgeEntries(now) -- 过了很久的进本记录不再留着
   end
+  DS.TickAHScan(now)
   DS.Refresh()
 end
 
@@ -6248,7 +6730,8 @@ end
 -- 这两个在有的版本里没有，注册不上也不碍事
 for _, name in ipairs({
   "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_END", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
-  "AUCTION_HOUSE_SHOW", "AUCTION_ITEM_LIST_UPDATE", "COMMODITY_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
+  "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "AUCTION_ITEM_LIST_UPDATE",
+  "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
   "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_CLOSE", "TRADE_SKILL_DATA_SOURCE_CHANGED", "TRADE_SKILL_LIST_UPDATE",
   "CRAFT_SHOW", "CRAFT_UPDATE", "CRAFT_CLOSE",
   "PLAYER_LOGOUT",
@@ -6327,8 +6810,19 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "MAIL_CLOSED" then
     DS.lastMailAt = time()
     DS.Refresh()
-  elseif event == "AUCTION_HOUSE_SHOW" or event == "AUCTION_ITEM_LIST_UPDATE"
-    or event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
+  elseif event == "AUCTION_HOUSE_SHOW" then
+    DS.TouchAuctionSeen(time())
+    if DS.UI and DS.UI.UpdateAuctionHelper then
+      DS.UI.UpdateAuctionHelper()
+    end
+  elseif event == "AUCTION_HOUSE_CLOSED" then
+    DS.StopAHScan(false)
+    if DS.UI and DS.UI.HideAuctionHelper then
+      DS.UI.HideAuctionHelper()
+    end
+  elseif event == "AUCTION_ITEM_LIST_UPDATE" or event == "COMMODITY_SEARCH_RESULTS_UPDATED"
+    or event == "ITEM_SEARCH_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
+    DS.OnAuctionEvent(event, arg1)
     DS.TouchAuctionSeen(time())
   elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE"
     or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" or event == "TRADE_SKILL_LIST_UPDATE" then
@@ -6547,6 +7041,8 @@ function DS.Slash(input)
     else
       DS.Print("当前没有正在进行的野外 Farm 统计（在野外拾取金币或物品会自动开始）。")
     end
+  elseif cmd == "scan" then
+    DS.StartAHScan()
   elseif cmd == "autoreset" then
     -- 副本进去以后多久自动重置：面板上“副本计时”每一行按它倒着数
     local minutes = tonumber(rest)
