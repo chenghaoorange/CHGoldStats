@@ -2921,8 +2921,10 @@ function UI.RefreshMain()
   if B.hud then
     B.hud:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   end
-  if s.lockByLeave then
-    B.rule:SetText(string.format("规则 %d分%d次(出本)", s.window, s.limit))
+  if s.lockByLeave and s.lockGlobal then
+    B.rule:SetText("规则 无限 2次/时")
+  elseif s.lockByLeave then
+    B.rule:SetText(string.format("规则 %d分%d次", s.window, s.limit))
   elseif s.lockByReset then
     B.rule:SetText(string.format("规则 %d分%d次重置", s.window, s.limit))
   else
@@ -4395,7 +4397,7 @@ local function BuildMain()
   B.export:SetPoint("TOPLEFT", main, "TOPLEFT", 672, -Y.BOTTOM)
   AttachTip(B.export, { C.gold .. "导出收支战报|r", "支持今日 / 本周 / 本月纯文本战报，Ctrl+C 一键复制" })
 
-  B.rule = Button(main, "", 126, 30, function()
+  B.rule = Button(main, "", 130, 30, function()
     local curLimit, curWin, curReset, curLeave = DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset == true, DS.db.settings.lockByLeave == true
     local nextPreset = RULE_PRESETS[1]
     for i, p in ipairs(RULE_PRESETS) do
@@ -4408,7 +4410,7 @@ local function BuildMain()
     local suffix = nextPreset[5] and "lg" or (nextPreset[4] and "rg" or (nextPreset[3] and "r" or ""))
     DS.Slash(string.format("rule %d%s %d", nextPreset[1], suffix, nextPreset[2]))
   end)
-  B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 764, -Y.BOTTOM)
+  B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 760, -Y.BOTTOM)
   AttachTip(B.rule, { C.gold .. "爆本规则预设|r", "点击依次切换：5次/60分 → 10次/60分 → 3次/60分 → 无限2次/60分(出本起算) → 1次/60分", "更多设置请点右上角「设置」" })
   ApplyTab()
 end

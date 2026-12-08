@@ -24,11 +24,11 @@ _G.CHGoldStats = DS
 local PREFIX = "|cff33ccff[CH账本]|r "
 
 local DEFAULT_SETTINGS = {
-  limit = 1, -- 同一个副本在 window 分钟内最多进/重置几次（默认 1 次/60 分）
+  limit = 2, -- 无限服默认：全本共享每 window 分钟 2 次，从最终离开/重置时刻起算
   window = 60, -- 计时的窗口，分钟
   lockByReset = false, -- 为 true 时按“每 window 分钟最多重置 limit 次”计算
-  lockByLeave = false, -- 为 true 时从每次最终离开/重置时刻起算 window 冷却（国服无限服实测：2次/60分，出本起算）
-  lockGlobal = false, -- 为 true 时全账号跨所有五人本共享爆本限制（如厄运爆本后通灵也进不去）
+  lockByLeave = true, -- 为 true 时从每次最终离开/重置时刻起算 window 冷却（国服无限服实测：2次/60分，出本起算）
+  lockGlobal = true, -- 为 true 时全账号跨所有五人本共享爆本限制（如厄运爆本后通灵也进不去）
   resetMinutes = 60, -- 副本进去以后多久自动重置（默认 60 分钟）
   hud = "always", -- 面板：always 一直显示（默认），instance 只在副本里显示，off 不显示
   minRun = 60, -- 在副本里待的时间不到这么多秒的，不记进历史（进本的次数照记）
@@ -317,6 +317,9 @@ function DS.OnLoaded()
   -- 自己用 /chgs rule 改过的（ruleSet）不动
   if settings.ruleSet ~= true then
     settings.limit, settings.window = DEFAULT_SETTINGS.limit, DEFAULT_SETTINGS.window
+    settings.lockByLeave = DEFAULT_SETTINGS.lockByLeave
+    settings.lockGlobal = DEFAULT_SETTINGS.lockGlobal
+    settings.lockByReset = DEFAULT_SETTINGS.lockByReset
   end
   if settings.hudRows ~= 3 then
     -- v0.7.1 面板精简：默认只保留标题、用时、今日收入、今日花费、每小时、副本计时，其余行默认隐藏（只迁移一次，且尊重玩家已手动选过的配置）
@@ -7791,6 +7794,7 @@ function DS.Slash(input)
       s.window = math.max(1, tonumber(minutes))
       s.lockByReset = false
       s.lockByLeave = false
+      s.lockGlobal = false
       s.ruleSet = true -- 自己改过，以后默认值变了也不动它
       DS.Print(string.format("爆本规则改成：同一个副本 %d 分钟内最多进 %d 次。", s.window, s.limit))
       DS.Refresh()
