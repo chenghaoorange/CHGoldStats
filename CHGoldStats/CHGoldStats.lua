@@ -617,6 +617,24 @@ local function CollectResetConsumes(winEntries, winResets)
   return consumes
 end
 
+local function IsEntryStillInside(charKey, charData, e)
+  if not e or not e.inside then
+    return false
+  end
+  local curKey = DS.CharKey and DS.CharKey() or nil
+  if charKey and charKey ~= "_cur" and curKey and charKey ~= curKey then
+    return false
+  end
+  local cur = charData and charData.current
+  if not cur or not cur.inside then
+    return false
+  end
+  if cur.entryAt and e.at and cur.entryAt ~= e.at then
+    return false
+  end
+  return true
+end
+
 -- 全账号跨所有五人本共享的爆本状态（当设置 lockGlobal=true 时启用，如国服无限服/怀旧服全号全本共享限制）
 function DS.GlobalLockStatus(now)
   now = now or time()
@@ -627,16 +645,20 @@ function DS.GlobalLockStatus(now)
   local window = s.window * 60
   local limit = math.max(1, s.limit)
   local byReset = s.lockByReset == true
+  local byLeave = s.lockByLeave == true
   local allEntries = {}
   local allConsumes = {}
+  local activeSlots = {}
   local lastAny = nil
 
   local chars = (DS.db and type(DS.db.chars) == "table" and DS.db.chars) or {}
   if not next(chars) and DS.data then
     chars = { _cur = DS.data }
   end
-  for _, charData in pairs(chars) do
+  local curKey = DS.CharKey and DS.CharKey() or nil
+  for charKey, charData in pairs(chars) do
     if type(charData) == "table" and type(charData.entries) == "table" then
+      local shortChar = (charKey ~= "_cur" and curKey and charKey ~= curKey) and (charKey:match("^([^%-]+)") or charKey) or nil
       for group, list in pairs(charData.entries) do
         local winEntries = {}
         local isDungeon = false
@@ -645,9 +667,22 @@ function DS.GlobalLockStatus(now)
             isDungeon = true
           end
           if (e.type ~= "raid" or s.countRaids) and DS.IsInstanceType(e.type) then
-            if now - e.at < window then
-              winEntries[#winEntries + 1] = e.at
-              allEntries[#allEntries + 1] = e.at
+            local stillInside = byLeave and IsEntryStillInside(charKey, charData, e)
+            local refAt = byLeave and (e.leftAt or e.leftWorldAt or e.at) or e.at
+            if stillInside or (now - refAt < window) then
+              winEntries[#winEntries + 1] = refAt
+              allEntries[#allEntries + 1] = refAt
+              activeSlots[#activeSlots + 1] = {
+                slotRow = true,
+                group = group,
+                name = (type(e.name) == "string" and e.name ~= "") and e.name or group,
+                char = shortChar,
+                at = e.at,
+                leftAt = e.leftAt or e.leftWorldAt,
+                inside = stillInside,
+                expiresAt = stillInside and nil or (refAt + window),
+                window = s.window,
+              }
             end
             if not lastAny or e.at > lastAny then
               lastAny = e.at
@@ -673,29 +708,24 @@ function DS.GlobalLockStatus(now)
   end
   table.sort(allEntries)
   table.sort(allConsumes)
+  table.sort(activeSlots, function(a, b)
+    if a.inside ~= b.inside then return not a.inside end
+    local ea, eb = a.expiresAt or 0, b.expiresAt or 0
+    if ea ~= eb then return ea < eb end
+    return (a.at or 0) < (b.at or 0)
+  end)
 
   local used = #allEntries
   local usedResets = #allConsumes
   local blocked, nextAt, nextLeft
-  local byLeave = s.lockByLeave == true
   if byLeave then
-    -- 重新按离开/重置时刻汇总全账号所有五人本（含正在副本内的进度）
     local leaveRefs = {}
     local activeCount = 0
-    for _, charData in pairs(chars) do
-      if type(charData) == "table" and type(charData.entries) == "table" then
-        for _, list in pairs(charData.entries) do
-          for _, e in ipairs(list) do
-            if (e.type ~= "raid" or s.countRaids) and DS.IsInstanceType(e.type) then
-              local refAt = e.leftAt or e.at
-              if e.inside then
-                activeCount = activeCount + 1
-              elseif now - refAt < window then
-                leaveRefs[#leaveRefs + 1] = refAt
-              end
-            end
-          end
-        end
+    for _, sl in ipairs(activeSlots) do
+      if sl.inside then
+        activeCount = activeCount + 1
+      elseif sl.expiresAt then
+        leaveRefs[#leaveRefs + 1] = sl.expiresAt - window
       end
     end
     table.sort(leaveRefs)
@@ -720,6 +750,7 @@ function DS.GlobalLockStatus(now)
     used = used,
     usedResets = usedResets,
     resetMode = byReset,
+    leaveMode = byLeave,
     globalMode = true,
     limit = limit,
     window = window,
@@ -730,6 +761,7 @@ function DS.GlobalLockStatus(now)
     resetLeft = 0,
     resetDone = true,
     dungeon = true,
+    activeSlots = activeSlots,
   }
 end
 
@@ -746,11 +778,12 @@ function DS.LockStatus(group, now)
   local winEntries = {}
   local anyInside = false
   for _, e in ipairs(list) do
-    local refAt = byLeave and (e.leftAt or e.at) or e.at
-    if (byLeave and e.inside) or (now - refAt < window) then
+    local stillInside = byLeave and IsEntryStillInside(nil, DS.data, e)
+    local refAt = byLeave and (e.leftAt or e.leftWorldAt or e.at) or e.at
+    if stillInside or (now - refAt < window) then
       used = used + 1
       winEntries[#winEntries + 1] = refAt
-      if byLeave and e.inside then
+      if stillInside then
         anyInside = true
       elseif not oldest or refAt < oldest then
         oldest = refAt
@@ -1531,6 +1564,22 @@ function DS.OnLeaving()
   end
   if run.inside then
     Sync(run, now)
+    local grp = DS.IsInstanceType(run.type) and DS.Group(run.name) or nil
+    local list = grp and DS.data and DS.data.entries and DS.data.entries[grp] or nil
+    if type(list) == "table" and #list > 0 then
+      local target = list[#list]
+      if run.entryAt then
+        for i = #list, 1, -1 do
+          if list[i].at == run.entryAt then
+            target = list[i]
+            break
+          end
+        end
+      end
+      if target then
+        target.leftWorldAt = now
+      end
+    end
   end
   run.leftWorldAt = now
 end
@@ -6919,7 +6968,7 @@ local function BossFight(run, unit)
   local nowWall = time()
   local nowMono = NowBossMono()
   if unit then
-    if run.bossCombatMono and run.bossCombatMono[unit] then
+    if run.bossCombatMono and run.bossCombatMono[unit] and nowMono >= run.bossCombatMono[unit] then
       return math.max(0, math.floor(nowMono - run.bossCombatMono[unit] + 0.5))
     end
     local at = (run.bossCombatAt and run.bossCombatAt[unit]) or (run.bossAt and run.bossAt[unit]) or nil
@@ -6929,7 +6978,7 @@ local function BossFight(run, unit)
   for i = 1, 5 do
     local u = "boss" .. i
     local m = run.bossCombatMono and run.bossCombatMono[u]
-    if m and (not bestMono or m < bestMono) then bestMono = m end
+    if m and nowMono >= m and (not bestMono or m < bestMono) then bestMono = m end
     local w = (run.bossCombatAt and run.bossCombatAt[u]) or (run.bossAt and run.bossAt[u])
     if w and (not bestWall or w < bestWall) then bestWall = w end
   end
@@ -7459,12 +7508,16 @@ function DS.LockList(onlyBusy)
   if s and s.lockGlobal then
     local gSt = DS.GlobalLockStatus(now)
     if gSt and ((gSt.used or 0) > 0 or (gSt.usedResets or 0) > 0) then
-      if gSt.blocked or not onlyBusy then
-        out[#out + 1] = gSt
-        if onlyBusy and gSt.blocked then
-          return out
-        end
+      out[#out + 1] = gSt
+      if onlyBusy then
+        return out
       end
+      for _, sl in ipairs(gSt.activeSlots or {}) do
+        out[#out + 1] = sl
+      end
+      return out
+    elseif onlyBusy then
+      return out
     end
   end
   for group in pairs((DS.data and DS.data.entries) or {}) do
@@ -7763,6 +7816,15 @@ function DS.Slash(input)
       else
         DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟（或 /chgs rule 2lg 60）", s.window, s.limit))
       end
+    elseif rest == "infinite" or rest == "无限" then
+      s.limit = 2
+      s.window = 60
+      s.lockByLeave = true
+      s.lockByReset = false
+      s.lockGlobal = true
+      s.ruleSet = true
+      DS.Print("爆本规则改成（无限服实测规则）：全本共享 60 分钟 2 次，从最终离开/重置时刻起算。")
+      DS.Refresh()
     elseif countLG then
       s.limit = math.max(1, tonumber(countLG))
       s.window = math.max(1, tonumber(minutesLG))

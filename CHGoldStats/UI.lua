@@ -372,6 +372,39 @@ end
 -- 主窗口的爆本计时和常驻面板的冷却列表用的是同一个
 local function EntryTips(status, settings)
   local tips = {}
+  if status.globalMode then
+    tips[#tips + 1] = "全账号全五人本共享名额"
+    local slots = status.activeSlots or {}
+    if #slots == 0 then
+      tips[#tips + 1] = "当前没有正在占用的名额"
+    else
+      for _, slot in ipairs(slots) do
+        local name = (type(slot.name) == "string" and slot.name ~= "") and (" " .. slot.name) or ""
+        local who = (type(slot.char) == "string" and slot.char ~= "") and (" · " .. slot.char) or ""
+        tips[#tips + 1] = string.format("%s%s%s", slot.group or "?", name, who)
+        if slot.inside then
+          tips[#tips + 1] = string.format("  %s 进本（本内进行中，出本后 %d 分钟释放）", date("%H:%M", slot.at), slot.window or settings.window)
+        else
+          tips[#tips + 1] = string.format("  %s 进 / %s 出 → %s 释放", date("%H:%M", slot.at), date("%H:%M", slot.leftAt or slot.at), date("%H:%M", slot.expiresAt))
+        end
+      end
+    end
+    tips[#tips + 1] = string.format("规则：%d 分钟内全账号最多 %d 个进度（%s）", settings.window, settings.limit, settings.lockByLeave and "出本/重置后计时" or "进本后计时")
+    return tips
+  elseif status.slotRow then
+    if status.char and status.char ~= "" then
+      tips[#tips + 1] = "角色：" .. status.char
+    end
+    if status.inside then
+      tips[#tips + 1] = string.format("%s 进本，当前仍在副本内", date("%m-%d %H:%M", status.at))
+      tips[#tips + 1] = string.format("出本或重置后 %d 分钟释放此名额", status.window or settings.window)
+    else
+      tips[#tips + 1] = string.format("进本：%s | 出本：%s", date("%H:%M", status.at), date("%H:%M", status.leftAt or status.at))
+      tips[#tips + 1] = string.format("释放：%s（共冷却 %d 分钟）", date("%H:%M", status.expiresAt), status.window or settings.window)
+    end
+    tips[#tips + 1] = string.format("规则：占用全本共享名额（%d 分钟内最多 %d 次）", settings.window, settings.limit)
+    return tips
+  end
   for _, e in ipairs(DS.data.entries[status.group] or {}) do
     local name = (type(e.name) == "string" and e.name ~= "") and (" " .. e.name) or ""
     tips[#tips + 1] = string.format("%s 进的%s", date("%m-%d %H:%M", e.at), name)
@@ -1036,7 +1069,19 @@ local function LockRows(now)
     end
     -- 右边写“说明 + 倒计时”：不用记颜色是什么意思
     local value
-    if st.blocked and st.nextAt then
+    if st.globalMode then
+      if st.blocked and st.nextAt then
+        value = KC.timer .. HudClock(st.nextAt - now) .. " 后可进|r"
+      elseif st.nextAt then
+        local remain = math.max(0, (st.limit or 0) - (st.used or 0))
+        value = KC.reset .. string.format("剩%d次 %s释", remain, DS.Clock(math.max(0, st.nextAt - now))) .. "|r"
+      elseif (st.used or 0) > 0 then
+        local remain = math.max(0, (st.limit or 0) - (st.used or 0))
+        value = KC.reset .. string.format("剩%d/%d名额", remain, st.limit or 0) .. "|r"
+      else
+        value = KC.reset .. "可进|r"
+      end
+    elseif st.blocked and st.nextAt then
       value = KC.timer .. HudClock(st.nextAt - now) .. " 后可进|r" -- 红的：进满了，还要等多久才能再进
     elseif st.resetLeft and st.resetLeft > 0 then
       value = KC.label .. HudClock(st.resetLeft) .. " 后重置|r" -- 白的：还有多久自动重置
@@ -2467,16 +2512,44 @@ local function RefreshLock()
       line.tip = { "输入 /chgs cd 在聊天栏看全部" }
     elseif status then
       line.tip = EntryTips(status, s)
-      SetText(line.name, status.group)
-      if status.blocked and status.nextAt then
-        line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. "|r")
-        line.at:SetText(C.grey .. date("%H:%M", status.nextAt) .. "|r")
-      elseif status.nextAt then
-        line.left:SetText(C.green .. "可进|r")
-        line.at:SetText(C.grey .. string.format("%s 后空出1次", DS.Clock(math.max(0, status.nextAt - now))) .. "|r")
+      if status.globalMode then
+        SetText(line.name, string.format("全本共享 (已用 %d/%d)", status.used or 0, status.limit or 2))
+        if status.blocked and status.nextAt then
+          line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. " 后可进|r")
+          line.at:SetText(C.grey .. date("%H:%M", status.nextAt) .. " 释放1次|r")
+        else
+          local remain = math.max(0, (status.limit or 2) - (status.used or 0))
+          line.left:SetText(C.green .. string.format("可进 (剩%d次)|r", remain))
+          if status.nextAt then
+            line.at:SetText(C.grey .. string.format("%s 释放 (%s)|r", date("%H:%M", status.nextAt), DS.Clock(math.max(0, status.nextAt - now))))
+          elseif (status.used or 0) > 0 then
+            line.at:SetText(C.grey .. "本内进度计时待出本|r")
+          else
+            line.at:SetText("")
+          end
+        end
+      elseif status.slotRow then
+        local charTag = (status.char and status.char ~= "") and (" · " .. status.char) or ""
+        SetText(line.name, C.grey .. "  └ " .. (status.group or "?") .. charTag .. "|r")
+        if status.inside then
+          line.left:SetText(C.gold .. date("%H:%M", status.at) .. " 进本|r")
+          line.at:SetText(C.grey .. "本内进行中|r")
+        else
+          line.left:SetText(C.grey .. string.format("%s进 / %s出|r", date("%H:%M", status.at), date("%H:%M", status.leftAt or status.at)))
+          line.at:SetText(C.grey .. string.format("%s 释放 (%s)|r", date("%H:%M", status.expiresAt), DS.Clock(math.max(0, status.expiresAt - now))))
+        end
       else
-        line.left:SetText(C.green .. "可进|r")
-        line.at:SetText("")
+        SetText(line.name, status.group)
+        if status.blocked and status.nextAt then
+          line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. "|r")
+          line.at:SetText(C.grey .. date("%H:%M", status.nextAt) .. "|r")
+        elseif status.nextAt then
+          line.left:SetText(C.green .. "可进|r")
+          line.at:SetText(C.grey .. string.format("%s 后空出1次", DS.Clock(math.max(0, status.nextAt - now))) .. "|r")
+        else
+          line.left:SetText(C.green .. "可进|r")
+          line.at:SetText("")
+        end
       end
     elseif i == 1 and #list == 0 then
       line.name:SetText(C.dim .. "还没有进过副本|r")
