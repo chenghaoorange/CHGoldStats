@@ -42,7 +42,7 @@ local allChars = false -- 主窗口视角：false 当前角色，true 全部角�
 local expenseFilter, incomeFilter = "all", "all" -- 明细筛选
 local EXPENSE_FILTERS = { "all", "repair", "auction", "merchant", "trade", "mail", "other" }
 local INCOME_FILTERS = { "all", "auction", "trade", "vendor", "quest", "loot", "mail" }
-local RULE_PRESETS = { { 5, 60, false, false }, { 10, 60, false, false }, { 3, 60, false, false }, { 1, 60, true, true }, { 1, 60, false, false } }
+local RULE_PRESETS = { { 5, 60, false, false, false }, { 10, 60, false, false, false }, { 3, 60, false, false, false }, { 2, 60, false, true, true }, { 1, 60, false, false, false } }
 local clearArmed = 0
 local rows = {}
 local B = {} -- 主窗口按钮集合（合表以控制 Lua 5.1 upvalue 数量远低于 60 上限）
@@ -1270,6 +1270,17 @@ function UI.ShowHudMenu()
     end
     local settings = root:CreateButton("设置")
     FillSettings(settings)
+    if DS.data and DS.data.current and DS.IsInstanceType(DS.data.current.type) then
+      local fix = root:CreateButton("进度纠正")
+      fix:CreateButton("记为新进度（+1次爆本）", function()
+        Later(DS.MarkCurrentAsNewEntry)
+        return MenuResponse.CloseAll
+      end)
+      fix:CreateButton("合并为旧进度（-1次爆本）", function()
+        Later(DS.MergeCurrentToPrevEntry)
+        return MenuResponse.CloseAll
+      end)
+    end
     root:CreateButton("隐藏", function()
       Later(function()
         DS.db.settings.hud, DS.db.settings.hudSet = "off", true
@@ -2586,10 +2597,10 @@ local function RefreshSettingsUI()
   if not settingsFrame or not DS.db then return end
   local s = DS.db.settings
   local c = settingsFrame.ctrls
-  c.rule5:SetText((s.limit == 5 and s.window == 60 and not s.lockByReset) and (C.gold .. "怀旧 5次/60分|r") or "怀旧 5次/60分")
-  c.rule10:SetText((s.limit == 10 and s.window == 60 and not s.lockByReset) and (C.gold .. "正式 10次/60分|r") or "正式 10次/60分")
-  c.rule1r:SetText((s.limit == 1 and s.window == 60 and s.lockByReset) and (C.gold .. "无限 1次重置/时|r") or "无限 1次重置/时")
-  c.rule1:SetText((s.limit == 1 and s.window == 60 and not s.lockByReset) and (C.gold .. "严格 1次/60分|r") or "严格 1次/60分")
+  c.rule5:SetText((s.limit == 5 and s.window == 60 and not s.lockByReset and not s.lockByLeave) and (C.gold .. "怀旧 5次/60分|r") or "怀旧 5次/60分")
+  c.rule10:SetText((s.limit == 10 and s.window == 60 and not s.lockByReset and not s.lockByLeave) and (C.gold .. "正式 10次/60分|r") or "正式 10次/60分")
+  c.rule1r:SetText((s.limit == 2 and s.window == 60 and s.lockByLeave and s.lockGlobal) and (C.gold .. "无限 2次/时(出本算)|r") or "无限 2次/时(出本算)")
+  c.rule1:SetText((s.limit == 1 and s.window == 60 and not s.lockByReset and not s.lockByLeave) and (C.gold .. "严格 1次/60分|r") or "严格 1次/60分")
   for _, m in ipairs({ 15, 30, 60 }) do
     local b = c["rst" .. m]
     b:SetText((tonumber(s.resetMinutes) or 30) == m and (C.gold .. m .. "分钟|r") or (m .. "分钟"))
@@ -2766,16 +2777,16 @@ function UI.ShowSettings()
 
     AddText(settingsFrame, C.gold .. "爆本规则（按区服一键切换）|r", 18, 52, 420, 20, FS_SMALL)
     PutBtn("rule5", "", 18, 76, 96, function()
-      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 5, 60, false, false, true
+      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockByLeave, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 5, 60, false, false, false, true
     end)
     PutBtn("rule10", "", 118, 76, 98, function()
-      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 10, 60, false, false, true
+      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockByLeave, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 10, 60, false, false, false, true
     end)
     PutBtn("rule1r", "", 220, 76, 132, function()
-      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 1, 60, true, true, true
+      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockByLeave, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 2, 60, false, true, true, true
     end)
     PutBtn("rule1", "", 356, 76, 86, function()
-      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 1, 60, false, false, true
+      DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset, DS.db.settings.lockByLeave, DS.db.settings.lockGlobal, DS.db.settings.ruleSet = 1, 60, false, false, false, true
     end)
 
     AddText(settingsFrame, C.grey .. "自动重置倒计时：|r", 18, 114, 140, 20, FS_SMALL)
@@ -2910,7 +2921,9 @@ function UI.RefreshMain()
   if B.hud then
     B.hud:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   end
-  if s.lockByReset then
+  if s.lockByLeave then
+    B.rule:SetText(string.format("规则 %d分%d次(出本)", s.window, s.limit))
+  elseif s.lockByReset then
     B.rule:SetText(string.format("规则 %d分%d次重置", s.window, s.limit))
   else
     B.rule:SetText(string.format("规则 %d分钟 %d次", s.window, s.limit))
@@ -4383,20 +4396,20 @@ local function BuildMain()
   AttachTip(B.export, { C.gold .. "导出收支战报|r", "支持今日 / 本周 / 本月纯文本战报，Ctrl+C 一键复制" })
 
   B.rule = Button(main, "", 126, 30, function()
-    local curLimit, curWin, curReset = DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset == true
+    local curLimit, curWin, curReset, curLeave = DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset == true, DS.db.settings.lockByLeave == true
     local nextPreset = RULE_PRESETS[1]
     for i, p in ipairs(RULE_PRESETS) do
-      if p[1] == curLimit and p[2] == curWin and (p[3] == true) == curReset then
+      if p[1] == curLimit and p[2] == curWin and (p[3] == true) == curReset and (p[5] == true) == curLeave then
         nextPreset = RULE_PRESETS[i % #RULE_PRESETS + 1]
         break
       end
     end
     DS.db.settings.lockGlobal = nextPreset[4] == true
-    local suffix = nextPreset[4] and "rg" or (nextPreset[3] and "r" or "")
+    local suffix = nextPreset[5] and "lg" or (nextPreset[4] and "rg" or (nextPreset[3] and "r" or ""))
     DS.Slash(string.format("rule %d%s %d", nextPreset[1], suffix, nextPreset[2]))
   end)
   B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 764, -Y.BOTTOM)
-  AttachTip(B.rule, { C.gold .. "爆本规则预设|r", "点击依次切换：5次/60分 → 10次/60分 → 3次/60分 → 1次重置/60分(无限服) → 1次/60分", "更多设置请点右上角「设置」" })
+  AttachTip(B.rule, { C.gold .. "爆本规则预设|r", "点击依次切换：5次/60分 → 10次/60分 → 3次/60分 → 无限2次/60分(出本起算) → 1次/60分", "更多设置请点右上角「设置」" })
   ApplyTab()
 end
 
