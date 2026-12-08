@@ -27,6 +27,7 @@ local DEFAULT_SETTINGS = {
   limit = 1, -- 同一个副本在 window 分钟内最多进/重置几次（默认 1 次/60 分）
   window = 60, -- 计时的窗口，分钟
   lockByReset = false, -- 为 true 时按“每 window 分钟最多重置 limit 次”计算（如无限服：1 小时可重置 1 次 = 可打原本 + 重置进第 2 趟，从重置/第 2 趟起算锁 1 小时）
+  lockGlobal = false, -- 为 true 时全账号跨所有五人本共享爆本限制（如厄运爆本后通灵也进不去）
   resetMinutes = 60, -- 副本进去以后多久自动重置（默认 60 分钟）
   hud = "always", -- 面板：always 一直显示（默认），instance 只在副本里显示，off 不显示
   minRun = 60, -- 在副本里待的时间不到这么多秒的，不记进历史（进本的次数照记）
@@ -582,6 +583,122 @@ function DS.RecordResetEvent(group, nowTime)
   return true
 end
 
+local function CollectResetConsumes(winEntries, winResets)
+  local consumes = {}
+  local rIdx = 1
+  for i = 1, #winEntries - 1 do
+    local eCur, eNext = winEntries[i], winEntries[i + 1]
+    local matchedR = nil
+    while rIdx <= #winResets and winResets[rIdx] <= eNext do
+      if winResets[rIdx] >= eCur and not matchedR then
+        matchedR = winResets[rIdx]
+      end
+      rIdx = rIdx + 1
+    end
+    consumes[#consumes + 1] = matchedR or eNext
+  end
+  if #winEntries > 0 then
+    local lastE = winEntries[#winEntries]
+    while rIdx <= #winResets do
+      if winResets[rIdx] >= lastE then
+        consumes[#consumes + 1] = winResets[rIdx]
+        break
+      end
+      rIdx = rIdx + 1
+    end
+  end
+  return consumes
+end
+
+-- 全账号跨所有五人本共享的爆本状态（当设置 lockGlobal=true 时启用，如国服无限服/怀旧服全号全本共享限制）
+function DS.GlobalLockStatus(now)
+  now = now or time()
+  local s = DS.db and DS.db.settings
+  if not s then
+    return nil
+  end
+  local window = s.window * 60
+  local limit = math.max(1, s.limit)
+  local byReset = s.lockByReset == true
+  local allEntries = {}
+  local allConsumes = {}
+  local lastAny = nil
+
+  local chars = (DS.db and type(DS.db.chars) == "table" and DS.db.chars) or {}
+  if not next(chars) and DS.data then
+    chars = { _cur = DS.data }
+  end
+  for _, charData in pairs(chars) do
+    if type(charData) == "table" and type(charData.entries) == "table" then
+      for group, list in pairs(charData.entries) do
+        local winEntries = {}
+        local isDungeon = false
+        for _, e in ipairs(list) do
+          if DS.IsInstanceType(e.type) then
+            isDungeon = true
+          end
+          if (e.type ~= "raid" or s.countRaids) and DS.IsInstanceType(e.type) then
+            if now - e.at < window then
+              winEntries[#winEntries + 1] = e.at
+              allEntries[#allEntries + 1] = e.at
+            end
+            if not lastAny or e.at > lastAny then
+              lastAny = e.at
+            end
+          end
+        end
+        if isDungeon and byReset and #winEntries > 0 then
+          table.sort(winEntries)
+          local rlog = (type(charData.resetLog) == "table" and charData.resetLog[group]) or {}
+          local winResets = {}
+          for _, rt in ipairs(rlog) do
+            if now - rt < window then
+              winResets[#winResets + 1] = rt
+            end
+          end
+          table.sort(winResets)
+          for _, ct in ipairs(CollectResetConsumes(winEntries, winResets)) do
+            allConsumes[#allConsumes + 1] = ct
+          end
+        end
+      end
+    end
+  end
+  table.sort(allEntries)
+  table.sort(allConsumes)
+
+  local used = #allEntries
+  local usedResets = #allConsumes
+  local blocked, nextAt, nextLeft
+  if byReset then
+    blocked = usedResets >= limit
+    local oldest = allConsumes[1]
+    nextAt = oldest and (oldest + window) or nil
+    nextLeft = oldest and math.max(0, oldest + window - now) or 0
+  else
+    blocked = used >= limit
+    local oldest = allEntries[1]
+    nextAt = oldest and (oldest + window) or nil
+    nextLeft = oldest and math.max(0, oldest + window - now) or 0
+  end
+  return {
+    group = "全本共享",
+    used = used,
+    usedResets = usedResets,
+    resetMode = byReset,
+    globalMode = true,
+    limit = limit,
+    window = window,
+    last = lastAny,
+    blocked = blocked,
+    nextAt = nextAt,
+    nextLeft = nextLeft,
+    resetLeft = 0,
+    resetDone = true,
+    dungeon = true,
+  }
+end
+
 -- 某个副本现在的爆本状态：window 分钟内进了几次（或重置了几次）、按规则现在能不能进、最早什么时候空出一次
 function DS.LockStatus(group, now)
   now = now or time()
@@ -620,30 +737,7 @@ function DS.LockStatus(group, now)
     end
     table.sort(winResets)
 
-    local consumes = {}
-    local rIdx = 1
-    for i = 1, #winEntries - 1 do
-      local eCur, eNext = winEntries[i], winEntries[i + 1]
-      local matchedR = nil
-      while rIdx <= #winResets and winResets[rIdx] <= eNext do
-        if winResets[rIdx] >= eCur and not matchedR then
-          matchedR = winResets[rIdx]
-        end
-        rIdx = rIdx + 1
-      end
-      consumes[#consumes + 1] = matchedR or eNext
-    end
-    -- 若最后一次进本之后已经主动点过重置（准备进下一趟），该重置名额也已消耗
-    if #winEntries > 0 then
-      local lastE = winEntries[#winEntries]
-      while rIdx <= #winResets do
-        if winResets[rIdx] >= lastE then
-          consumes[#consumes + 1] = winResets[rIdx]
-          break
-        end
-        rIdx = rIdx + 1
-      end
-    end
+    local consumes = CollectResetConsumes(winEntries, winResets)
     table.sort(consumes)
     usedResets = #consumes
     blocked = usedResets >= limit
@@ -7224,6 +7318,18 @@ end
 function DS.LockList(onlyBusy)
   local out = {}
   local now = time()
+  local s = DS.db and DS.db.settings
+  if s and s.lockGlobal then
+    local gSt = DS.GlobalLockStatus(now)
+    if gSt and ((gSt.used or 0) > 0 or (gSt.usedResets or 0) > 0) then
+      if gSt.blocked or not onlyBusy then
+        out[#out + 1] = gSt
+        if onlyBusy and gSt.blocked then
+          return out
+        end
+      end
+    end
+  end
   for group in pairs((DS.data and DS.data.entries) or {}) do
     local status = DS.LockStatus(group, now)
     if status.last and status.dungeon and (not onlyBusy or status.used > 0) then
@@ -7506,20 +7612,32 @@ function DS.Slash(input)
     DS.Print("面板：" .. (names[s.hud] or s.hud) .. "。点面板打开主窗口，可以拖着走。")
     DS.Refresh()
   elseif cmd == "rule" then
+    local countRG, minutesRG = rest:match("^(%d+)[rR][gG]%s+(%d+)$")
     local countR, minutesR = rest:match("^(%d+)[rR]%s+(%d+)$")
     local count, minutes = rest:match("^(%d+)%s+(%d+)$")
     if rest == "" then
-      if s.lockByReset then
-        DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多重置 %d 次（可打初始+重置1次）。改：/chgs rule 次数 分钟 或 /chgs rule 1r 60", s.window, s.limit))
+      if s.lockGlobal then
+        local modeDesc = s.lockByReset and string.format("最多重置 %d 次", s.limit) or string.format("最多进 %d 次", s.limit)
+        DS.Print(string.format("现在的爆本规则（全账号/全副本共享）：%d 分钟内%s。改：/chgs rule 次数 分钟 或 /chgs rule 1rg 60", s.window, modeDesc))
+      elseif s.lockByReset then
+        DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多重置 %d 次。改：/chgs rule 次数 分钟 或 /chgs rule 1rg 60", s.window, s.limit))
       else
-        DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟（或 /chgs rule 1r 60 按重置算）", s.window, s.limit))
+        DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟（或 /chgs rule 1rg 60）", s.window, s.limit))
       end
+    elseif countRG then
+      s.limit = math.max(1, tonumber(countRG))
+      s.window = math.max(1, tonumber(minutesRG))
+      s.lockByReset = true
+      s.lockGlobal = true
+      s.ruleSet = true
+      DS.Print(string.format("爆本规则改成（全号全本共享）：%d 分钟内最多重置 %d 次。", s.window, s.limit))
+      DS.Refresh()
     elseif countR then
       s.limit = math.max(1, tonumber(countR))
       s.window = math.max(1, tonumber(minutesR))
       s.lockByReset = true
       s.ruleSet = true
-      DS.Print(string.format("爆本规则改成：同一个副本 %d 分钟内最多重置 %d 次（按重置次数计算）。", s.window, s.limit))
+      DS.Print(string.format("爆本规则改成：%d 分钟内最多重置 %d 次（按重置次数计算）。", s.window, s.limit))
       DS.Refresh()
     elseif count then
       s.limit = math.max(1, tonumber(count))
@@ -7529,7 +7647,7 @@ function DS.Slash(input)
       DS.Print(string.format("爆本规则改成：同一个副本 %d 分钟内最多进 %d 次。", s.window, s.limit))
       DS.Refresh()
     else
-      DS.Print("用法：/chgs rule 次数 分钟（如 /chgs rule 5 60），或 /chgs rule 1r 60（1小时1次重置）。")
+      DS.Print("用法：/chgs rule 次数 分钟（如 /chgs rule 5 60），或 /chgs rule 1rg 60（无限服全本共享1次重置）。")
     end
   elseif cmd == "share" then
     if rest == "" then
