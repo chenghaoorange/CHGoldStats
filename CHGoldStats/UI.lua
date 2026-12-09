@@ -426,6 +426,10 @@ local function EntryTips(status, settings)
       tips[#tips + 1] = string.format("释放：%s（共冷却 %d 分钟）", date("%H:%M", status.expiresAt), status.window or settings.window)
     end
     tips[#tips + 1] = string.format("规则：占用全本共享名额（%d 分钟内最多 %d 次）", settings.window, settings.limit)
+    local grpList = DS.data and DS.data.entries and status.group and DS.data.entries[status.group]
+    if type(grpList) == "table" and #grpList >= 2 then
+      tips[#tips + 1] = C.dim .. "右键点击：合并为同一个进度（同 CD 误拆纠偏）|r"
+    end
     return tips
   end
   for _, e in ipairs(DS.data.entries[status.group] or {}) do
@@ -2773,6 +2777,7 @@ local function RefreshLock()
   for i = 1, LOCK_ROWS do
     local line = main.lock[i]
     line.tip = nil
+    line.status = nil
     line.accent:Hide()
     local status = list[i]
     if i == LOCK_ROWS and #list > LOCK_ROWS then
@@ -2781,6 +2786,7 @@ local function RefreshLock()
       line.at:SetText("")
       line.tip = { "输入 /chgs cd 在聊天栏看全部" }
     elseif status then
+      line.status = status
       line.tip = EntryTips(status, s)
       if status.globalMode then
         line.accent:SetColorTexture(status.blocked and 0.9 or 0.25, status.blocked and 0.3 or 0.8, status.blocked and 0.3 or 0.35, 0.95)
@@ -4539,6 +4545,11 @@ local function BuildMain()
     line:SetScript("OnLeave", DS.Try("提示", function(self)
       self.hl:Hide()
       HideTip()
+    end))
+    line:SetScript("OnMouseUp", DS.Try("爆本合并", function(self, button)
+      if button == "RightButton" and self.status and self.status.slotRow and DS.MergeSlotWithPrev then
+        DS.MergeSlotWithPrev(self.status.group, self.status.at)
+      end
     end))
     main.lock[i] = line
   end

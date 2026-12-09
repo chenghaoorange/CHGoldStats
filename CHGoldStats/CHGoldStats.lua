@@ -1042,10 +1042,58 @@ function DS.MergeCurrentToPrevEntry()
   local prev = list[#list]
   if prev then
     prev.inside = run.inside and true or false
+    if prev.inside then
+      prev.leftAt = nil
+      prev.leftWorldAt = nil
+    end
     run.entryAt = prev.at
   end
   run.entries = math.max(1, (run.entries or 1) - 1)
   DS.Print(string.format("已将当前 %s 合并为旧进度，不重复计入爆本。", RunTitle(run)))
+  DS.Refresh()
+  return true
+end
+
+-- 手动纠偏 3：直接在主窗口将同副本被拆开的两条槽位合并为一条（支持本内和已出本状态）
+function DS.MergeSlotWithPrev(group, entryAt)
+  if not group or not DS.data or type(DS.data.entries) ~= "table" then
+    return false
+  end
+  local list = DS.data.entries[group]
+  if type(list) ~= "table" or #list < 2 then
+    DS.Print("没有可合并的上一条同副本进度。")
+    return false
+  end
+  local idx = #list
+  if entryAt then
+    for i = #list, 1, -1 do
+      if list[i].at == entryAt then
+        idx = i
+        break
+      end
+    end
+  end
+  if idx <= 1 then
+    idx = #list
+  end
+  local removed = table.remove(list, idx)
+  local prev = list[idx - 1] or list[#list]
+  if prev and removed then
+    if removed.inside then
+      prev.inside = true
+      prev.leftAt = nil
+      prev.leftWorldAt = nil
+    elseif removed.leftAt then
+      prev.inside = false
+      prev.leftAt = math.max(prev.leftAt or 0, removed.leftAt)
+    end
+    local run = DS.data.current
+    if run and DS.Group(run.name) == group and (run.entryAt == removed.at or removed.inside) then
+      run.entryAt = prev.at
+      run.entries = math.max(1, (run.entries or 1) - 1)
+    end
+  end
+  DS.Print(string.format("已将 %s 的两条重复进度合并为 1 条，不重复计入爆本。", group))
   DS.Refresh()
   return true
 end
@@ -1355,19 +1403,18 @@ function DS.OnPlayerDead()
   end
 end
 
--- 队伍结构变化（退队、进新队等）时清除未重置 CD 缓存，避免进别人新开的本被误当成同一个 CD
-local lastGroupSig
+-- 只有从队伍中完全离开（有队 -> 单人）且不在副本内时，才清除原队伍留下的 CD 缓存；
+-- 队伍里正常拉人/加人/换人（如 3->4->5 或 0->2）不清空 activeCD，避免回同 CD 被误拆成新爆本
+local lastGroupCount
 function DS.OnGroupChanged()
   local n = (type(GetNumGroupMembers) == "function" and GetNumGroupMembers()) or 0
-  local sig = tostring(n)
-  if lastGroupSig ~= nil and sig ~= lastGroupSig and DS.data and type(DS.data.activeCD) == "table" then
-    -- 只在人不在副本内时清除（在副本里有人退队/进队不改变当前副本 CD）
+  if lastGroupCount ~= nil and lastGroupCount > 0 and n == 0 and DS.data and type(DS.data.activeCD) == "table" then
     local run = DS.data.current
     if not (run and run.inside) then
       DS.data.activeCD = {}
     end
   end
-  lastGroupSig = sig
+  lastGroupCount = n
 end
 
 -- 到此为止，记进历史。quiet 为真时不往聊天栏报（下线的时候）
