@@ -7040,6 +7040,7 @@ local function BossTables(run)
   run.bossSeen, run.bossAt, run.bossName = run.bossSeen or {}, run.bossAt or {}, run.bossName or {}
   run.bossCombatAt, run.bossCombatMono, run.bossUnitKilled = run.bossCombatAt or {}, run.bossCombatMono or {}, run.bossUnitKilled or {}
   run.bossNames, run.bossDone, run.bossKills = run.bossNames or {}, run.bossDone or {}, run.bossKills or {}
+  run.bossMinPct, run.bossHpSeen = run.bossMinPct or {}, run.bossHpSeen or {}
 end
 
 local function NowBossMono()
@@ -7052,8 +7053,14 @@ local function NowBossMono()
   return time()
 end
 
--- 判断首领是否已血量归零或确认死亡（返回 "dead" / "alive" / nil），严格避开 secret 值
+-- 判断首领是否已血量归零或确认死亡（返回 "dead" / "alive" / nil），严格避开 secret 值与假死机制
 local function BossHealthState(unit)
+  if type(UnitIsFeignDeath) == "function" then
+    local okF, fd = pcall(UnitIsFeignDeath, unit)
+    if okF and DS.Usable(fd) and fd == true then
+      return "alive"
+    end
+  end
   if type(UnitIsDead) == "function" then
     local okD, dead = pcall(UnitIsDead, unit)
     if okD and DS.Usable(dead) and dead == true then
@@ -7067,6 +7074,25 @@ local function BossHealthState(unit)
         return "dead"
       end
       return "alive"
+    end
+  end
+  return nil
+end
+
+-- 记录见过的最低血量比例（%），用于综合区分“真打死”还是“高血量时因机制消失”
+local function SampleBossHealth(run, unit, key)
+  if type(UnitHealth) ~= "function" or type(UnitHealthMax) ~= "function" then
+    return nil
+  end
+  local okH, hp = pcall(UnitHealth, unit)
+  local okM, hpMax = pcall(UnitHealthMax, unit)
+  if okH and okM and DS.Usable(hp) and DS.Usable(hpMax) then
+    local nHp, nMax = tonumber(hp), tonumber(hpMax)
+    if nHp and nMax and nMax > 0 then
+      local pct = math.max(0, math.min(100, nHp * 100 / nMax))
+      run.bossHpSeen[key] = true
+      run.bossMinPct[key] = math.min(run.bossMinPct[key] or 100, pct)
+      return pct
     end
   end
   return nil
@@ -7115,6 +7141,8 @@ local function ForgetBosses(run)
     if run.bossCombatAt then run.bossCombatAt[unit] = nil end
     if run.bossCombatMono then run.bossCombatMono[unit] = nil end
     if run.bossUnitKilled then run.bossUnitKilled[unit] = nil end
+    if run.bossMinPct then run.bossMinPct[unit] = nil end
+    if run.bossHpSeen then run.bossHpSeen[unit] = nil end
   end
 end
 
@@ -7287,10 +7315,16 @@ function DS.OnUnitDied(tag, guid)
   if not started then
     return
   end
-  if BossHealthState(unit) == "alive" then
+  BossTables(run)
+  local hpState = BossHealthState(unit)
+  if hpState == "alive" then
     return
   end
-  BossTables(run)
+  -- 如果此时单位已经消失（hpState == nil），结合刚才见过的血量判断：
+  -- 仍处于高血量（>15%）就突然消失，属于 Boss 机制（隐身/闪现/转阶段/脱离），绝不误判为击杀
+  if hpState == nil and run.bossHpSeen[unit] and (run.bossMinPct[unit] or 100) > 15 then
+    return
+  end
   if run.bossUnitKilled[unit] then
     return
   end
@@ -7317,6 +7351,7 @@ function DS.ScanBosses()
         run.bossName[unit] = name
       end
       local hpState = BossHealthState(unit)
+      SampleBossHealth(run, unit, unit)
       if hpState == "dead" then
         -- 首领血量已到 0 或明确死亡：如果之前确实处于开战计时中且尚未结算，立刻触发击倒统计
         if (run.bossCombatAt[unit] or run.bossAt[unit]) and not run.bossUnitKilled[unit] then
@@ -7332,6 +7367,8 @@ function DS.ScanBosses()
           run.bossUnitKilled[unit] = nil
           run.bossSeen[unit] = nil
           run.bossAt[unit] = nil
+          run.bossMinPct[unit] = nil
+          run.bossHpSeen[unit] = nil
         else
           -- 明确进战斗(true)，或客户端不支持/secret(nil)时兜底记录
           if not run.bossSeen[unit] then
@@ -7348,6 +7385,7 @@ function DS.ScanBosses()
       -- 这个位置上没有首领了（脱战消失、灭团回位、切阶段）：绝对不按击杀结算，直接清除等待下次开战
       run.bossSeen[unit], run.bossAt[unit], run.bossName[unit] = nil, nil, nil
       run.bossCombatAt[unit], run.bossCombatMono[unit], run.bossUnitKilled[unit] = nil, nil, nil
+      run.bossMinPct[unit], run.bossHpSeen[unit] = nil, nil
     end
   end
 end
@@ -7419,9 +7457,16 @@ function DS.ScanTargetBoss()
   end
   run.targetBossStart = run.targetBossStart or {}
   local hpState = BossHealthState("target")
+  SampleBossHealth(run, "target", "t:" .. name)
   if hpState == "dead" then
     local rec = run.targetBossStart[name]
     if rec and not run.bossDone[name] then
+      local tKey = "t:" .. name
+      local deadConfirmed = type(UnitIsDead) == "function" and select(2, pcall(UnitIsDead, "target")) == true
+      -- 没确认 UnitIsDead 时，必须曾经看到过该目标存在血量且降到 <=15%，防止刚刷新/机制消失瞬间误判为 0 血击杀
+      if not deadConfirmed and run.bossHpSeen[tKey] and (run.bossMinPct[tKey] or 100) > 15 then
+        return
+      end
       run.targetBossStart[name] = nil
       local nowMono = NowBossMono()
       local fight
