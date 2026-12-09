@@ -3340,6 +3340,11 @@ function UI.RefreshMain()
   if main.totalAssetBtn and main.totalAssetVal and DS.TotalAssetsValue then
     local totalAll = DS.TotalAssetsValue(true)
     main.totalAssetVal:SetText(C.gold .. DS.Money(totalAll or 0) .. "|r")
+    if main.totalAssetLabel and DS.BankSummary then
+      local bsAll = DS.BankSummary(true)
+      main.totalAssetLabel:SetText(string.format("%s全账号总资产（含现金 %s%s%s · 点击详情）|r",
+        C.grey, C.gold, DS.Money(bsAll and bsAll.cashGold or 0), C.grey))
+    end
   end
   RefreshLock()
   if main.trendBox and main.trendBox.Refresh then
@@ -3543,15 +3548,17 @@ RefreshBankUI = function()
     return
   end
   local bs = DS.BankSummary(allChars)
+  local itemTotalAll = (bs.bankAllTotal or 0) + (bs.bagAllTotal or 0) + (bs.mailAllTotal or 0)
   bankFrame.summary1:SetText(L(string.format(
-    "银行材料：%s%s|r   背包材料：%s%s|r   邮箱材料：%s%s|r",
+    "银行材料：%s%s|r  背包材料：%s%s|r  邮箱材料：%s%s|r  材料合计：%s%s|r",
     C.gold, DS.Money(bs.bankMatTotal or 0),
     C.gold, DS.Money(bs.bagMatTotal or 0),
-    C.gold, DS.Money(bs.mailMatTotal or 0))))
+    C.gold, DS.Money(bs.mailMatTotal or 0),
+    C.green, DS.Money(bs.totalMatValue or 0))))
   bankFrame.summary3:SetText(L(string.format(
-    "材料合计：%s%s|r   银行+邮箱物品：%s%s|r   总价值(含现金)：%s%s|r",
-    C.green, DS.Money(bs.totalMatValue or 0),
-    C.white, DS.Money((bs.bankAllTotal or 0) + (bs.mailAllTotal or 0)),
+    "现金金币：%s%s|r   物品总值(银+包+邮)：%s%s|r   总资产：%s%s|r",
+    C.gold, DS.Money(bs.cashGold or 0),
+    C.white, DS.Money(itemTotalAll),
     C.gold, DS.Money(bs.totalAssetsValue or 0))))
   local s = DS.db and DS.db.settings or {}
   local minG = tonumber(s.bankAlertMinGold) or 5
@@ -4311,8 +4318,8 @@ local function BankHoverLines()
     C.gold .. "银行 / 背包 / 邮箱资产总值|r",
     string.format("银行材料：%s%s|r   背包材料：%s%s|r   邮箱材料：%s%s|r",
       C.gold, DS.Money(bs.bankMatTotal or 0), C.gold, DS.Money(bs.bagMatTotal or 0), C.gold, DS.Money(bs.mailMatTotal or 0)),
-    string.format("材料合计：%s%s|r   总资产(含现金)：%s%s|r",
-      C.green, DS.Money(bs.totalMatValue or 0), C.gold, DS.Money(bs.totalAssetsValue or 0)),
+    string.format("现金金币：%s%s|r   材料合计：%s%s|r   总资产：%s%s|r",
+      C.gold, DS.Money(bs.cashGold or 0), C.green, DS.Money(bs.totalMatValue or 0), C.gold, DS.Money(bs.totalAssetsValue or 0)),
   }
   local shown = 0
   for _, it in ipairs(bs.items or {}) do
@@ -4423,7 +4430,7 @@ local function BuildMain()
   main.totalAssetBtn:SetPoint("TOPLEFT", top, "TOPLEFT", 210, -30)
   main.totalAssetBtn.bg = ShadeInset(main.totalAssetBtn, 1, 0.08, 0.10, 0.15, 0.55)
   main.totalAssetBtn.edges = ThinBorder(main.totalAssetBtn, C.accent[1], C.accent[2], C.accent[3], 0.35)
-  AddText(main.totalAssetBtn, C.grey .. "全账号总资产（点击查看详情）|r", 8, 2, 324, 14, FS_SMALL, "CENTER")
+  main.totalAssetLabel = AddText(main.totalAssetBtn, C.grey .. "全账号总资产（点击查看详情）|r", 8, 2, 324, 14, FS_SMALL, "CENTER")
   main.totalAssetVal = AddText(main.totalAssetBtn, "", 8, 16, 324, 24, FS_BIG, "CENTER")
   main.totalAssetBtn:SetScript("OnClick", DS.Try("全账号资产", function()
     allChars = true
