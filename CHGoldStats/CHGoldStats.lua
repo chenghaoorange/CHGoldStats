@@ -1557,7 +1557,7 @@ function DS.CheckZone()
       elseif run.id == nil and info.id ~= nil then
         run.id = info.id
       end
-      if first then
+      if first or run.leftWorldAt then
         local leftAt = run.leftWorldAt or run.syncAt or now
         local gap = math.max(0, now - leftAt)
         if gap < LOGOUT_RESUME then
@@ -1567,23 +1567,35 @@ function DS.CheckZone()
           DS.lastMoney = GetMoneySafe()
           DS.ApplyAutoSwitchScope(true)
         else
-          -- 离线超过 5 分钟但人仍在同一个未重置副本里：历史计时可分段结算，但爆本名额延续同 1 个进度不提前出本
+          -- 离线超过 5 分钟：历史计时分段结算；仅当离线未超过副本重置/爆本窗口时才延续同一进度，
+          -- 离线太久（如超过 60 分钟，下午离线晚上上线）说明旧进度与爆本名额早已释放，不得复活旧名额
+          local s = DS.db and DS.db.settings
+          local resetSecs = math.max(1, tonumber(s and s.resetMinutes) or 60) * 60
+          local winSecs = math.max(1, tonumber(s and s.window) or 60) * 60
+          local keepWindow = math.min(resetSecs, winSecs)
           local keepEntryAt = run.entryAt
           local keepFirstAt = run.cdFirstAt or run.startedAt
           local keepSubZones = CopyTable(run.subZones or {})
           DS.FinishNow(run, leftAt, true, true)
           Begin(info, true)
           local cur = DS.data and DS.data.current
-          if cur then
-            cur.entryAt = keepEntryAt
-            cur.cdFirstAt = keepFirstAt
-            for k, v in pairs(keepSubZones) do
-              if v then
-                cur.subZones = cur.subZones or {}
-                cur.subZones[k] = true
+          if gap < keepWindow then
+            if cur then
+              cur.entryAt = keepEntryAt
+              cur.cdFirstAt = keepFirstAt
+              for k, v in pairs(keepSubZones) do
+                if v then
+                  cur.subZones = cur.subZones or {}
+                  cur.subZones[k] = true
+                end
               end
+              TouchEntryState(cur, true, now)
             end
-            TouchEntryState(cur, true, now)
+          else
+            if DS.data and DS.data.activeCD then
+              DS.data.activeCD[DS.Group(info.name)] = nil
+            end
+            DS.PurgeEntries(now)
           end
         end
       elseif not run.inside then
