@@ -513,9 +513,12 @@ local function MakeDraggable(frame, where, lockKey)
     end
     self.isMoving = nil
     self:StopMovingOrSizing()
-    local _, _, to, x, y = self:GetPoint(1)
-    if to and type(x) == "number" then
-      DS.db.settings[where] = { to = to, x = x, y = y }
+    if self.SetUserPlaced then
+      pcall(self.SetUserPlaced, self, false)
+    end
+    local point, _, to, x, y = self:GetPoint(1)
+    if point and to and type(x) == "number" and type(y) == "number" then
+      DS.db.settings[where] = { point = point, to = to, x = x, y = y }
     end
     -- 过一会儿再清掉“拖过”的标记：松开鼠标时紧接着的那次点击不算点
     if C_Timer and C_Timer.After then
@@ -544,9 +547,12 @@ end
 local function RestorePos(frame, where, fallbackTo, fallbackX, fallbackY)
   local saved = DS.db.settings[where]
   if type(saved) == "table" and saved.to and type(saved.x) == "number" and type(saved.y) == "number" then
-    frame:SetPoint(saved.to, UIParent, saved.to, saved.x, saved.y)
+    frame:SetPoint(saved.point or saved.to, UIParent, saved.to, saved.x, saved.y)
   else
     frame:SetPoint(fallbackTo, UIParent, fallbackTo, fallbackX, fallbackY)
+  end
+  if frame.SetUserPlaced then
+    pcall(frame.SetUserPlaced, frame, false)
   end
 end
 
@@ -931,6 +937,9 @@ end
 -- 所以改成锚到下边：先把现在的左边缘和下边缘量出来，再换锚点、改高度，最后按量出来的数放回去。
 -- 战斗中不改（游戏的限制）；脱战的时候会补上
 local function ResizeHud(height)
+  if hud.isMoving then
+    return
+  end
   if hud:GetHeight() == height then
     return
   end
@@ -947,11 +956,13 @@ local function ResizeHud(height)
     hud:SetHeight(height)
     return
   end
+  local sc = (hud.GetScale and hud:GetScale()) or 1
+  if sc <= 0 then sc = 1 end
   hud:ClearAllPoints()
-  local centerX = left + width / 2 - UIParent:GetWidth() / 2
+  local centerX = (left + width / 2) - (UIParent:GetWidth() / 2) / sc
   hud:SetPoint("BOTTOM", UIParent, "BOTTOM", centerX, bottom)
   hud:SetHeight(height)
-  DS.db.settings.hudPos = { to = "BOTTOM", x = centerX, y = bottom }
+  DS.db.settings.hudPos = { point = "BOTTOM", to = "BOTTOM", x = centerX, y = bottom }
 end
 
 -- 面板显示的是哪一组数字：本次、今天、这个副本、合计
