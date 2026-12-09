@@ -1239,8 +1239,21 @@ function DS.ResetRun()
 end
 
 function DS.Enter(run)
+  local now = time()
+  local s = DS.db and DS.db.settings
+  if s and s.lockGlobal and not DS.manual and DS.IsInstanceType(run.type) and (run.type ~= "raid" or s.countRaids) then
+    local g = DS.GlobalLockStatus(now)
+    if g and (g.used or 0) >= (g.limit or 2) then
+      run.entries = math.max(1, run.entries or 0)
+      TouchEntryState(run, true, now)
+      if run.entries == 1 then
+        DS.Print(string.format("开始计时：%s（名额已满 %d/%d 仍成功进本：判定为重进旧进度，不重复占名额）。", RunTitle(run), g.used, g.limit))
+      end
+      return
+    end
+  end
   run.entries = run.entries + 1
-  local rec = DS.RecordEntry(run.name, run.type)
+  local rec = DS.RecordEntry(run.name, run.type, now)
   if rec then
     run.entryAt = rec.at
   end
@@ -2305,22 +2318,9 @@ function DS.HookSpendSources()
     return
   end
   spendHooked = true
-  -- 0. 主动点击“重置所有副本”：记录通配重置时刻并清空未重置 CD 缓存
-  if type(ResetInstances) == "function" then
-    pcall(hooksecurefunc, "ResetInstances", function()
-      local data = DS.data or (DS.ready and DS.Data()) or nil
-      if data then
-        local now = time()
-        data.resetAt = data.resetAt or {}
-        data.resetAt["*"] = now
-        data.activeCD = {}
-        local lastGrp = DS.LastGroup and DS.LastGroup() or nil
-        if lastGrp and DS.RecordResetEvent then
-          DS.RecordResetEvent(lastGrp, now)
-        end
-      end
-    end)
-  end
+  -- 0. 不再在点击 ResetInstances() 的瞬间直接清空 activeCD / 记录 reset：
+  --    玩家在副本内误点、弹窗选取消、或因队友未出本/爆本导致重置失败时服务器根本没重置，
+  --    仅以服务器系统频道“xxx已被重置”消息（DS.OnResetMessage）为准，避免重进旧本被误算成第 3 次（3/2）。
   -- 1. 修理装备
   if type(RepairAllItems) == "function" then
     pcall(hooksecurefunc, "RepairAllItems", function()
