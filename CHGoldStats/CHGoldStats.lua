@@ -971,6 +971,9 @@ local function TouchEntryState(run, inside, nowTime)
     target.inside = inside and true or false
     if not inside then
       target.leftAt = math.max(target.leftAt or 0, nowTime or time())
+    else
+      target.leftAt = nil
+      target.leftWorldAt = nil
     end
     run.entryAt = target.at
   end
@@ -1062,6 +1065,28 @@ end
 
 local CORPSE_FINALIZE = 600 -- 灭团跑尸时延长出本缓冲至 10 分钟，避免跑尸超过 20 秒断趟或重记爆本
 
+-- 存在多个独立大门（同名同 ID）的副本，需要通过入口子区域区分不同分区（如厄运东/西/北、血色各区、玛拉顿橙/紫门）
+local MULTI_WING_GROUPS = {
+  ["厄运之槌"] = true,
+  ["血色修道院"] = true,
+  ["玛拉顿"] = true,
+}
+
+local function CurrentSubZone()
+  return ZoneText(rawget(_G, "GetSubZoneText"))
+end
+
+local function RecordSubZone(run)
+  if not run or not run.inside then
+    return
+  end
+  local sub = CurrentSubZone()
+  if sub ~= "" then
+    run.subZones = run.subZones or {}
+    run.subZones[sub] = true
+  end
+end
+
 local function IsResetSince(group, since)
   if not since or not DS.data or type(DS.data.resetAt) ~= "table" then
     return false
@@ -1085,14 +1110,21 @@ local function SaveActiveCD(run, now)
   DS.data.activeCD = DS.data.activeCD or {}
   local prev = DS.data.activeCD[group]
   local firstAt = run.cdFirstAt or run.startedAt or now
+  local subZones = CopyTable(run.subZones or {})
   if prev and prev.name == run.name and prev.type == run.type and prev.diff == run.diff
     and (prev.id == nil or run.id == nil or prev.id == run.id)
     and not IsResetSince(group, prev.leftAt) and prev.firstAt and prev.firstAt < firstAt then
     firstAt = prev.firstAt
+    if type(prev.subZones) == "table" then
+      for k, v in pairs(prev.subZones) do
+        if v then subZones[k] = true end
+      end
+    end
   end
   DS.data.activeCD[group] = {
     name = run.name, type = run.type, id = run.id, diff = run.diff,
     firstAt = firstAt, leftAt = now, corpseRun = run.corpseRun or nil,
+    subZones = subZones,
   }
 end
 
@@ -1119,6 +1151,13 @@ local function IsSameActiveCD(info, now)
   if cd.leftAt and now - cd.leftAt >= resetSecs then
     DS.data.activeCD[group] = nil
     return nil
+  end
+  -- 同名同 ID 多翼副本（如厄运东→厄运北）：不重置直接换门进另一个翼，按子区域识别为新进度
+  if MULTI_WING_GROUPS[group] and type(cd.subZones) == "table" and next(cd.subZones) then
+    local sub = CurrentSubZone()
+    if sub ~= "" and not cd.subZones[sub] then
+      return nil
+    end
   end
   -- 必须确认爆本记录里确实已有这个副本更早的进本记录，才视作沿用同一 CD
   local list = DS.data.entries and DS.data.entries[group]
@@ -1159,6 +1198,7 @@ local function ReopenRun(rec, info, sameCD, now)
     vendor = 0, repair = 0, startMoney = curMoney,
     bosses = rec.bosses or 0, bossNames = bossNames, bossKills = bossKills, bossSeen = {}, bossDone = bossDone, bossAt = {},
     items = items, valuablesRecorded = recorded,
+    subZones = CopyTable(sameCD.subZones or {}),
   }
 end
 
@@ -1195,6 +1235,7 @@ local function Begin(info, first, noEntry)
     items = {},
   }
   DS.data.current = run
+  RecordSubZone(run)
   DS.lastMoney = curMoney
   DS.ApplyAutoSwitchScope(true)
   if noEntry then
@@ -1267,6 +1308,7 @@ end
 local function Sync(run, now)
   if run.inside then
     run.secs = (run.secs or 0) + math.max(0, now - (run.syncAt or now))
+    RecordSubZone(run)
   end
   run.syncAt = now
 end
@@ -1525,9 +1567,24 @@ function DS.CheckZone()
           DS.lastMoney = GetMoneySafe()
           DS.ApplyAutoSwitchScope(true)
         else
-          -- 离线超过 5 分钟：把上次静默记进历史，再从现在开始新的一趟（不算新进一次爆本）
+          -- 离线超过 5 分钟但人仍在同一个未重置副本里：历史计时可分段结算，但爆本名额延续同 1 个进度不提前出本
+          local keepEntryAt = run.entryAt
+          local keepFirstAt = run.cdFirstAt or run.startedAt
+          local keepSubZones = CopyTable(run.subZones or {})
           DS.FinishNow(run, leftAt, true, true)
           Begin(info, true)
+          local cur = DS.data and DS.data.current
+          if cur then
+            cur.entryAt = keepEntryAt
+            cur.cdFirstAt = keepFirstAt
+            for k, v in pairs(keepSubZones) do
+              if v then
+                cur.subZones = cur.subZones or {}
+                cur.subZones[k] = true
+              end
+            end
+            TouchEntryState(cur, true, now)
+          end
         end
       elseif not run.inside then
         Reenter(run)
