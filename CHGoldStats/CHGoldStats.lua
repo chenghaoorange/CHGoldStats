@@ -1357,6 +1357,31 @@ local function Sync(run, now)
   if run.inside then
     run.secs = (run.secs or 0) + math.max(0, now - (run.syncAt or now))
     RecordSubZone(run)
+    -- 上线时人已在副本里（未经过传送门，初始未记爆本）：一旦在副本里实际开始打本（待满 minRun 秒或有击杀/拾取），自动补记本次进本时间与名额
+    local s = DS.db and DS.db.settings
+    if (run.entries or 0) == 0 and not run.entryAt and not DS.manual
+      and DS.IsInstanceType(run.type) and (run.type ~= "raid" or (s and s.countRaids)) then
+      local minSec = math.max(10, tonumber(s and s.minRun) or 60)
+      local hasActivity = (run.secs or 0) >= minSec or (run.bosses or 0) > 0 or (run.coin or 0) > 0 or (type(run.items) == "table" and next(run.items) ~= nil)
+      if hasActivity then
+        local at = run.startedAt or now
+        local canRecord = true
+        if s and s.lockGlobal then
+          local g = DS.GlobalLockStatus(now)
+          if g and (g.used or 0) >= (g.limit or 2) then
+            canRecord = false
+          end
+        end
+        run.entries = 1
+        if canRecord then
+          local rec = DS.RecordEntry(run.name, run.type, at)
+          if rec then
+            run.entryAt = rec.at
+            DS.Print(string.format("已自动补记当前 %s 的进本爆本记录（开始于 %s）。", RunTitle(run), date("%H:%M", rec.at)))
+          end
+        end
+      end
+    end
   end
   run.syncAt = now
 end
