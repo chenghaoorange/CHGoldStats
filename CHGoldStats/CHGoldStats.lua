@@ -5937,7 +5937,38 @@ function DS.ResetBankBaseline(itemID)
 end
 
 -- 汇总银行、背包与邮箱的材料总价值、高价值/波动监控清单与总资产价值
-function DS.BankSummary(allChars, overrideBagCounts)
+function DS.BankCharList()
+  local out = {}
+  local chars = (DS.db and type(DS.db.chars) == "table") and DS.db.chars or {}
+  local curKey = DS.CharKey and DS.CharKey() or nil
+  for k, charData in pairs(chars) do
+    if type(charData) == "table" then
+      local short = k:match("^([^%-]+)") or k
+      local isCur = (charData == DS.data) or (curKey and k == curKey)
+      local cash = 0
+      if isCur and GetMoneySafe then
+        cash = GetMoneySafe() or 0
+      else
+        local latestDay = nil
+        for dk, l in pairs(type(charData.ledger) == "table" and charData.ledger or {}) do
+          if type(l) == "table" and tonumber(l.lastMoney) and (not latestDay or dk > latestDay) then
+            latestDay = dk
+            cash = tonumber(l.lastMoney) or 0
+          end
+        end
+      end
+      out[#out + 1] = { key = k, name = short, isCur = isCur, cash = cash }
+    end
+  end
+  table.sort(out, function(a, b)
+    if a.isCur ~= b.isCur then return a.isCur end
+    if a.cash ~= b.cash then return a.cash > b.cash end
+    return a.name < b.name
+  end)
+  return out
+end
+
+function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
   local s = DS.db and DS.db.settings or DEFAULT_SETTINGS
   local minCopper = math.max(10000, (tonumber(s.bankAlertMinGold) or 5) * 10000)
   local pctThresh = math.max(5, tonumber(s.bankAlertPct) or 20)
@@ -5998,7 +6029,9 @@ function DS.BankSummary(allChars, overrideBagCounts)
       end
     end
   end
-  if allChars and DS.db and type(DS.db.chars) == "table" then
+  if filterCharKey and DS.db and type(DS.db.chars) == "table" and DS.db.chars[filterCharKey] then
+    mergeChar(DS.db.chars[filterCharKey])
+  elseif allChars and DS.db and type(DS.db.chars) == "table" then
     for _, charData in pairs(DS.db.chars) do
       mergeChar(charData)
     end
@@ -7428,6 +7461,35 @@ function DS.GetBossRecord(dungeonName, bossName)
   end
   local grp = DS.Group(dungeonName or "")
   return DS.db.bossRecords[grp .. "::" .. bossName]
+end
+
+function DS.BossRecordsList(query)
+  local out = {}
+  local recs = DS.db and DS.db.bossRecords
+  if type(recs) ~= "table" then
+    return out
+  end
+  local q = query and DS.Trim(query):lower() or ""
+  for _, r in pairs(recs) do
+    if type(r) == "table" and r.boss and r.best then
+      if q == "" or tostring(r.dungeon or ""):lower():find(q, 1, true) or tostring(r.boss):lower():find(q, 1, true) then
+        out[#out + 1] = {
+          dungeon = r.dungeon or "副本",
+          boss = r.boss,
+          best = tonumber(r.best) or 0,
+          last = tonumber(r.last) or tonumber(r.best) or 0,
+          kills = tonumber(r.kills) or 1,
+          bestAt = tonumber(r.bestAt) or 0,
+        }
+      end
+    end
+  end
+  table.sort(out, function(a, b)
+    if a.dungeon ~= b.dungeon then return a.dungeon < b.dungeon end
+    if a.best ~= b.best then return a.best < b.best end
+    return a.boss < b.boss
+  end)
+  return out
 end
 
 local KNOWN_BOSS_NAMES = {

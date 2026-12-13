@@ -3144,14 +3144,16 @@ local function CloseOtherSubModals(keepKey)
   if keepKey ~= "bank" and bankFrame and bankFrame:IsShown() then bankFrame:Hide() end
   if keepKey ~= "craft" and UI.craftFrame and UI.craftFrame:IsShown() then UI.craftFrame:Hide() end
   if keepKey ~= "gph" and UI.gphFrame and UI.gphFrame:IsShown() then UI.gphFrame:Hide() end
+  if keepKey ~= "boss" and UI.bossFrame and UI.bossFrame:IsShown() then UI.bossFrame:Hide() end
 end
 
--- 在三大分析弹窗（资产 / 配方 / 效率）标题栏右侧挂载一键互切标签
+-- 在分析弹窗（资产 / 配方 / 效率 / 首领纪录）标题栏右侧挂载一键互切标签
 local function AttachModalNav(frame, activeKey)
   local items = {
     { key = "bank", label = "资产监控", fn = function() UI.ShowBank() end },
     { key = "craft", label = "配方利润", fn = function() UI.ShowCraftProfit() end },
     { key = "gph", label = "效率排行", fn = function() UI.ShowGphRanking() end },
+    { key = "boss", label = "首领纪录", fn = function() UI.ShowBossRecords() end },
   }
   for idx, it in ipairs(items) do
     local isCur = (it.key == activeKey)
@@ -3713,7 +3715,7 @@ function UI.ShowUnsold()
 end
 
 -- 银行/邮箱高价值物品物价波动与材料总价值监控弹窗
-local bankState = { page = 1, filter = "all", query = "", sortCol = nil, sortAsc = false }
+local bankState = { page = 1, filter = "all", query = "", sortCol = nil, sortAsc = false, charKey = nil }
 local BANK_ROWS = 10
 local BANK_FILTERS = { "all", "alert", "mat" }
 local BANK_FILTER_LABEL = { all = "全部", alert = "仅波动", mat = "仅材料" }
@@ -3722,7 +3724,20 @@ RefreshBankUI = function()
   if not bankFrame or not DS.data or not DS.BankSummary then
     return
   end
-  local bs = DS.BankSummary(allChars)
+  local ck = bankState.charKey
+  local useAll = (ck == "all") or (ck == nil and allChars)
+  local filterKey = (ck and ck ~= "all") and ck or nil
+  local bs = DS.BankSummary(useAll, nil, filterKey)
+  if bankFrame.charBtn then
+    if filterKey then
+      local short = filterKey:match("^([^%-]+)") or filterKey
+      bankFrame.charBtn:SetText("角色：" .. DS.Cut(short, 7))
+    elseif useAll then
+      bankFrame.charBtn:SetText("角色：全部角色")
+    else
+      bankFrame.charBtn:SetText("角色：当前角色")
+    end
+  end
   local itemTotalAll = (bs.bankAllTotal or 0) + (bs.bagAllTotal or 0) + (bs.mailAllTotal or 0)
   bankFrame.summary1:SetText(L(string.format(
     "%s现金|r %s   %s银行|r %s   %s背包|r %s   %s邮箱|r %s   %s总资产|r %s%s|r",
@@ -3926,6 +3941,34 @@ function UI.ShowBank()
       bankState.query = q
       bankState.page = 1
       RefreshBankUI()
+    end)
+    bankFrame.charBtn = Button(bankFrame, "角色：全部", 132, 22, function()
+      local cl = DS.BankCharList and DS.BankCharList() or {}
+      local order = { "all" }
+      for _, c in ipairs(cl) do
+        order[#order + 1] = c.key
+      end
+      local cur = bankState.charKey or (allChars and "all" or (DS.CharKey and DS.CharKey()) or "all")
+      local nextIdx = 1
+      for i, k in ipairs(order) do
+        if k == cur then
+          nextIdx = i % #order + 1
+          break
+        end
+      end
+      bankState.charKey = order[nextIdx]
+      bankState.page = 1
+      RefreshBankUI()
+    end)
+    bankFrame.charBtn:SetPoint("TOPLEFT", bankFrame, "TOPLEFT", 246, -86)
+    AttachTip(bankFrame.charBtn, function()
+      local lines = { C.gold .. "按角色筛选资产|r", "点击循环切换：全部角色 / 各个角色" }
+      local cl = DS.BankCharList and DS.BankCharList() or {}
+      for _, c in ipairs(cl) do
+        local tag = c.isCur and (C.green .. " [当前]|r") or ""
+        lines[#lines + 1] = string.format("  %s%s：现金 %s%s|r", c.name, tag, C.gold, DS.Money(c.cash or 0))
+      end
+      return lines
     end)
     bankFrame.minGoldBtn = Button(bankFrame, "阈值：5金", 92, 22, function()
       local s = DS.db and DS.db.settings
@@ -4226,6 +4269,143 @@ function UI.ShowCraftProfit()
   return f
 end
 
+-- 首领最快纪录榜弹窗（展示各副本 Boss 最快击杀时长、上次时长与击杀次数）
+function UI.ShowBossRecords()
+  local f = UI.bossFrame
+  if not f then
+    f = ModalPanel("CHGoldStatsBossRecordsFrame", 720, 446, C.gold .. "CH 收支账本 · 首领最快纪录榜|r", "bossPos")
+    AttachModalNav(f, "boss")
+    f.query = ""
+    f.page = 1
+    f.sortCol = nil
+    f.sortAsc = false
+
+    f.searchBox = CreateSearchBox(f, 18, 48, 230, "搜索副本或首领名...", function(q)
+      if f.query ~= q then
+        f.query = q
+        f.page = 1
+        if f.Refresh then f.Refresh() end
+      end
+    end)
+    f.summary = AddText(f, "", 258, 50, 444, 18, FS_SMALL, "RIGHT")
+    Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
+
+    local function toggleSort(col)
+      if f.sortCol == col then
+        f.sortAsc = not f.sortAsc
+      else
+        f.sortCol = col
+        f.sortAsc = (col == 1 or col == 2 or col == 3)
+      end
+      f.page = 1
+      if f.Refresh then f.Refresh() end
+    end
+    f.sortHeaders = {
+      MakeSortHeader(f, "副本", 22, 82, 160, false, function() toggleSort(1) end),
+      MakeSortHeader(f, "首领", 188, 82, 200, false, function() toggleSort(2) end),
+      MakeSortHeader(f, "最快击杀", 394, 82, 96, true, function() toggleSort(3) end),
+      MakeSortHeader(f, "最近击杀", 496, 82, 96, true, function() toggleSort(4) end),
+      MakeSortHeader(f, "击杀数", 598, 82, 100, true, function() toggleSort(5) end),
+    }
+    Rule(f, 18, 103, 684, C.border[1], C.border[2], C.border[3], 0.30)
+
+    local BOSS_ROWS = 10
+    f.rows = {}
+    for i = 1, BOSS_ROWS do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(684, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
+      row:EnableMouse(true)
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.dungeon = AddText(row, "", 4, 4, 160, 20, FS_SMALL)
+      row.boss = AddText(row, "", 170, 4, 200, 20, FS_BODY)
+      row.best = AddText(row, "", 376, 4, 96, 20, FS_BODY, "RIGHT")
+      row.last = AddText(row, "", 478, 4, 96, 20, FS_BODY, "RIGHT")
+      row.kills = AddText(row, "", 580, 4, 100, 20, FS_BODY, "RIGHT")
+      AttachTip(row, function()
+        local r = row.item
+        if not r then return nil end
+        local lines = {
+          string.format("%s%s|r · %s", C.gold, r.boss, r.dungeon),
+          string.format("最快纪录：%s%s|r", C.green, DS.Clock(r.best)),
+          string.format("最近击杀：%s（累计击杀 %d 次）", DS.Clock(r.last), r.kills),
+        }
+        if r.bestAt and r.bestAt > 0 then
+          lines[#lines + 1] = C.dim .. "破纪录时间：" .. date("%Y-%m-%d %H:%M", r.bestAt) .. "|r"
+        end
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无首领击杀纪录（在副本击杀任意首领后自动记录）", 18, 220, 684, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      f.page = math.max(1, f.page - 1)
+      f.Refresh()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    f.pageTxt = AddText(f, "1/1", 88, 412, 56, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      f.page = f.page + 1
+      f.Refresh()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 150, 12)
+    BindWheelPaging(f, function(step)
+      f.page = math.max(1, f.page + step)
+      f.Refresh()
+    end)
+
+    f.Refresh = function()
+      local list = DS.BossRecordsList and DS.BossRecordsList(f.query) or {}
+      if f.sortCol then
+        local sc, asc = f.sortCol, f.sortAsc
+        table.sort(list, function(a, b)
+          local va, vb
+          if sc == 1 then va, vb = a.dungeon, b.dungeon
+          elseif sc == 2 then va, vb = a.boss, b.boss
+          elseif sc == 3 then va, vb = a.best, b.best
+          elseif sc == 4 then va, vb = a.last, b.last
+          else va, vb = a.kills, b.kills end
+          if va == vb then return false end
+          if asc then return va < vb else return va > vb end
+        end)
+      end
+      for idx, hb in ipairs(f.sortHeaders) do
+        hb:UpdateArrow(f.sortCol == idx, f.sortAsc)
+      end
+      local pages = math.max(1, math.ceil(#list / BOSS_ROWS))
+      if f.page > pages then f.page = pages end
+      if f.page < 1 then f.page = 1 end
+      f.summary:SetText(string.format("已收录 %s%d|r 个首领最快纪录", C.gold, #list))
+      local startIdx = (f.page - 1) * BOSS_ROWS
+      for i = 1, BOSS_ROWS do
+        local row = f.rows[i]
+        local r = list[startIdx + i]
+        if r then
+          row.item = r
+          SetText(row.dungeon, C.grey .. r.dungeon .. "|r")
+          SetText(row.boss, r.boss)
+          row.best:SetText(C.gold .. DS.Clock(r.best) .. "|r")
+          row.last:SetText(C.white .. DS.Clock(r.last) .. "|r")
+          row.kills:SetText(C.grey .. tostring(r.kills) .. " 次|r")
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+      if f.prevBtn.SetEnabled then f.prevBtn:SetEnabled(f.page > 1) end
+      if f.nextBtn.SetEnabled then f.nextBtn:SetEnabled(f.page < pages) end
+      f.pageTxt:SetText(string.format("%d/%d", f.page, pages))
+    end
+    UI.bossFrame = f
+  end
+  CloseOtherSubModals("boss")
+  f.Refresh()
+  f:Show()
+  return f
+end
+
 -- 副本与野外 GPH 效率对比榜弹窗
 function UI.ShowGphRanking()
   local f = UI.gphFrame
@@ -4386,6 +4566,143 @@ function UI.ShowGphRanking()
   return f
 end
 
+-- 首领最快纪录榜弹窗（展示各副本 Boss 最快击杀时长、上次时长与击杀次数）
+function UI.ShowBossRecords()
+  local f = UI.bossFrame
+  if not f then
+    f = ModalPanel("CHGoldStatsBossRecordsFrame", 720, 446, C.gold .. "CH 收支账本 · 首领最快纪录榜|r", "bossPos")
+    AttachModalNav(f, "boss")
+    f.query = ""
+    f.page = 1
+    f.sortCol = nil
+    f.sortAsc = false
+
+    f.searchBox = CreateSearchBox(f, 18, 48, 230, "搜索副本或首领名...", function(q)
+      if f.query ~= q then
+        f.query = q
+        f.page = 1
+        if f.Refresh then f.Refresh() end
+      end
+    end)
+    f.summary = AddText(f, "", 258, 50, 444, 18, FS_SMALL, "RIGHT")
+    Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
+
+    local function toggleSort(col)
+      if f.sortCol == col then
+        f.sortAsc = not f.sortAsc
+      else
+        f.sortCol = col
+        f.sortAsc = (col == 1 or col == 2 or col == 3)
+      end
+      f.page = 1
+      if f.Refresh then f.Refresh() end
+    end
+    f.sortHeaders = {
+      MakeSortHeader(f, "副本", 22, 82, 160, false, function() toggleSort(1) end),
+      MakeSortHeader(f, "首领", 188, 82, 200, false, function() toggleSort(2) end),
+      MakeSortHeader(f, "最快击杀", 394, 82, 96, true, function() toggleSort(3) end),
+      MakeSortHeader(f, "最近击杀", 496, 82, 96, true, function() toggleSort(4) end),
+      MakeSortHeader(f, "击杀数", 598, 82, 100, true, function() toggleSort(5) end),
+    }
+    Rule(f, 18, 103, 684, C.border[1], C.border[2], C.border[3], 0.30)
+
+    local BOSS_ROWS = 10
+    f.rows = {}
+    for i = 1, BOSS_ROWS do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(684, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
+      row:EnableMouse(true)
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.dungeon = AddText(row, "", 4, 4, 160, 20, FS_SMALL)
+      row.boss = AddText(row, "", 170, 4, 200, 20, FS_BODY)
+      row.best = AddText(row, "", 376, 4, 96, 20, FS_BODY, "RIGHT")
+      row.last = AddText(row, "", 478, 4, 96, 20, FS_BODY, "RIGHT")
+      row.kills = AddText(row, "", 580, 4, 100, 20, FS_BODY, "RIGHT")
+      AttachTip(row, function()
+        local r = row.item
+        if not r then return nil end
+        local lines = {
+          string.format("%s%s|r · %s", C.gold, r.boss, r.dungeon),
+          string.format("最快纪录：%s%s|r", C.green, DS.Clock(r.best)),
+          string.format("最近击杀：%s（累计击杀 %d 次）", DS.Clock(r.last), r.kills),
+        }
+        if r.bestAt and r.bestAt > 0 then
+          lines[#lines + 1] = C.dim .. "破纪录时间：" .. date("%Y-%m-%d %H:%M", r.bestAt) .. "|r"
+        end
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无首领击杀纪录（在副本击杀任意首领后自动记录）", 18, 220, 684, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      f.page = math.max(1, f.page - 1)
+      f.Refresh()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    f.pageTxt = AddText(f, "1/1", 88, 412, 56, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      f.page = f.page + 1
+      f.Refresh()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 150, 12)
+    BindWheelPaging(f, function(step)
+      f.page = math.max(1, f.page + step)
+      f.Refresh()
+    end)
+
+    f.Refresh = function()
+      local list = DS.BossRecordsList and DS.BossRecordsList(f.query) or {}
+      if f.sortCol then
+        local sc, asc = f.sortCol, f.sortAsc
+        table.sort(list, function(a, b)
+          local va, vb
+          if sc == 1 then va, vb = a.dungeon, b.dungeon
+          elseif sc == 2 then va, vb = a.boss, b.boss
+          elseif sc == 3 then va, vb = a.best, b.best
+          elseif sc == 4 then va, vb = a.last, b.last
+          else va, vb = a.kills, b.kills end
+          if va == vb then return false end
+          if asc then return va < vb else return va > vb end
+        end)
+      end
+      for idx, hb in ipairs(f.sortHeaders) do
+        hb:UpdateArrow(f.sortCol == idx, f.sortAsc)
+      end
+      local pages = math.max(1, math.ceil(#list / BOSS_ROWS))
+      if f.page > pages then f.page = pages end
+      if f.page < 1 then f.page = 1 end
+      f.summary:SetText(string.format("已收录 %s%d|r 个首领最快纪录", C.gold, #list))
+      local startIdx = (f.page - 1) * BOSS_ROWS
+      for i = 1, BOSS_ROWS do
+        local row = f.rows[i]
+        local r = list[startIdx + i]
+        if r then
+          row.item = r
+          SetText(row.dungeon, C.grey .. r.dungeon .. "|r")
+          SetText(row.boss, r.boss)
+          row.best:SetText(C.gold .. DS.Clock(r.best) .. "|r")
+          row.last:SetText(C.white .. DS.Clock(r.last) .. "|r")
+          row.kills:SetText(C.grey .. tostring(r.kills) .. " 次|r")
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+      if f.prevBtn.SetEnabled then f.prevBtn:SetEnabled(f.page > 1) end
+      if f.nextBtn.SetEnabled then f.nextBtn:SetEnabled(f.page < pages) end
+      f.pageTxt:SetText(string.format("%d/%d", f.page, pages))
+    end
+    UI.bossFrame = f
+  end
+  CloseOtherSubModals("boss")
+  f.Refresh()
+  f:Show()
+  return f
+end
+
 -- 打开专业技能窗口时的轻量侧边小助手（自动附着展示当前最高利 Top 5 配方，关闭专业窗口自动隐藏）
 function UI.ShowTradeSkillHelper()
   local f = UI.tsHelperFrame
@@ -4480,6 +4797,143 @@ function UI.ShowTradeSkillHelper()
     end
     UI.tsHelperFrame = f
   end
+  f.Refresh()
+  f:Show()
+  return f
+end
+
+-- 首领最快纪录榜弹窗（展示各副本 Boss 最快击杀时长、上次时长与击杀次数）
+function UI.ShowBossRecords()
+  local f = UI.bossFrame
+  if not f then
+    f = ModalPanel("CHGoldStatsBossRecordsFrame", 720, 446, C.gold .. "CH 收支账本 · 首领最快纪录榜|r", "bossPos")
+    AttachModalNav(f, "boss")
+    f.query = ""
+    f.page = 1
+    f.sortCol = nil
+    f.sortAsc = false
+
+    f.searchBox = CreateSearchBox(f, 18, 48, 230, "搜索副本或首领名...", function(q)
+      if f.query ~= q then
+        f.query = q
+        f.page = 1
+        if f.Refresh then f.Refresh() end
+      end
+    end)
+    f.summary = AddText(f, "", 258, 50, 444, 18, FS_SMALL, "RIGHT")
+    Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
+
+    local function toggleSort(col)
+      if f.sortCol == col then
+        f.sortAsc = not f.sortAsc
+      else
+        f.sortCol = col
+        f.sortAsc = (col == 1 or col == 2 or col == 3)
+      end
+      f.page = 1
+      if f.Refresh then f.Refresh() end
+    end
+    f.sortHeaders = {
+      MakeSortHeader(f, "副本", 22, 82, 160, false, function() toggleSort(1) end),
+      MakeSortHeader(f, "首领", 188, 82, 200, false, function() toggleSort(2) end),
+      MakeSortHeader(f, "最快击杀", 394, 82, 96, true, function() toggleSort(3) end),
+      MakeSortHeader(f, "最近击杀", 496, 82, 96, true, function() toggleSort(4) end),
+      MakeSortHeader(f, "击杀数", 598, 82, 100, true, function() toggleSort(5) end),
+    }
+    Rule(f, 18, 103, 684, C.border[1], C.border[2], C.border[3], 0.30)
+
+    local BOSS_ROWS = 10
+    f.rows = {}
+    for i = 1, BOSS_ROWS do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(684, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
+      row:EnableMouse(true)
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.dungeon = AddText(row, "", 4, 4, 160, 20, FS_SMALL)
+      row.boss = AddText(row, "", 170, 4, 200, 20, FS_BODY)
+      row.best = AddText(row, "", 376, 4, 96, 20, FS_BODY, "RIGHT")
+      row.last = AddText(row, "", 478, 4, 96, 20, FS_BODY, "RIGHT")
+      row.kills = AddText(row, "", 580, 4, 100, 20, FS_BODY, "RIGHT")
+      AttachTip(row, function()
+        local r = row.item
+        if not r then return nil end
+        local lines = {
+          string.format("%s%s|r · %s", C.gold, r.boss, r.dungeon),
+          string.format("最快纪录：%s%s|r", C.green, DS.Clock(r.best)),
+          string.format("最近击杀：%s（累计击杀 %d 次）", DS.Clock(r.last), r.kills),
+        }
+        if r.bestAt and r.bestAt > 0 then
+          lines[#lines + 1] = C.dim .. "破纪录时间：" .. date("%Y-%m-%d %H:%M", r.bestAt) .. "|r"
+        end
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无首领击杀纪录（在副本击杀任意首领后自动记录）", 18, 220, 684, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      f.page = math.max(1, f.page - 1)
+      f.Refresh()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    f.pageTxt = AddText(f, "1/1", 88, 412, 56, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      f.page = f.page + 1
+      f.Refresh()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 150, 12)
+    BindWheelPaging(f, function(step)
+      f.page = math.max(1, f.page + step)
+      f.Refresh()
+    end)
+
+    f.Refresh = function()
+      local list = DS.BossRecordsList and DS.BossRecordsList(f.query) or {}
+      if f.sortCol then
+        local sc, asc = f.sortCol, f.sortAsc
+        table.sort(list, function(a, b)
+          local va, vb
+          if sc == 1 then va, vb = a.dungeon, b.dungeon
+          elseif sc == 2 then va, vb = a.boss, b.boss
+          elseif sc == 3 then va, vb = a.best, b.best
+          elseif sc == 4 then va, vb = a.last, b.last
+          else va, vb = a.kills, b.kills end
+          if va == vb then return false end
+          if asc then return va < vb else return va > vb end
+        end)
+      end
+      for idx, hb in ipairs(f.sortHeaders) do
+        hb:UpdateArrow(f.sortCol == idx, f.sortAsc)
+      end
+      local pages = math.max(1, math.ceil(#list / BOSS_ROWS))
+      if f.page > pages then f.page = pages end
+      if f.page < 1 then f.page = 1 end
+      f.summary:SetText(string.format("已收录 %s%d|r 个首领最快纪录", C.gold, #list))
+      local startIdx = (f.page - 1) * BOSS_ROWS
+      for i = 1, BOSS_ROWS do
+        local row = f.rows[i]
+        local r = list[startIdx + i]
+        if r then
+          row.item = r
+          SetText(row.dungeon, C.grey .. r.dungeon .. "|r")
+          SetText(row.boss, r.boss)
+          row.best:SetText(C.gold .. DS.Clock(r.best) .. "|r")
+          row.last:SetText(C.white .. DS.Clock(r.last) .. "|r")
+          row.kills:SetText(C.grey .. tostring(r.kills) .. " 次|r")
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+      if f.prevBtn.SetEnabled then f.prevBtn:SetEnabled(f.page > 1) end
+      if f.nextBtn.SetEnabled then f.nextBtn:SetEnabled(f.page < pages) end
+      f.pageTxt:SetText(string.format("%d/%d", f.page, pages))
+    end
+    UI.bossFrame = f
+  end
+  CloseOtherSubModals("boss")
   f.Refresh()
   f:Show()
   return f
