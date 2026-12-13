@@ -4534,7 +4534,9 @@ function UI.ShowAuctionHelper()
         string.format("当前角色总资产估价：%s%s|r", C.gold, DS.Money(totalVal)),
         C.dim .. (st.active and "正在扫描中，点击可停止" or "点击开始扫描，扫完自动刷新总价值") .. "|r",
       }
-      ShowLines(self, lines, "ANCHOR_BOTTOMLEFT")
+      self.tip = lines
+      self.tipAnchor = "ANCHOR_BOTTOMLEFT"
+      ShowTip(self)
     end)
     btn:SetScript("OnLeave", HideTip)
     UI.ahHelperBtn = btn
