@@ -245,7 +245,72 @@ function DS.Clock(secs)
   return string.format("%d:%02d", m, s)
 end
 
--- 按大概的宽度截断：一个汉字算一个字宽，字母数字算半个多。放不下时在省略号处截断
+-- 原生金银铜币图标格式（UI 专用，大幅减少“金/银/铜”文字视觉干扰）
+function DS.MoneyIcon(copper, signed, iconSize)
+  copper = math.floor((tonumber(copper) or 0) + 0.5)
+  local sz = tonumber(iconSize) or 11
+  local sign = copper < 0 and "-" or ((signed and copper > 0) and "+" or "")
+  copper = math.abs(copper)
+  local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+  local ig = string.format("|TInterface\\MoneyFrame\\UI-GoldIcon:%d:%d:0:0|t", sz, sz)
+  local is = string.format("|TInterface\\MoneyFrame\\UI-SilverIcon:%d:%d:0:0|t", sz, sz)
+  local ic = string.format("|TInterface\\MoneyFrame\\UI-CopperIcon:%d:%d:0:0|t", sz, sz)
+  if g > 0 then
+    if s == 0 and c == 0 then
+      return string.format("%s%d%s", sign, g, ig)
+    elseif c == 0 then
+      return string.format("%s%d%s %d%s", sign, g, ig, s, is)
+    end
+    return string.format("%s%d%s %d%s %d%s", sign, g, ig, s, is, c, ic)
+  elseif s > 0 then
+    if c == 0 then
+      return string.format("%s%d%s", sign, s, is)
+    end
+    return string.format("%s%d%s %d%s", sign, s, is, c, ic)
+  end
+  return string.format("%s%d%s", sign, c, ic)
+end
+
+-- 获取魔兽原生裁剪后的物品图标内联标签（安全兼容零售/无限/离线环境）
+function DS.ItemIconTag(itemOrID, size)
+  if not itemOrID then return "" end
+  local sz = tonumber(size) or 15
+  local tex
+  if type(C_Item) == "table" and type(C_Item.GetItemIconByID) == "function" then
+    local ok, res = pcall(C_Item.GetItemIconByID, itemOrID)
+    if ok and res then tex = res end
+  end
+  if not tex and type(GetItemIcon) == "function" then
+    local ok, res = pcall(GetItemIcon, itemOrID)
+    if ok and res then tex = res end
+  end
+  if not tex then return "" end
+  return string.format("|T%s:%d:%d:0:0:64:64:5:59:5:59|t ", tostring(tex), sz, sz)
+end
+
+-- 获取物品品质对应的边框 RGB 颜色（用于资产监控物品图标品质框）
+function DS.ItemQualityColor(itemOrID)
+  local q
+  if itemOrID then
+    if type(C_Item) == "table" and type(C_Item.GetItemQualityByID) == "function" then
+      local ok, res = pcall(C_Item.GetItemQualityByID, itemOrID)
+      if ok and type(res) == "number" then q = res end
+    end
+    if not q and type(GetItemInfo) == "function" then
+      local ok, _, _, qual = pcall(GetItemInfo, itemOrID)
+      if ok and type(qual) == "number" then q = qual end
+    end
+  end
+  if q == 4 then return 0.64, 0.21, 0.93
+  elseif q == 3 then return 0.00, 0.44, 0.87
+  elseif q == 2 then return 0.12, 0.88, 0.12
+  elseif q == 5 then return 1.00, 0.50, 0.00
+  elseif q == 0 then return 0.55, 0.55, 0.55
+  end
+  return 0.65, 0.68, 0.75
+end
+
+-- 按大概的宽度截断：一个汉字算一个字宽，字母数字算半个多。安全保留颜色码、内联图标(|T...|t)与超链接
 function DS.Cut(text, maxChars)
   text = tostring(text or "")
   local out, used, i, n = {}, 0, 1, #text
@@ -256,6 +321,32 @@ function DS.Cut(text, maxChars)
       i = i + 10
     elseif c == 0x7C and text:sub(i + 1, i + 1) == "r" then
       out[#out + 1] = "|r"
+      i = i + 2
+    elseif c == 0x7C and text:sub(i + 1, i + 1) == "T" then
+      local te = text:find("|t", i + 2, true)
+      if te then
+        if used + 1 > maxChars then
+          out[#out + 1] = "…|r"
+          break
+        end
+        out[#out + 1] = text:sub(i, te + 1)
+        used = used + 1
+        i = te + 2
+      else
+        out[#out + 1] = text:sub(i, i)
+        i = i + 1
+      end
+    elseif c == 0x7C and text:sub(i + 1, i + 1) == "H" then
+      local he = text:find("|h", i + 2, true)
+      if he then
+        out[#out + 1] = text:sub(i, he + 1)
+        i = he + 2
+      else
+        out[#out + 1] = text:sub(i, i)
+        i = i + 1
+      end
+    elseif c == 0x7C and text:sub(i + 1, i + 1) == "h" then
+      out[#out + 1] = "|h"
       i = i + 2
     else
       local len = c >= 0xF0 and 4 or (c >= 0xE0 and 3 or (c >= 0x80 and 2 or 1))
@@ -349,6 +440,12 @@ function DS.OnLoaded()
   DS.db.craftCosts = DS.db.craftCosts or {}
   DS.db.ahPrices = DS.db.ahPrices or {}
   DS.db.bossRecords = DS.db.bossRecords or {}
+  -- 清理历史低于 10 秒的无效首领纪录（如脱战/闪现误判）
+  for bk, bv in pairs(DS.db.bossRecords) do
+    if type(bv) ~= "table" or not tonumber(bv.best) or tonumber(bv.best) < 10 then
+      DS.db.bossRecords[bk] = nil
+    end
+  end
   DS.ready = true
   DS.data = DS.Data()
 end
@@ -388,6 +485,7 @@ function DS.Data()
   d.expenses = d.expenses or {} -- 花费明细：{ at, amount, kind, detail, zone }，旧的在前
   d.trades = d.trades or {} -- 玩家交易记录：{ at, target, giveMoney, takeMoney, giveItems, takeItems, zone }，旧的在前
   d.raidLoot = d.raidLoot or {} -- 团本掉落/G团获取记录：{ id, link, name, quality, qty, at, raid, paid, priceFrom, partner, note }
+  d.bossKillLog = d.bossKillLog or {} -- Boss 击杀与掉落记录：{ at, dungeon, boss, secs, isRecord, best, drops = { { id, link, name, qty, quality }, ... } }
   d.soldByDay = d.soldByDay or {} -- 按天已卖出/核销物品：[YYYY-MM-DD] = { [itemID] = qty }
   d.ignoredUnsold = d.ignoredUnsold or {} -- 手动忽略估价的物品：[itemID] = true
   d.bank = d.bank or { items = {}, updatedAt = nil } -- 银行库存快照：{ items = { [itemID] = count }, updatedAt = ts }
@@ -678,6 +776,7 @@ function DS.GlobalLockStatus(now)
               activeSlots[#activeSlots + 1] = {
                 slotRow = true,
                 group = group,
+                charKey = charKey,
                 name = (type(e.name) == "string" and e.name ~= "") and e.name or group,
                 char = shortChar,
                 at = e.at,
@@ -1054,14 +1153,15 @@ function DS.MergeCurrentToPrevEntry()
   return true
 end
 
--- 手动纠偏 3：直接在主窗口将同副本被拆开的两条槽位合并为一条（支持本内和已出本状态）
-function DS.MergeSlotWithPrev(group, entryAt)
-  if not group or not DS.data or type(DS.data.entries) ~= "table" then
+-- 手动纠偏 3：直接在主窗口将同副本被拆开的两条槽位合并为一条（支持点击任意一条、支持本内/已出本/跨角色）
+function DS.MergeSlotWithPrev(group, entryAt, charKey)
+  local charData = (charKey and DS.db and DS.db.chars and DS.db.chars[charKey]) or DS.data
+  if not group or not charData or type(charData.entries) ~= "table" then
     return false
   end
-  local list = DS.data.entries[group]
+  local list = charData.entries[group]
   if type(list) ~= "table" or #list < 2 then
-    DS.Print("没有可合并的上一条同副本进度。")
+    DS.Print("没有可合并的同副本重复进度。")
     return false
   end
   local idx = #list
@@ -1073,27 +1173,74 @@ function DS.MergeSlotWithPrev(group, entryAt)
       end
     end
   end
-  if idx <= 1 then
-    idx = #list
-  end
-  local removed = table.remove(list, idx)
-  local prev = list[idx - 1] or list[#list]
-  if prev and removed then
-    if removed.inside then
-      prev.inside = true
-      prev.leftAt = nil
-      prev.leftWorldAt = nil
-    elseif removed.leftAt then
-      prev.inside = false
-      prev.leftAt = math.max(prev.leftAt or 0, removed.leftAt)
+  -- 若点击的是较早那条（idx == 1），则与紧邻的下一条（idx + 1）合并
+  local targetIdx = idx > 1 and (idx - 1) or 2
+  local removeIdx = idx > 1 and idx or 2
+  local keepIdx = idx > 1 and (idx - 1) or 1
+  local removed = table.remove(list, removeIdx)
+  local kept = list[keepIdx]
+  if kept and removed then
+    kept.at = math.min(kept.at or removed.at, removed.at or kept.at)
+    if kept.inside or removed.inside then
+      kept.inside = true
+      kept.leftAt = nil
+      kept.leftWorldAt = nil
+    else
+      local l1 = kept.leftAt or kept.leftWorldAt or 0
+      local l2 = removed.leftAt or removed.leftWorldAt or 0
+      local maxL = math.max(l1, l2)
+      if maxL > 0 then
+        kept.leftAt = maxL
+      end
+      kept.inside = false
     end
-    local run = DS.data.current
+    local run = charData.current
     if run and DS.Group(run.name) == group and (run.entryAt == removed.at or removed.inside) then
-      run.entryAt = prev.at
+      run.entryAt = kept.at
       run.entries = math.max(1, (run.entries or 1) - 1)
     end
   end
   DS.Print(string.format("已将 %s 的两条重复进度合并为 1 条，不重复计入爆本。", group))
+  DS.Refresh()
+  return true
+end
+
+-- 手动纠偏 4：直接删除一条误记的爆本进度记录
+function DS.DeleteLockSlot(group, entryAt, charKey)
+  local charData = (charKey and DS.db and DS.db.chars and DS.db.chars[charKey]) or DS.data
+  if not group or not charData or type(charData.entries) ~= "table" then
+    return false
+  end
+  local list = charData.entries[group]
+  if type(list) ~= "table" or #list == 0 then
+    return false
+  end
+  local idx = nil
+  if entryAt then
+    for i = #list, 1, -1 do
+      if list[i].at == entryAt then
+        idx = i
+        break
+      end
+    end
+  end
+  if not idx then
+    idx = #list
+  end
+  local removed = table.remove(list, idx)
+  if #list == 0 then
+    charData.entries[group] = nil
+  end
+  local run = charData.current
+  if run and removed and DS.Group(run.name) == group then
+    if run.entryAt == removed.at then
+      local last = list[#list]
+      run.entryAt = last and last.at or nil
+    end
+    run.entries = math.max(0, (run.entries or 1) - 1)
+  end
+  local tStr = removed and removed.at and date("%H:%M", removed.at) or ""
+  DS.Print(string.format("已删除 %s%s 的一条爆本进度。", group, tStr ~= "" and ("（" .. tStr .. "）") or ""))
   DS.Refresh()
   return true
 end
@@ -1785,6 +1932,13 @@ end
 
 -- 当前金币变动属于哪一类：卖店、修理/商人消费、邮箱/拍卖行、交易、直接拾取
 local function MoneyCategory(delta)
+  local nowT = time()
+  if delta < 0 and DS.lastSpendHint and DS.lastSpendHint.kind == "trade" and (nowT - (DS.lastSpendHint.at or 0)) <= 5 then
+    return "trade"
+  end
+  if delta > 0 and DS.lastIncomeHint and DS.lastIncomeHint.kind == "trade" and (nowT - (DS.lastIncomeHint.at or 0)) <= 5 then
+    return "trade"
+  end
   if FrameShown("MerchantFrame") then
     return delta > 0 and "vendor" or "repair"
   end
@@ -1793,6 +1947,14 @@ local function MoneyCategory(delta)
   end
   if FrameShown("TradeFrame") then
     return "trade"
+  end
+  -- TradeFrame 在 TRADE_CLOSED 瞬间可能已先关闭，再用刚缓存的 pendingTrade 净金币差额兜底匹配
+  local pt = DS.pendingTrade
+  if pt and (nowT - (pt.at or 0)) <= 10 then
+    local expectedDelta = (pt.takeMoney or 0) - (pt.giveMoney or 0)
+    if expectedDelta ~= 0 and expectedDelta == delta then
+      return "trade"
+    end
   end
   return "loot"
 end
@@ -2985,20 +3147,35 @@ function DS.ScanCraftCosts()
   return scanned
 end
 
-function DS.UpdateTradeSnapshot()
+function DS.UpdateTradeSnapshot(isNewTrade)
+  if isNewTrade then
+    DS.pendingTrade = nil
+  end
   local target = type(UnitName) == "function" and UnitName("NPC") or nil
   local gm = (type(GetPlayerTradeMoney) == "function" and DS.Usable(GetPlayerTradeMoney()) and tonumber(GetPlayerTradeMoney())) or 0
   local tm = (type(GetTargetTradeMoney) == "function" and DS.Usable(GetTargetTradeMoney()) and tonumber(GetTargetTradeMoney())) or 0
   local function ScanTradeItems(infoFn, linkFn)
     local items = {}
-    if type(infoFn) ~= "function" then
+    if type(infoFn) ~= "function" and type(linkFn) ~= "function" then
       return items
     end
     for slot = 1, 6 do
-      local ok, name, _, qty = pcall(infoFn, slot)
-      if ok and Text(name) and name ~= "" then
-        local link = type(linkFn) == "function" and linkFn(slot) or nil
-        local label = (Text(link) and link ~= "") and link or name
+      local name, qty
+      if type(infoFn) == "function" then
+        local ok, n, _, q = pcall(infoFn, slot)
+        if ok then
+          name, qty = n, q
+        end
+      end
+      local link
+      if type(linkFn) == "function" then
+        local okL, l = pcall(linkFn, slot)
+        if okL and Text(l) and l ~= "" then
+          link = l
+        end
+      end
+      local label = link or ((Text(name) and name ~= "") and name or nil)
+      if label then
         local q = (DS.Usable(qty) and tonumber(qty)) or 1
         items[#items + 1] = label .. (q > 1 and ("×" .. q) or "")
       end
@@ -3007,10 +3184,20 @@ function DS.UpdateTradeSnapshot()
   end
   local gi = ScanTradeItems(GetTradePlayerItemInfo, GetTradePlayerItemLink)
   local ti = ScanTradeItems(GetTradeTargetItemInfo, GetTradeTargetItemLink)
-  if (Text(target) and target ~= "") or gm > 0 or tm > 0 or #gi > 0 or #ti > 0 then
+  local hasContent = (gm > 0 or tm > 0 or #gi > 0 or #ti > 0)
+  local prev = DS.pendingTrade
+  -- 防止交易窗口关闭瞬间（物品格已清空但 UnitName("NPC") 尚未清空）把已采集到的装备洗白
+  if not isNewTrade and not hasContent and prev and (prev.giveMoney > 0 or prev.takeMoney > 0 or #(prev.giveItems or {}) > 0 or #(prev.takeItems or {}) > 0) then
+    if Text(target) and target ~= "" and (not prev.target or prev.target == "未知玩家") then
+      prev.target = target
+    end
+    prev.at = time()
+    return
+  end
+  if (Text(target) and target ~= "") or hasContent then
     DS.pendingTrade = {
       at = time(),
-      target = (Text(target) and target ~= "") and target or "未知玩家",
+      target = (Text(target) and target ~= "") and target or (prev and prev.target) or "未知玩家",
       giveMoney = gm,
       takeMoney = tm,
       giveItems = gi,
@@ -3268,7 +3455,7 @@ function DS.CommitPendingTrade(nowTime)
     return nil
   end
   nowTime = nowTime or time()
-  if nowTime - (tr.at or nowTime) > 30 then
+  if nowTime - (tr.at or nowTime) > 180 then
     DS.pendingTrade = nil
     return nil
   end
@@ -4872,6 +5059,23 @@ function DS.OnLoot(msg)
       end
     end
     if not mine then
+      -- 团本内非本人拾取（队长分配/队伍分配/G团拾取等）：在 Boss 击杀掉落窗口内依然记录到该 Boss 掉落列表
+      if inDungeon and run.type == "raid" and DS.AttachBossDrop then
+        local otherID = tonumber(msg:match("|Hitem:(%-?%d+)"))
+        if otherID then
+          local otherQty = 1
+          local oTail = msg:match(".*|h|r()")
+          if oTail then
+            otherQty = tonumber(msg:sub(oTail):match("[xX×](%d+)")) or 1
+          end
+          local otherLink = msg:match("(|c%x+|Hitem:.-|h%[.-%]|h|r)") or msg:match("(|Hitem:.-|h%[.-%]|h)")
+          local looter = msg:match("^([^：:%s]+)获得了") or msg:match("^([^：:%s]+)赢得了") or msg:match("^([^%s]+)%s+receives") or msg:match("^([^%s]+)%s+won")
+          if looter then
+            looter = looter:match("^([^%-]+)") or looter
+          end
+          DS.AttachBossDrop(run, otherID, otherQty, otherLink, nowTime, looter, true)
+        end
+      end
       return
     end
   end
@@ -4891,9 +5095,15 @@ function DS.OnLoot(msg)
   end
   if inDungeon then
     run.items[itemID] = (run.items[itemID] or 0) + qty
-    if run.type == "raid" and not ConsumeRecentTradeLoot(itemID, nowTime) then
+    local isTradeLoot = ConsumeRecentTradeLoot(itemID, nowTime)
+    if not isTradeLoot then
       local link = msg:match("(|c%x+|Hitem:.-|h%[.-%]|h|r)") or msg:match("(|Hitem:.-|h%[.-%]|h)")
-      DS.RecordRaidLoot(itemID, qty, link, nowTime, run.name)
+      if run.type == "raid" then
+        DS.RecordRaidLoot(itemID, qty, link, nowTime, run.name)
+      end
+      if DS.AttachBossDrop then
+        DS.AttachBossDrop(run, itemID, qty, link, nowTime)
+      end
     end
   elseif canFarm then
     local farm = DS.TouchFarm(time())
@@ -7104,7 +7314,35 @@ local function BossHealthState(unit)
   return nil
 end
 
--- 记录见过的最低血量比例（%），用于综合区分“真打死”还是“高血量时因机制消失”
+DS.MIN_BOSS_FIGHT_SECS = 10
+DS.BOSS_KILL_MAX_HP_PCT = 20
+DS.BOSS_DROP_WINDOW_SECS = 180
+DS.BOSS_WIPE_GUARD_SECS = 6
+DS.MAX_BOSS_KILLS = 500
+
+-- 已知团本名称关键词（用于兼容历史旧数据归类“团本/五人本”）
+DS.RAID_NAME_PATTERNS = {
+  "熔火之心", "黑翼之巢", "奥妮克希亚", "祖尔格拉布", "安其拉", "纳克萨玛斯",
+  "卡拉赞", "格鲁尔", "玛瑟里顿", "毒蛇神殿", "风暴要塞", "海加尔", "黑暗神殿", "太阳之井", "祖阿曼",
+  "黑曜石", "永恒之眼", "奥杜尔", "十字军", "冰冠堡垒", "红玉圣殿", "阿尔卡冯",
+  "Molten Core", "Blackwing Lair", "Onyxia", "Zul'Gurub", "Ahn'Qiraj", "Naxxramas",
+  "Karazhan", "Gruul", "Magtheridon", "Serpentshrine", "Tempest Keep", "Hyjal", "Black Temple", "Sunwell",
+  "Ulduar", "Icecrown", "Obsidian", "Eye of Eternity",
+}
+
+function DS.IsRaidDungeonName(name)
+  if not Text(name) or name == "" then
+    return false
+  end
+  for _, pat in ipairs(DS.RAID_NAME_PATTERNS) do
+    if name:find(pat, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+-- 记录存活期间见过的最低血量比例（%）：仅在 hp > 0 时采样，避免死亡/脱战瞬间 0 血覆盖真实最低血量
 local function SampleBossHealth(run, unit, key)
   if type(UnitHealth) ~= "function" or type(UnitHealthMax) ~= "function" then
     return nil
@@ -7113,7 +7351,7 @@ local function SampleBossHealth(run, unit, key)
   local okM, hpMax = pcall(UnitHealthMax, unit)
   if okH and okM and DS.Usable(hp) and DS.Usable(hpMax) then
     local nHp, nMax = tonumber(hp), tonumber(hpMax)
-    if nHp and nMax and nMax > 0 then
+    if nHp and nMax and nMax > 0 and nHp > 0 then
       local pct = math.max(0, math.min(100, nHp * 100 / nMax))
       run.bossHpSeen[key] = true
       run.bossMinPct[key] = math.min(run.bossMinPct[key] or 100, pct)
@@ -7121,6 +7359,14 @@ local function SampleBossHealth(run, unit, key)
     end
   end
   return nil
+end
+
+-- 只有亲眼见到 Boss 存活血量确实降到阈值（<=20%）以下，才认定为真实击杀（防止高血量脱战/闪现/重置误判）
+local function IsBossHpLowEnough(run, key)
+  if not run or not run.bossHpSeen or not run.bossHpSeen[key] then
+    return false
+  end
+  return (run.bossMinPct and run.bossMinPct[key] or 100) <= (DS.BOSS_KILL_MAX_HP_PCT or 20)
 end
 
 local function UnitInCombatSafe(unit)
@@ -7211,10 +7457,19 @@ local KNOWN_BOSS_NAMES = {
   ["传令官基尔图诺斯"] = true, ["詹迪斯·巴罗夫"] = true, ["血骨傀儡"] = true, ["马杜克·布莱克波尔"] = true, ["维克图斯"] = true, ["莱斯·霜语"] = true, ["讲师玛丽希亚"] = true,
   ["瑟尔林·卡斯迪诺夫教授"] = true, ["博学者普克尔特"] = true, ["拉文尼亚"] = true, ["阿雷克斯·巴罗夫领主"] = true, ["黑暗院长加丁"] = true,
   ["弗雷斯特恩"] = true, ["不可宽恕者"] = true, ["悲惨的提米"] = true, ["炮手威利"] = true, ["档案管理员加尔福特"] = true, ["巴纳扎尔"] = true, ["安娜丝塔丽男爵夫人"] = true, ["奈鲁布恩坎"] = true, ["苍白的玛勒基"] = true, ["治安官巴瑟拉斯"] = true, ["吞咽者拉姆斯登"] = true, ["瑞文戴尔男爵"] = true,
+  -- 经典团本：熔火之心 / 奥妮克希亚 / 黑翼之巢 / 祖尔格拉布 / 安其拉废墟 / 安其拉神殿 / 纳克萨玛斯
+  ["鲁西弗隆"] = true, ["玛格曼达"] = true, ["基赫纳斯"] = true, ["加尔"] = true, ["迦顿男爵"] = true, ["沙斯拉尔"] = true, ["萨弗隆先驱者"] = true, ["焚化者古雷曼格"] = true, ["管理者埃克索图斯"] = true, ["拉格纳罗斯"] = true,
+  ["奥妮克希亚"] = true,
+  ["狂野的拉佐格尔"] = true, ["堕落的瓦拉斯塔兹"] = true, ["勒什雷尔"] = true, ["费尔默"] = true, ["埃博诺克"] = true, ["弗莱格尔"] = true, ["克洛玛古斯"] = true, ["奈法利安"] = true,
+  ["高阶祭司耶克里克"] = true, ["高阶祭司温诺希斯"] = true, ["高阶祭司玛尔里"] = true, ["血领主曼多基尔"] = true, ["加兹兰卡"] = true, ["高阶祭司塞卡尔"] = true, ["高阶祭司娅尔罗"] = true, ["妖术师金度"] = true, ["哈卡"] = true,
+  ["库林纳克斯"] = true, ["拉贾克斯将军"] = true, ["莫阿姆"] = true, ["吞咽者布鲁"] = true, ["狩猎者阿亚米斯"] = true, ["无疤者奥斯里安"] = true,
+  ["预言者斯克拉姆"] = true, ["沙尔图拉"] = true, ["顽强的范克瑞斯"] = true, ["维希度斯"] = true, ["哈霍兰公主"] = true, ["奥罗"] = true, ["克苏恩"] = true,
+  ["阿努布雷坎"] = true, ["黑女巫法琳娜"] = true, ["迈克斯纳"] = true, ["瘟疫使者诺斯"] = true, ["肮脏的希尔盖"] = true, ["洛欧塞布"] = true,
+  ["教官拉苏维奥斯"] = true, ["收割者戈提克"] = true, ["帕奇维克"] = true, ["格罗布鲁斯"] = true, ["格拉斯"] = true, ["塔迪乌斯"] = true, ["萨菲隆"] = true, ["克尔苏加德"] = true,
 }
 
 local function RecordBossKillTime(run, name, fight, now)
-  if not Text(name) or name == "" or name == "首领" or not fight or fight < 0 then
+  if not Text(name) or name == "" or name == "首领" or not fight or fight < (DS.MIN_BOSS_FIGHT_SECS or 10) then
     return false, nil, false
   end
   DS.db = DS.db or {}
@@ -7269,7 +7524,261 @@ end
 
 -- 记一次首领击杀。按名字认首领。不知道名字的那条（只有单位标签）在 bossNames 里先记成“首领”，
 -- 等知道名字的那条来了再补上
+function DS.AttachBossDrop(run, itemID, qty, link, nowTime, looter, isRaidOther, fromCorpseOrRoll)
+  if not run or not itemID or not qty or qty <= 0 then
+    return
+  end
+  local entry = run.lastBossKillEntry
+  local killAt = run.lastBossKillAt
+  if not entry or not killAt or (nowTime - killAt) > (DS.BOSS_DROP_WINDOW_SECS or 180) then
+    return
+  end
+  local name, itemLink, quality
+  if C_Item and type(C_Item.GetItemInfo) == "function" then
+    local ok, n, l, q = pcall(C_Item.GetItemInfo, link or itemID)
+    if ok then name, itemLink, quality = n, l, q end
+  elseif type(GetItemInfo) == "function" then
+    local ok, n, l, q = pcall(GetItemInfo, link or itemID)
+    if ok then name, itemLink, quality = n, l, q end
+  end
+  -- 过滤纯灰色垃圾（quality == 0）；团本非本人拾取或摸尸预览过滤白装杂物（仅记绿/蓝/紫/橙及以上）
+  if quality == 0 then
+    return
+  end
+  if (isRaidOther or (fromCorpseOrRoll and run.type == "raid")) and quality ~= nil and quality < 2 then
+    return
+  end
+  entry.drops = entry.drops or {}
+  for _, d in ipairs(entry.drops) do
+    if d.id == itemID then
+      -- 如果该物品之前已通过摸尸体/Roll点预记录且尚未归属拾取者，实际分配到人时补全拾取者而不重复翻倍数量
+      if not fromCorpseOrRoll and d.pendingAssign then
+        d.pendingAssign = nil
+        if looter and looter ~= "" then d.looter = looter end
+        if not d.link and (link or itemLink) then d.link = link or itemLink end
+        if not d.quality and quality then d.quality = quality end
+        DS.Refresh()
+        return
+      end
+      -- 如果再次摸同一个尸体/Roll点，不重复累加
+      if fromCorpseOrRoll and d.pendingAssign then
+        return
+      end
+      d.qty = (d.qty or 1) + qty
+      if looter and looter ~= "" and not d.looter then d.looter = looter end
+      if not d.link and (link or itemLink) then d.link = link or itemLink end
+      DS.Refresh()
+      return
+    end
+  end
+  entry.drops[#entry.drops + 1] = {
+    id = itemID,
+    link = link or itemLink,
+    name = name or (DS.ItemName and DS.ItemName(itemID)) or ("物品#" .. tostring(itemID)),
+    qty = qty,
+    quality = quality,
+    looter = (looter and looter ~= "") and looter or nil,
+    pendingAssign = fromCorpseOrRoll and true or nil,
+  }
+  DS.Refresh()
+end
+
+-- 摸尸体/打开拾取窗时记录 Boss 掉落（即使本人未获得拾取权或未分到装备也能完整记录）
+function DS.OnLootOpened()
+  local run = DS.data and DS.data.current
+  if not run or not run.inside or not run.lastBossKillEntry or not run.lastBossKillAt then
+    return
+  end
+  local nowTime = time()
+  if (nowTime - run.lastBossKillAt) > (DS.BOSS_DROP_WINDOW_SECS or 180) then
+    return
+  end
+  if type(GetNumLootItems) ~= "function" then
+    return
+  end
+  local okN, numSlots = pcall(GetNumLootItems)
+  if not okN or not tonumber(numSlots) or numSlots <= 0 then
+    return
+  end
+  run.bossSeenLootSlots = run.bossSeenLootSlots or {}
+  local targetGuid = ""
+  if type(UnitGUID) == "function" then
+    local okG, g = pcall(UnitGUID, "target")
+    if okG and DS.Usable(g) and type(g) == "string" then
+      targetGuid = g
+    end
+  end
+  for slot = 1, numSlots do
+    local okL, link = pcall(GetLootSlotLink, slot)
+    if okL and Text(link) then
+      local itemID = tonumber(link:match("|Hitem:(%-?%d+)"))
+      if itemID then
+        local qty, quality = 1, nil
+        if type(GetLootSlotInfo) == "function" then
+          local okI, _, _, lQty, _, lQual = pcall(GetLootSlotInfo, slot)
+          if okI then
+            if tonumber(lQty) and tonumber(lQty) > 0 then qty = tonumber(lQty) end
+            if tonumber(lQual) then quality = tonumber(lQual) end
+          end
+        end
+        local srcGuid = targetGuid
+        if type(GetLootSourceInfo) == "function" then
+          local okS, sGuid = pcall(GetLootSourceInfo, slot)
+          if okS and DS.Usable(sGuid) and type(sGuid) == "string" and sGuid ~= "" then
+            srcGuid = sGuid
+          end
+        end
+        local dedupKey = tostring(run.lastBossKillAt) .. ":" .. srcGuid .. ":" .. tostring(itemID)
+        if not run.bossSeenLootSlots[dedupKey] then
+          run.bossSeenLootSlots[dedupKey] = true
+          if quality == nil or quality >= (run.type == "raid" and 2 or 1) then
+            DS.AttachBossDrop(run, itemID, qty, link, nowTime, nil, false, true)
+          end
+        end
+      end
+    end
+  end
+end
+
+-- 队伍/团队弹 Roll 点框时自动记录 Boss 掉落（无需本人赢取）
+function DS.OnStartLootRoll(rollID)
+  local run = DS.data and DS.data.current
+  if not run or not run.inside or not run.lastBossKillEntry or not run.lastBossKillAt then
+    return
+  end
+  local nowTime = time()
+  if (nowTime - run.lastBossKillAt) > (DS.BOSS_DROP_WINDOW_SECS or 180) then
+    return
+  end
+  if not DS.Usable(rollID) or type(GetLootRollItemLink) ~= "function" then
+    return
+  end
+  run.bossSeenRolls = run.bossSeenRolls or {}
+  if run.bossSeenRolls[rollID] then
+    return
+  end
+  local okL, link = pcall(GetLootRollItemLink, rollID)
+  if not okL or not Text(link) then
+    return
+  end
+  local itemID = tonumber(link:match("|Hitem:(%-?%d+)"))
+  if not itemID then
+    return
+  end
+  local qty, quality = 1, nil
+  if type(GetLootRollItemInfo) == "function" then
+    local okI, _, _, count, qual = pcall(GetLootRollItemInfo, rollID)
+    if okI then
+      if tonumber(count) and tonumber(count) > 0 then qty = tonumber(count) end
+      if tonumber(qual) then quality = tonumber(qual) end
+    end
+  end
+  run.bossSeenRolls[rollID] = true
+  if quality == nil or quality >= (run.type == "raid" and 2 or 1) then
+    DS.AttachBossDrop(run, itemID, qty, link, nowTime, nil, false, true)
+  end
+end
+
+function DS.BossKillList(allChars)
+  local list = {}
+  local seen = {}
+  local totalDrops = 0
+  local minSecs = DS.MIN_BOSS_FIGHT_SECS or 10
+  local function CollectChar(charData, charLabel)
+    if type(charData) ~= "table" then return end
+    for _, e in ipairs(charData.bossKillLog or {}) do
+      if type(e) == "table" and (tonumber(e.secs) or 0) >= minSecs then
+        local key = tostring(e.at or 0) .. "::" .. tostring(e.boss or "") .. "::" .. tostring(charLabel or "")
+        seen[key] = true
+        local dCount = type(e.drops) == "table" and #e.drops or 0
+        totalDrops = totalDrops + dCount
+        local iType = e.instanceType or (DS.IsRaidDungeonName(e.dungeon) and "raid" or "party")
+        list[#list + 1] = {
+          at = e.at or 0,
+          dungeon = e.dungeon or "副本",
+          boss = e.boss or "首领",
+          secs = e.secs or 0,
+          isRecord = e.isRecord == true,
+          best = e.best,
+          drops = e.drops or {},
+          instanceType = iType,
+          char = charLabel,
+          raw = e,
+        }
+      end
+    end
+    -- 兼容回溯历史副本记录中的有效 Boss 击杀（>=10秒）
+    for _, r in ipairs(charData.runs or {}) do
+      if type(r) == "table" and type(r.bossKills) == "table" then
+        local rType = r.type or (DS.IsRaidDungeonName(r.name) and "raid" or "party")
+        for _, bk in ipairs(r.bossKills) do
+          if type(bk) == "table" and (tonumber(bk.secs) or 0) >= minSecs then
+            local key = tostring(bk.at or 0) .. "::" .. tostring(bk.name or "") .. "::" .. tostring(charLabel or "")
+            if not seen[key] then
+              seen[key] = true
+              list[#list + 1] = {
+                at = bk.at or r.at or 0,
+                dungeon = r.name or "副本",
+                boss = bk.name or "首领",
+                secs = bk.secs or 0,
+                isRecord = bk.isRecord == true,
+                best = nil,
+                drops = bk.drops or {},
+                instanceType = rType,
+                char = charLabel,
+                raw = bk,
+                parentRun = r,
+              }
+            end
+          end
+        end
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for k, cd in pairs(DS.db.chars) do
+      local shortName = k:match("^([^%-]+)") or k
+      shortName = shortName:gsub("%s+$", "")
+      CollectChar(cd, shortName)
+    end
+  elseif DS.data then
+    CollectChar(DS.data, nil)
+  end
+  table.sort(list, function(a, b) return (a.at or 0) > (b.at or 0) end)
+  return list, #list, totalDrops
+end
+
+function DS.DeleteBossKill(entry)
+  if not entry then return false end
+  local raw = entry.raw or entry
+  local list = DS.data and DS.data.bossKillLog
+  if type(list) == "table" then
+    for i = #list, 1, -1 do
+      if list[i] == raw then
+        table.remove(list, i)
+        DS.Refresh()
+        return true
+      end
+    end
+  end
+  if entry.parentRun and type(entry.parentRun.bossKills) == "table" then
+    local bks = entry.parentRun.bossKills
+    for i = #bks, 1, -1 do
+      if bks[i] == raw then
+        table.remove(bks, i)
+        DS.Refresh()
+        return true
+      end
+    end
+  end
+  return false
+end
+
 local function NoteBossKill(run, name, fight)
+  -- 低于 10 秒的击杀一律视为无效（常见于脱战、隐身、重置），绝不记录、不播报、不刷新纪录
+  if not fight or fight < (DS.MIN_BOSS_FIGHT_SECS or 10) then
+    return
+  end
   local named = Text(name) and name ~= ""
   if named and run.bossDone[name] then
     return
@@ -7289,6 +7798,12 @@ local function NoteBossKill(run, name, fight)
           lastKill.name = name
           local isRec, oldBest, isFirst = RecordBossKillTime(run, name, useFight, now)
           lastKill.isRecord = isRec
+          if run.lastBossKillEntry and run.lastBossKillEntry.boss == "首领" then
+            run.lastBossKillEntry.boss = name
+            run.lastBossKillEntry.isRecord = isRec
+            local br = DS.GetBossRecord(run.name, name)
+            run.lastBossKillEntry.best = br and br.best or useFight
+          end
           AnnounceBossRecord(name, useFight, isRec, oldBest, isFirst)
         end
       end
@@ -7310,13 +7825,36 @@ local function NoteBossKill(run, name, fight)
   if named and fight then
     isRec, oldBest, isFirst = RecordBossKillTime(run, name, fight, now)
   end
+  local recObj = named and DS.GetBossRecord(run.name, name) or nil
+  local bestSecs = (recObj and tonumber(recObj.best)) or fight
+  local drops = {}
   run.bossKills = run.bossKills or {}
   run.bossKills[#run.bossKills + 1] = {
     name = dispName,
     secs = fight,
     at = now,
     isRecord = isRec,
+    drops = drops,
   }
+  if DS.data then
+    DS.data.bossKillLog = DS.data.bossKillLog or {}
+    local logEntry = {
+      at = now,
+      dungeon = run.name or "副本",
+      boss = dispName,
+      secs = fight,
+      isRecord = isRec,
+      best = bestSecs,
+      drops = drops,
+      instanceType = run.type or (DS.IsRaidDungeonName(run.name) and "raid" or "party"),
+    }
+    DS.data.bossKillLog[#DS.data.bossKillLog + 1] = logEntry
+    while #DS.data.bossKillLog > (DS.MAX_BOSS_KILLS or 500) do
+      table.remove(DS.data.bossKillLog, 1)
+    end
+    run.lastBossKillEntry = logEntry
+    run.lastBossKillAt = now
+  end
 
   DS.Print("击杀首领：" .. dispName .. (fight and string.format("（用了 %s）", DS.Clock(fight)) or ""))
   if named and fight then
@@ -7325,11 +7863,34 @@ local function NoteBossKill(run, name, fight)
   DS.Refresh()
 end
 
--- UNIT_DIED：一个单位死了。参数是单位标签、编号。编号在这个客户端里是 secret，用不着也不碰：
--- 只看单位标签是不是 boss1 到 boss5（是：首领单位死了），且避免把尚未死透的脱战误当击杀
+-- 判断是否刚刚灭团/重置（防止灭团脱战瞬间触发任何兜底误判）
+local function InWipeGuard(run)
+  return run and run.lastWipeAt and (time() - run.lastWipeAt) <= (DS.BOSS_WIPE_GUARD_SECS or 6)
+end
+
+-- 安全读取单位明确死亡状态（区分“真实死亡”与“消失/切阶段导致的 nil”）
+local function IsUnitExplicitlyDead(unit)
+  if type(UnitIsFeignDeath) == "function" then
+    local okF, fd = pcall(UnitIsFeignDeath, unit)
+    if okF and DS.Usable(fd) and fd == true then return false end
+  end
+  if type(UnitIsDead) == "function" then
+    local okD, dead = pcall(UnitIsDead, unit)
+    if okD and DS.Usable(dead) and dead == true then return true end
+  end
+  return false
+end
+
+-- 注意：无限服 / 12.0 客户端已将 COMBAT_LOG_EVENT_UNFILTERED 设为暴雪 UI 专用，禁止注册或调用 CombatLogGetCurrentEventInfo。
+-- 首领击杀完全依赖权威事件 ENCOUNTER_START / ENCOUNTER_END（校验 arg5 success==1）+ UNIT_DIED + 血条/明确死亡校验。
+
+-- UNIT_DIED：一个单位死了。若当前有权威 ENCOUNTER_START 则交由 ENCOUNTER_END 结算；否则要求明确死亡 + 低血量 + >= 10s
 function DS.OnUnitDied(tag, guid)
   local run = DS.data and DS.data.current
   if not run or not run.inside then
+    return
+  end
+  if (run.encounterStart and run.encounterStart.active) or InWipeGuard(run) then
     return
   end
   local unit = Text(tag) and tag:match("^boss%d+$") or nil
@@ -7342,28 +7903,32 @@ function DS.OnUnitDied(tag, guid)
   end
   BossTables(run)
   local hpState = BossHealthState(unit)
-  if hpState == "alive" then
+  -- 必须明确是 dead，不能接受 nil（Boss 消失/脱战时 hpState 为 nil）
+  if hpState ~= "dead" or not IsUnitExplicitlyDead(unit) then
     return
   end
-  -- 如果此时单位已经消失（hpState == nil），结合刚才见过的血量判断：
-  -- 仍处于高血量（>15%）就突然消失，属于 Boss 机制（隐身/闪现/转阶段/脱离），绝不误判为击杀
-  if hpState == nil and run.bossHpSeen[unit] and (run.bossMinPct[unit] or 100) > 15 then
+  if not IsBossHpLowEnough(run, unit) then
+    return
+  end
+  local fight = BossFight(run, unit)
+  if not fight or fight < (DS.MIN_BOSS_FIGHT_SECS or 10) then
     return
   end
   if run.bossUnitKilled[unit] then
     return
   end
   run.bossUnitKilled[unit] = true
-  NoteBossKill(run, run.bossName and run.bossName[unit] or nil, BossFight(run, unit))
+  NoteBossKill(run, run.bossName and run.bossName[unit] or nil, fight)
 end
 
--- 首领在客户端里是 boss1 到 boss5 这几个单位。只从真正进战斗起算开战时间；若脱战/框体消失且血量未归零则重置，绝不误判为击倒
+-- 首领在客户端里是 boss1 到 boss5 这几个单位。只从真正进战斗起算开战时间；有 ENCOUNTER_START 时交由 ENCOUNTER_END 结算
 function DS.ScanBosses()
   local run = DS.data and DS.data.current
   if not run or not run.inside then
     return
   end
   BossTables(run)
+  local hasEncounter = run.encounterStart and run.encounterStart.active
   for i = 1, 5 do
     local unit = "boss" .. i
     local ok, exists = pcall(UnitExists, unit)
@@ -7376,14 +7941,18 @@ function DS.ScanBosses()
         run.bossName[unit] = name
       end
       local hpState = BossHealthState(unit)
-      SampleBossHealth(run, unit, unit)
       if hpState == "dead" then
-        -- 首领血量已到 0 或明确死亡：如果之前确实处于开战计时中且尚未结算，立刻触发击倒统计
-        if (run.bossCombatAt[unit] or run.bossAt[unit]) and not run.bossUnitKilled[unit] then
-          run.bossUnitKilled[unit] = true
-          NoteBossKill(run, run.bossName and run.bossName[unit] or nil, BossFight(run, unit))
+        -- 有权威 ENCOUNTER_START 时不靠血条轮询提前结算，避免多目标/切阶段误判
+        if not hasEncounter and not InWipeGuard(run) and IsUnitExplicitlyDead(unit)
+          and (run.bossCombatAt[unit] or run.bossAt[unit]) and not run.bossUnitKilled[unit] then
+          local fight = BossFight(run, unit)
+          if fight and fight >= (DS.MIN_BOSS_FIGHT_SECS or 10) and IsBossHpLowEnough(run, unit) then
+            run.bossUnitKilled[unit] = true
+            NoteBossKill(run, run.bossName and run.bossName[unit] or nil, fight)
+          end
         end
       else
+        SampleBossHealth(run, unit, unit)
         local inCombat = UnitInCombatSafe(unit)
         if inCombat == false then
           -- 明确未进战斗（开怪前或拉脱重置）：清掉开战计时，绝不误计
@@ -7415,16 +7984,19 @@ function DS.ScanBosses()
   end
 end
 
--- 服务器报告一场首领战开始了：补足没有 boss1..5 框体的小副本首领开战时间
-function DS.OnEncounterStart(name)
+-- 服务器权威事件：首领战开始（DBM 同款高精度开战计时基准）
+function DS.OnEncounterStart(encounterID, name)
   local run = DS.data and DS.data.current
   if not run or not run.inside then
     return
   end
+  BossTables(run)
   run.encounterStart = {
+    id = DS.Usable(encounterID) and tonumber(encounterID) or nil,
     name = Text(name) and name or nil,
     at = time(),
     mono = NowBossMono(),
+    active = true,
   }
 end
 
@@ -7481,18 +8053,15 @@ function DS.ScanTargetBoss()
     return
   end
   run.targetBossStart = run.targetBossStart or {}
+  local tKey = "t:" .. name
   local hpState = BossHealthState("target")
-  SampleBossHealth(run, "target", "t:" .. name)
   if hpState == "dead" then
+    -- 有权威 ENCOUNTER_START 或处于灭团保护期时，绝不通过目标扫描结算
+    if (run.encounterStart and run.encounterStart.active) or InWipeGuard(run) then
+      return
+    end
     local rec = run.targetBossStart[name]
-    if rec and not run.bossDone[name] then
-      local tKey = "t:" .. name
-      local deadConfirmed = type(UnitIsDead) == "function" and select(2, pcall(UnitIsDead, "target")) == true
-      -- 没确认 UnitIsDead 时，必须曾经看到过该目标存在血量且降到 <=15%，防止刚刷新/机制消失瞬间误判为 0 血击杀
-      if not deadConfirmed and run.bossHpSeen[tKey] and (run.bossMinPct[tKey] or 100) > 15 then
-        return
-      end
-      run.targetBossStart[name] = nil
+    if rec and not run.bossDone[name] and IsUnitExplicitlyDead("target") then
       local nowMono = NowBossMono()
       local fight
       if rec.mono and nowMono >= rec.mono then
@@ -7500,10 +8069,18 @@ function DS.ScanTargetBoss()
       else
         fight = math.max(0, time() - (rec.at or time()))
       end
-      NoteBossKill(run, name, fight)
+      -- 必须同时满足：明确死亡 + 战斗时长 >= 10 秒 + 曾亲眼观测到 Boss 存活血量降到 <= 20%
+      if fight >= (DS.MIN_BOSS_FIGHT_SECS or 10) and IsBossHpLowEnough(run, tKey) then
+        run.targetBossStart[name] = nil
+        run.bossMinPct[tKey], run.bossHpSeen[tKey] = nil, nil
+        NoteBossKill(run, name, fight)
+      else
+        run.targetBossStart[name] = nil
+      end
     end
     return
   end
+  SampleBossHealth(run, "target", tKey)
   local playerCombat = UnitInCombatSafe("player") == true
   local targetCombat = UnitInCombatSafe("target")
   if (playerCombat or targetCombat == true) and targetCombat ~= false then
@@ -7537,29 +8114,38 @@ function DS.OnPlayerCombatEnd()
   end
 end
 
--- 服务器报告一场首领战结束了（success 为真是打赢了）
-function DS.OnEncounterEnd(name, success)
+-- 服务器权威事件：首领战结束（参数顺序为 encounterID, encounterName, difficultyID, groupSize, success）
+-- 只有 success == 1（或 true）才是真实击杀；success == 0 代表灭团/脱战/重置，严格清零不计击杀！
+function DS.OnEncounterEnd(encounterID, name, success)
   local run = DS.data and DS.data.current
   if not run or not run.inside then
     return
   end
   BossTables(run)
-  if not DS.Usable(success) or not success then
-    -- 灭团了（或者不知道结果）：下一次开打重新记
+  local isWin = DS.Usable(success) and (success == 1 or success == true)
+  if not isWin then
+    -- 灭团 / 拉脱 / 重置：标记灭团保护窗口并彻底重置所有 Boss 计时，绝不误记击杀
+    run.lastWipeAt = time()
     run.encounterStart = nil
+    run.targetBossStart = nil
     ForgetBosses(run)
     return
   end
-  local fight = BossFight(run, nil)
-  if not fight and run.encounterStart then
-    local nowMono = NowBossMono()
+  -- DBM 优先级：优先用服务器 ENCOUNTER_START -> ENCOUNTER_END 的高精度单调钟差值
+  local fight
+  local nowMono = NowBossMono()
+  if run.encounterStart then
     if run.encounterStart.mono and nowMono >= run.encounterStart.mono then
       fight = math.max(0, math.floor(nowMono - run.encounterStart.mono + 0.5))
     elseif run.encounterStart.at then
       fight = math.max(0, time() - run.encounterStart.at)
     end
   end
+  if not fight then
+    fight = BossFight(run, nil)
+  end
   run.encounterStart = nil
+  run.targetBossStart = nil
   NoteBossKill(run, name, fight)
   ForgetBosses(run)
 end
@@ -7997,6 +8583,7 @@ end
 -- 这两个在有的版本里没有，注册不上也不碍事
 for _, name in ipairs({
   "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_START", "ENCOUNTER_END",
+  "LOOT_OPENED", "START_LOOT_ROLL",
   "PLAYER_REGEN_DISABLED", "PLAYER_TARGET_CHANGED", "UNIT_HEALTH", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
   "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "AUCTION_ITEM_LIST_UPDATE",
   "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
@@ -8010,7 +8597,7 @@ end
 -- 老客户端注册不上，不算错，首领靠 ENCOUNTER_END 也记得上
 pcall(events.RegisterEvent, events, "UNIT_DIED")
 
-events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3, arg4)
+events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3, arg4, arg5)
   if event == "ADDON_LOADED" then
     if arg1 == ADDON then
       DS.OnLoaded()
@@ -8040,17 +8627,22 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.OnMoney()
   elseif event == "CHAT_MSG_LOOT" then
     DS.OnLoot(arg1)
-  elseif event == "UI_ERROR_MESSAGE" then
-    DS.OnMessage(arg2)
-  elseif event == "UI_INFO_MESSAGE" or event == "CHAT_MSG_SYSTEM" then
+  elseif event == "UI_ERROR_MESSAGE" or event == "UI_INFO_MESSAGE" then
+    -- 现代客户端(含无限服 12.x)中 UI_INFO_MESSAGE 的 arg1 是数字 errorType，arg2 才是“交易完成。”等文本
+    DS.OnMessage(Text(arg2) and arg2 or arg1)
+  elseif event == "CHAT_MSG_SYSTEM" then
     DS.OnMessage(arg1)
   elseif event == "UNIT_DIED" then
     -- 两个参数：单位标签、编号（编号是 secret，OnUnitDied 里只看单位标签）
     DS.OnUnitDied(arg1, arg2)
   elseif event == "INSTANCE_ENCOUNTER_ENGAGE_UNIT" then
     DS.ScanBosses()
+  elseif event == "LOOT_OPENED" then
+    DS.OnLootOpened()
+  elseif event == "START_LOOT_ROLL" then
+    DS.OnStartLootRoll(arg1)
   elseif event == "ENCOUNTER_START" then
-    DS.OnEncounterStart(arg2)
+    DS.OnEncounterStart(arg1, arg2)
     DS.ScanBosses()
   elseif event == "PLAYER_REGEN_DISABLED" then
     DS.OnPlayerCombatStart()
@@ -8065,7 +8657,8 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
       end
     end
   elseif event == "ENCOUNTER_END" then
-    DS.OnEncounterEnd(arg2, arg4)
+    -- ENCOUNTER_END 参数为 encounterID(arg1), encounterName(arg2), difficultyID(arg3), groupSize(arg4), success(arg5)
+    DS.OnEncounterEnd(arg1, arg2, arg5)
   elseif event == "UNIT_SPELLCAST_START" then
     if DS.Usable(arg1) and arg1 == "player" then
       DS.OnDisenchantCastStart()
@@ -8135,11 +8728,16 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     if DS.UI and DS.UI.HideTradeSkillHelper then
       DS.UI.HideTradeSkillHelper()
     end
-  elseif event == "TRADE_SHOW" or event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
+  elseif event == "TRADE_SHOW" then
+    DS.UpdateTradeSnapshot(true)
+  elseif event == "TRADE_PLAYER_ITEM_CHANGED" or event == "TRADE_TARGET_ITEM_CHANGED"
     or event == "TRADE_MONEY_CHANGED" or event == "TRADE_ACCEPT_UPDATE" then
-    DS.UpdateTradeSnapshot()
+    DS.UpdateTradeSnapshot(false)
   elseif event == "TRADE_CLOSED" then
-    DS.UpdateTradeSnapshot()
+    -- 交易关闭时物品格已被客户端清空，不可再覆盖 DS.pendingTrade；只刷新时间戳等待 UI_INFO_MESSAGE(交易完成) 提交
+    if DS.pendingTrade then
+      DS.pendingTrade.at = time()
+    end
   elseif event == "PLAYER_LEAVING_WORLD" or event == "PLAYER_LOGOUT" then
     DS.OnLeaving()
   end
