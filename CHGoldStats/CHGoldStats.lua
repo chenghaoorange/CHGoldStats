@@ -29,7 +29,7 @@ local DEFAULT_SETTINGS = {
   lockByReset = false, -- 为 true 时按“每 window 分钟最多重置 limit 次”计算
   lockByLeave = true, -- 为 true 时从每次最终离开/重置时刻起算 window 冷却（国服无限服实测：2次/60分，出本起算）
   lockGlobal = true, -- 为 true 时全账号跨所有五人本共享爆本限制（如厄运爆本后通灵也进不去）
-  resetMinutes = 60, -- 副本进去以后多久自动重置（默认 60 分钟）
+  resetMinutes = 30, -- 副本无人状态下自然软重置时间（默认 30 分钟，超出后重新进本视作新进度）
   hud = "always", -- 面板：always 一直显示（默认），instance 只在副本里显示，off 不显示
   minRun = 60, -- 在副本里待的时间不到这么多秒的，不记进历史（进本的次数照记）
   finalize = 20, -- 出本后这么多秒还没再进来，就算这一次打完了
@@ -2621,9 +2621,26 @@ function DS.HookSpendSources()
     return
   end
   spendHooked = true
-  -- 0. 不再在点击 ResetInstances() 的瞬间直接清空 activeCD / 记录 reset：
-  --    玩家在副本内误点、弹窗选取消、或因队友未出本/爆本导致重置失败时服务器根本没重置，
-  --    仅以服务器系统频道“xxx已被重置”消息（DS.OnResetMessage）为准，避免重进旧本被误算成第 3 次（3/2）。
+  -- 0. 监控玩家手动“重置所有副本”动作（仅在副本外执行时才生效，防止本内误点；满额重进仍有 DS.Enter 自纠防 3/2）
+  if type(ResetInstances) == "function" then
+    pcall(hooksecurefunc, "ResetInstances", function()
+      local okI, inInst = pcall(IsInInstance)
+      if okI and inInst then
+        return
+      end
+      local data = DS.data or (DS.ready and DS.Data()) or nil
+      if data then
+        local now = time()
+        data.resetAt = data.resetAt or {}
+        data.resetAt["*"] = now
+        data.activeCD = {}
+        local lastGrp = DS.LastGroup and DS.LastGroup() or nil
+        if lastGrp and DS.RecordResetEvent then
+          DS.RecordResetEvent(lastGrp, now)
+        end
+      end
+    end)
+  end
   -- 1. 修理装备
   if type(RepairAllItems) == "function" then
     pcall(hooksecurefunc, "RepairAllItems", function()
