@@ -9237,3 +9237,92 @@ SLASH_CHGOLDSTATS1 = "/chgs"
 SlashCmdList.CHGOLDSTATS = DS.Try("命令", function(msg)
   DS.Slash(msg)
 end)
+
+-- ---------------------------------------------------------------------------
+-- 附魔成本计算与拍卖行采购辅助（内置经典/无限服常用附魔配方与材料）
+-- ---------------------------------------------------------------------------
+DS.ENCHANT_RECIPES = {
+  { id = 20034, name = "附魔武器 - 十字军", mats = { { 14344, 4 }, { 12811, 2 } } },
+  { id = 20030, name = "附魔武器 - 灼热武器", mats = { { 11177, 4 }, { 7078, 1 } } },
+  { id = 20029, name = "附魔武器 - 冰寒", mats = { { 11177, 4 }, { 7080, 1 }, { 7082, 1 }, { 13467, 1 } } },
+  { id = 23800, name = "附魔武器 - 敏捷", mats = { { 14344, 6 }, { 16203, 6 }, { 16204, 4 }, { 7082, 2 } } },
+  { id = 27837, name = "附魔双手武器 - 强效敏捷", mats = { { 14344, 10 }, { 16203, 6 }, { 16204, 14 }, { 7082, 4 } } },
+  { id = 22749, name = "附魔武器 - 法术能量", mats = { { 14344, 4 }, { 16203, 12 }, { 7078, 4 }, { 7080, 4 }, { 7082, 4 }, { 13926, 2 } } },
+  { id = 22750, name = "附魔武器 - 治疗能量", mats = { { 14344, 4 }, { 16203, 8 }, { 12803, 6 }, { 7080, 6 }, { 12811, 1 } } },
+  { id = 23803, name = "附魔武器 - 强效智力", mats = { { 14344, 15 }, { 16203, 12 }, { 16204, 20 } } },
+  { id = 23804, name = "附魔武器 - 强效精神", mats = { { 14344, 10 }, { 16203, 8 }, { 16204, 15 } } },
+  { id = 20025, name = "附魔胸甲 - 强效属性", mats = { { 14344, 4 }, { 16204, 15 }, { 16203, 10 } } },
+  { id = 20026, name = "附魔胸甲 - 极效生命", mats = { { 16204, 6 }, { 14343, 1 } } },
+  { id = 20028, name = "附魔胸甲 - 极效法力", mats = { { 16203, 3 }, { 14343, 1 } } },
+  { id = 20010, name = "附魔护腕 - 超强力量", mats = { { 16203, 6 }, { 16204, 6 } } },
+  { id = 20011, name = "附魔护腕 - 超强耐力", mats = { { 16204, 15 } } },
+  { id = 20008, name = "附魔护腕 - 强效智力", mats = { { 16203, 3 } } },
+  { id = 23802, name = "附魔护腕 - 治疗能量", mats = { { 14344, 2 }, { 16203, 4 }, { 16204, 20 }, { 12803, 6 } } },
+  { id = 23801, name = "附魔护腕 - 法力回复", mats = { { 16204, 16 }, { 16203, 4 }, { 7080, 2 } } },
+  { id = 13890, name = "附魔靴子 - 初级速度", mats = { { 11177, 1 }, { 7909, 1 } } },
+  { id = 20020, name = "附魔靴子 - 强效耐力", mats = { { 16204, 10 } } },
+  { id = 20023, name = "附魔靴子 - 强效敏捷", mats = { { 16203, 8 } } },
+  { id = 25080, name = "附魔手套 - 超强敏捷", mats = { { 20725, 3 }, { 14344, 3 }, { 7082, 3 } } },
+  { id = 25078, name = "附魔手套 - 火焰能量", mats = { { 20725, 2 }, { 14344, 10 }, { 7078, 4 } } },
+  { id = 25073, name = "附魔手套 - 暗影能量", mats = { { 20725, 2 }, { 14344, 10 }, { 12808, 6 } } },
+  { id = 25074, name = "附魔手套 - 冰霜能量", mats = { { 20725, 2 }, { 14344, 10 }, { 7080, 4 } } },
+  { id = 25079, name = "附魔手套 - 治疗能量", mats = { { 20725, 3 }, { 14344, 8 }, { 12811, 1 } } },
+  { id = 20013, name = "附魔手套 - 强效力量", mats = { { 16203, 4 }, { 16204, 4 } } },
+  { id = 20012, name = "附魔手套 - 强效敏捷", mats = { { 16202, 1 }, { 16204, 1 } } },
+  { id = 13947, name = "附魔手套 - 骑乘速度", mats = { { 11084, 2 }, { 11176, 3 } } },
+  { id = 25086, name = "附魔披风 - 狡诈", mats = { { 20725, 4 }, { 14344, 8 }, { 12753, 2 } } },
+  { id = 20014, name = "附魔披风 - 强效抗性", mats = { { 16202, 2 }, { 12809, 1 }, { 7078, 1 }, { 7080, 1 }, { 7076, 1 }, { 7082, 1 } } },
+  { id = 13882, name = "附魔披风 - 次级敏捷", mats = { { 11174, 2 } } },
+  { id = 20017, name = "附魔盾牌 - 强效耐力", mats = { { 16204, 10 } } },
+}
+
+function DS.FindEnchantRecipe(nameOrLink, spellID)
+  local sid = tonumber(spellID)
+  if sid then
+    for _, r in ipairs(DS.ENCHANT_RECIPES) do
+      if r.id == sid then return r end
+    end
+  end
+  if not Text(nameOrLink) or nameOrLink == "" then return nil end
+  local plain = tostring(nameOrLink):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h%[(.-)%]|h", "%1")
+  plain = DS.Trim(plain:gsub("^公式：", ""):gsub("^Formula:%s*", ""))
+  if plain == "" then return nil end
+  for _, r in ipairs(DS.ENCHANT_RECIPES) do
+    if r.name == plain or plain:find(r.name, 1, true) then
+      return r
+    end
+  end
+  return nil
+end
+
+function DS.CalcEnchantCost(recipe)
+  if not recipe or type(recipe.mats) ~= "table" then return nil end
+  local bag = DS.BagCounts and DS.BagCounts() or {}
+  local mats, totalCost, missingCost, allReady = {}, 0, 0, true
+  for _, m in ipairs(recipe.mats) do
+    local id, req = m[1], m[2]
+    local unit = (DS.CurrentAssetPrice and DS.CurrentAssetPrice(id)) or (DS.ItemPrice and DS.ItemPrice(id)) or 0
+    local have = bag[id] or 0
+    local need = math.max(0, req - have)
+    if need > 0 then allReady = false end
+    local sub = unit * req
+    totalCost = totalCost + sub
+    missingCost = missingCost + unit * need
+    mats[#mats + 1] = {
+      id = id,
+      name = DS.ItemName and DS.ItemName(id) or ("物品" .. id),
+      req = req,
+      have = have,
+      need = need,
+      unit = unit,
+      sub = sub,
+    }
+  end
+  return {
+    recipe = recipe,
+    mats = mats,
+    totalCost = totalCost,
+    missingCost = missingCost,
+    allReady = allReady,
+  }
+end

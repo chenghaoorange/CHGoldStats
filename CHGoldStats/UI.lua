@@ -5783,6 +5783,9 @@ function UI.Refresh()
   if main and main:IsShown() then
     UI.RefreshMain()
   end
+  if UI.enchantFrame and UI.enchantFrame:IsShown() and UI.enchantFrame.Refresh then
+    UI.enchantFrame.Refresh()
+  end
 end
 
 function UI.ExportFrame()
@@ -5867,6 +5870,139 @@ local function AppendBankTooltipLine(tooltip, itemID)
       end
     end
   end
+
+  -- 4. 附魔配方 / 公式图纸材料价位与总价
+  if DS.FindEnchantRecipe and DS.CalcEnchantCost then
+    local itemName = DS.ItemName and DS.ItemName(itemID) or nil
+    local rec = itemName and DS.FindEnchantRecipe(itemName) or nil
+    if rec then
+      UI.AppendEnchantTooltip(tooltip, rec)
+    end
+  end
+end
+
+-- 将附魔所需各材料单价、小计与总价追加到提示框
+function UI.AppendEnchantTooltip(tooltip, recipe)
+  if not tooltip or not recipe or not DS.CalcEnchantCost then return end
+  local res = DS.CalcEnchantCost(recipe)
+  if not res then return end
+  tooltip:AddLine(" ")
+  tooltip:AddLine(C.gold .. "CH账本 附魔材料成本：|r", 0.95, 0.80, 0.25)
+  for _, m in ipairs(res.mats) do
+    local col = m.need == 0 and C.green or C.white
+    local left = string.format("  %s%s ×%d|r %s(有%d)|r", col, m.name, m.req, C.grey, m.have)
+    local right = m.unit > 0 and (DS.Money(m.unit) .. "/个 · " .. C.gold .. DS.Money(m.sub) .. "|r") or (C.dim .. "暂无市价|r")
+    tooltip:AddDoubleLine(left, right, 1, 1, 1, 1, 1, 1)
+  end
+  local totRight = C.gold .. DS.Money(res.totalCost) .. "|r"
+  if res.allReady then
+    totRight = totRight .. " " .. C.green .. "(已备齐)|r"
+  elseif res.missingCost > 0 then
+    totRight = totRight .. string.format(" %s(还需 %s)|r", C.orange, DS.Money(res.missingCost))
+  end
+  tooltip:AddDoubleLine(C.gold .. "  材料总价：|r", totRight, 1, 1, 1, 1, 1, 1)
+end
+
+-- 在拍卖行中一键填入搜索某件附魔材料
+local function SearchEnchantMatInAH(matName)
+  if not matName or matName == "" then return end
+  local ahNew = rawget(_G, "AuctionHouseFrame")
+  if ahNew and ahNew.IsShown and ahNew:IsShown() and ahNew.SearchBar then
+    local sb = ahNew.SearchBar
+    if sb.SearchBox and sb.SearchBox.SetText then
+      sb.SearchBox:SetText(matName)
+    end
+    if sb.StartSearch then
+      pcall(sb.StartSearch, sb)
+      return
+    end
+  end
+  local bn = rawget(_G, "BrowseName")
+  if bn and bn.SetText then
+    bn:SetText(matName)
+    local searchFn = rawget(_G, "AuctionFrameBrowse_Search")
+    if type(searchFn) == "function" then
+      pcall(searchFn)
+      return
+    end
+  end
+  DS.Print("请先打开拍卖行再点击「搜」，或手动搜索：" .. matName)
+end
+
+-- 附魔材料采购助手浮动小窗（点击附魔师发来的配方后常驻显示，拍卖行搜索时保持提示购买）
+function UI.ShowEnchantHelper(recipe)
+  local f = UI.enchantFrame
+  if not f then
+    f = Panel("CHGoldStatsEnchantHelper", UIParent, 340, 290)
+    f:SetFrameStrata("HIGH")
+    ShadeInset(f, 2, 0.06, 0.07, 0.10, 0.96)
+    f:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -24, -180)
+    MakeDraggable(f, "enchantPos")
+    AddText(f, C.gold .. "附魔材料采购助手|r", 12, 8, 220, 20, FS_SECTION)
+    local close = Button(f, "X", 24, 20, function() f:Hide() end)
+    close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -10, -8)
+    Rule(f, 10, 32, 320, C.accent[1], C.accent[2], C.accent[3], 0.45)
+    f.titleTxt = AddText(f, "", 12, 38, 316, 20, FS_BODY)
+    f.totalTxt = AddText(f, "", 12, 58, 316, 18, FS_SMALL)
+    Rule(f, 10, 80, 320, C.border[1], C.border[2], C.border[3], 0.35)
+    f.rows = {}
+    for i = 1, 7 do
+      local r = CreateFrame("Frame", nil, f)
+      r:SetSize(320, 24)
+      r:SetPoint("TOPLEFT", f, "TOPLEFT", 10, -(86 + (i - 1) * 26))
+      r.name = AddText(r, "", 2, 3, 150, 18, FS_SMALL)
+      r.qty = AddText(r, "", 154, 3, 52, 18, FS_SMALL, "RIGHT")
+      r.cost = AddText(r, "", 208, 3, 72, 18, FS_SMALL, "RIGHT")
+      r.btn = Button(r, "搜", 34, 20, function()
+        if r.matName then SearchEnchantMatInAH(r.matName) end
+      end)
+      r.btn:SetPoint("RIGHT", r, "RIGHT", 0, 0)
+      f.rows[i] = r
+    end
+    f.hint = AddText(f, C.dim .. "点击拍卖行「搜」自动填入材料名；买齐后自动变绿|r", 12, 268, 316, 16, FS_SMALL)
+    f.Refresh = function()
+      local rec = f.recipe
+      if not rec or not DS.CalcEnchantCost then return end
+      local res = DS.CalcEnchantCost(rec)
+      if not res then return end
+      SetText(f.titleTxt, C.gold .. rec.name .. "|r")
+      if res.allReady then
+        f.totalTxt:SetText(string.format("%s材料已全部备齐！|r 总价值 %s%s|r", C.green, C.gold, DS.MoneyIcon(res.totalCost, false, 10)))
+      else
+        f.totalTxt:SetText(string.format("总价 %s%s|r  还需采购 %s%s|r",
+          C.gold, DS.MoneyIcon(res.totalCost, false, 10), C.orange, DS.MoneyIcon(res.missingCost, false, 10)))
+      end
+      local n = #res.mats
+      for i = 1, 7 do
+        local row = f.rows[i]
+        local m = res.mats[i]
+        if m then
+          row.matName = m.name
+          local ico = DS.ItemIconTag and DS.ItemIconTag(m.id, 12) or ""
+          SetText(row.name, ico .. " " .. m.name)
+          row.qty:SetText((m.need == 0 and C.green or C.red) .. string.format("%d/%d|r", m.have, m.req))
+          row.cost:SetText(m.unit > 0 and DS.MoneyIcon(m.sub, false, 9) or (C.dim .. "无价|r"))
+          row.btn:SetShown(m.need > 0)
+          row:Show()
+        else
+          row.matName = nil
+          row:Hide()
+        end
+      end
+      f:SetHeight(math.max(140, 114 + n * 26))
+      f.hint:ClearAllPoints()
+      f.hint:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 8)
+    end
+    UI.enchantFrame = f
+  end
+  if recipe then
+    f.recipe = recipe
+  end
+  if f.recipe then
+    f.Refresh()
+    f:Show()
+  end
+  return f
 end
 
 UI.AppendItemTooltip = AppendBankTooltipLine
@@ -5890,6 +6026,22 @@ if not tooltipHooked then
         if id then
           AppendBankTooltipLine(tooltip, id)
         end
+      end
+    end)
+  end
+  -- 监听玩家点击聊天栏里的附魔链接(|Henchant:...|h)或公式图纸(|Hitem:...|h[公式：...])
+  local irt = rawget(_G, "ItemRefTooltip")
+  if irt and type(irt.SetHyperlink) == "function" and type(hooksecurefunc) == "function" then
+    pcall(hooksecurefunc, irt, "SetHyperlink", function(tooltip, link)
+      if type(link) ~= "string" or not DS.FindEnchantRecipe then return end
+      local spellID = link:match("enchant:(%d+)")
+      local rec = DS.FindEnchantRecipe(link, spellID)
+      if rec then
+        if spellID then
+          UI.AppendEnchantTooltip(tooltip, rec)
+          tooltip:Show()
+        end
+        UI.ShowEnchantHelper(rec)
       end
     end)
   end
