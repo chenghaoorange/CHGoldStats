@@ -3145,15 +3145,17 @@ local function CloseOtherSubModals(keepKey)
   if keepKey ~= "craft" and UI.craftFrame and UI.craftFrame:IsShown() then UI.craftFrame:Hide() end
   if keepKey ~= "gph" and UI.gphFrame and UI.gphFrame:IsShown() then UI.gphFrame:Hide() end
   if keepKey ~= "boss" and UI.bossFrame and UI.bossFrame:IsShown() then UI.bossFrame:Hide() end
+  if keepKey ~= "raidcd" and UI.raidCDFrame and UI.raidCDFrame:IsShown() then UI.raidCDFrame:Hide() end
 end
 
--- 在分析弹窗（资产 / 配方 / 效率 / 首领纪录）标题栏右侧挂载一键互切标签
+-- 在分析弹窗（资产 / 配方 / 效率 / 首领纪录 / 团本CD）标题栏右侧挂载一键互切标签
 local function AttachModalNav(frame, activeKey)
   local items = {
     { key = "bank", label = "资产监控", fn = function() UI.ShowBank() end },
     { key = "craft", label = "配方利润", fn = function() UI.ShowCraftProfit() end },
     { key = "gph", label = "效率排行", fn = function() UI.ShowGphRanking() end },
     { key = "boss", label = "首领纪录", fn = function() UI.ShowBossRecords() end },
+    { key = "raidcd", label = "团本CD", fn = function() UI.ShowRaidCDs() end },
   }
   for idx, it in ipairs(items) do
     local isCur = (it.key == activeKey)
@@ -4406,6 +4408,124 @@ function UI.ShowBossRecords()
   return f
 end
 
+-- 满级角色团本 CD 总览弹窗
+function UI.ShowRaidCDs()
+  local f = UI.raidCDFrame
+  if not f then
+    f = ModalPanel("CHGoldStatsRaidCDFrame", 720, 446, C.gold .. "CH 收支账本 · 满级角色团本 CD 总览|r", "raidCDPos")
+    AttachModalNav(f, "raidcd")
+    f.page = 1
+    f.summary = AddText(f, "", 18, 48, 560, 18, FS_SMALL)
+    local refreshBtn = Button(f, "刷新", 60, 22, function()
+      if type(RequestRaidInfo) == "function" then pcall(RequestRaidInfo) end
+      if DS.UpdateRaidCDs then DS.UpdateRaidCDs() end
+      if f.Refresh then f.Refresh() end
+    end)
+    refreshBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
+    Rule(f, 18, 74, 684, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(f, C.header .. "角色|r", 22, 80, 110, 18, FS_SMALL)
+    AddText(f, C.header .. "已锁定团本进度（进度 / 剩余重置时间）|r", 138, 80, 560, 18, FS_SMALL)
+    Rule(f, 18, 101, 684, C.border[1], C.border[2], C.border[3], 0.30)
+
+    local CD_ROWS = 10
+    f.rows = {}
+    for i = 1, CD_ROWS do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(684, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(104 + (i - 1) * 29))
+      row:EnableMouse(true)
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.char = AddText(row, "", 4, 4, 110, 20, FS_BODY)
+      row.cds = AddText(row, "", 120, 4, 560, 20, FS_SMALL)
+      AttachTip(row, function()
+        local c = row.item
+        if not c then return nil end
+        local lines = { string.format("%s%s|r（%d级）", C.gold, c.name, c.level or 60) }
+        if #c.cds == 0 then
+          lines[#lines + 1] = C.green .. "当前无团本锁定，全部团本可打|r"
+        else
+          local now = time()
+          for _, r in ipairs(c.cds) do
+            local left = math.max(0, (r.expiresAt or 0) - now)
+            local d = math.floor(left / 86400)
+            local h = math.floor((left % 86400) / 3600)
+            local m = math.floor((left % 3600) / 60)
+            local timeStr = d > 0 and string.format("%d天%d小时", d, h) or string.format("%d小时%d分", h, m)
+            lines[#lines + 1] = string.format("  %s (%d/%d) — %s 后重置 (%s)",
+              r.name, r.progress or 0, r.total or 0, timeStr, date("%m-%d %H:%M", r.expiresAt))
+          end
+        end
+        if c.updatedAt then
+          lines[#lines + 1] = C.dim .. "最后更新：" .. date("%m-%d %H:%M", c.updatedAt) .. "|r"
+        end
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无满级角色记录（登录满级角色后自动采集）", 18, 220, 684, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      f.page = math.max(1, f.page - 1)
+      f.Refresh()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    f.pageTxt = AddText(f, "1/1", 88, 412, 56, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      f.page = f.page + 1
+      f.Refresh()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 150, 12)
+    BindWheelPaging(f, function(step)
+      f.page = math.max(1, f.page + step)
+      f.Refresh()
+    end)
+
+    f.Refresh = function()
+      local now = time()
+      local list = DS.AllRaidCDs and DS.AllRaidCDs(now) or {}
+      local pages = math.max(1, math.ceil(#list / CD_ROWS))
+      if f.page > pages then f.page = pages end
+      if f.page < 1 then f.page = 1 end
+      f.summary:SetText(string.format("已记录 %s%d|r 个满级角色（悬停查看各团本精确重置时间）", C.gold, #list))
+      local startIdx = (f.page - 1) * CD_ROWS
+      for i = 1, CD_ROWS do
+        local row = f.rows[i]
+        local c = list[startIdx + i]
+        if c then
+          row.item = c
+          SetText(row.char, (c.isCur and C.gold or C.white) .. c.name .. "|r")
+          if #c.cds == 0 then
+            row.cds:SetText(C.green .. "全部可用（当前无锁定）|r")
+          else
+            local parts = {}
+            for _, r in ipairs(c.cds) do
+              local left = math.max(0, (r.expiresAt or 0) - now)
+              local d = math.floor(left / 86400)
+              local h = math.floor((left % 86400) / 3600)
+              local tStr = d > 0 and string.format("%dd%dh", d, h) or string.format("%dh", h)
+              parts[#parts + 1] = string.format("%s(%d/%d·%s)", r.name, r.progress or 0, r.total or 0, tStr)
+            end
+            SetText(row.cds, C.orange .. table.concat(parts, "  ") .. "|r")
+          end
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+      if f.prevBtn.SetEnabled then f.prevBtn:SetEnabled(f.page > 1) end
+      if f.nextBtn.SetEnabled then f.nextBtn:SetEnabled(f.page < pages) end
+      f.pageTxt:SetText(string.format("%d/%d", f.page, pages))
+    end
+    UI.raidCDFrame = f
+  end
+  if DS.UpdateRaidCDs then DS.UpdateRaidCDs() end
+  CloseOtherSubModals("raidcd")
+  f.Refresh()
+  f:Show()
+  return f
+end
+
 -- 副本与野外 GPH 效率对比榜弹窗
 function UI.ShowGphRanking()
   local f = UI.gphFrame
@@ -4703,6 +4823,124 @@ function UI.ShowBossRecords()
   return f
 end
 
+-- 满级角色团本 CD 总览弹窗
+function UI.ShowRaidCDs()
+  local f = UI.raidCDFrame
+  if not f then
+    f = ModalPanel("CHGoldStatsRaidCDFrame", 720, 446, C.gold .. "CH 收支账本 · 满级角色团本 CD 总览|r", "raidCDPos")
+    AttachModalNav(f, "raidcd")
+    f.page = 1
+    f.summary = AddText(f, "", 18, 48, 560, 18, FS_SMALL)
+    local refreshBtn = Button(f, "刷新", 60, 22, function()
+      if type(RequestRaidInfo) == "function" then pcall(RequestRaidInfo) end
+      if DS.UpdateRaidCDs then DS.UpdateRaidCDs() end
+      if f.Refresh then f.Refresh() end
+    end)
+    refreshBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
+    Rule(f, 18, 74, 684, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(f, C.header .. "角色|r", 22, 80, 110, 18, FS_SMALL)
+    AddText(f, C.header .. "已锁定团本进度（进度 / 剩余重置时间）|r", 138, 80, 560, 18, FS_SMALL)
+    Rule(f, 18, 101, 684, C.border[1], C.border[2], C.border[3], 0.30)
+
+    local CD_ROWS = 10
+    f.rows = {}
+    for i = 1, CD_ROWS do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(684, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(104 + (i - 1) * 29))
+      row:EnableMouse(true)
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.char = AddText(row, "", 4, 4, 110, 20, FS_BODY)
+      row.cds = AddText(row, "", 120, 4, 560, 20, FS_SMALL)
+      AttachTip(row, function()
+        local c = row.item
+        if not c then return nil end
+        local lines = { string.format("%s%s|r（%d级）", C.gold, c.name, c.level or 60) }
+        if #c.cds == 0 then
+          lines[#lines + 1] = C.green .. "当前无团本锁定，全部团本可打|r"
+        else
+          local now = time()
+          for _, r in ipairs(c.cds) do
+            local left = math.max(0, (r.expiresAt or 0) - now)
+            local d = math.floor(left / 86400)
+            local h = math.floor((left % 86400) / 3600)
+            local m = math.floor((left % 3600) / 60)
+            local timeStr = d > 0 and string.format("%d天%d小时", d, h) or string.format("%d小时%d分", h, m)
+            lines[#lines + 1] = string.format("  %s (%d/%d) — %s 后重置 (%s)",
+              r.name, r.progress or 0, r.total or 0, timeStr, date("%m-%d %H:%M", r.expiresAt))
+          end
+        end
+        if c.updatedAt then
+          lines[#lines + 1] = C.dim .. "最后更新：" .. date("%m-%d %H:%M", c.updatedAt) .. "|r"
+        end
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无满级角色记录（登录满级角色后自动采集）", 18, 220, 684, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      f.page = math.max(1, f.page - 1)
+      f.Refresh()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    f.pageTxt = AddText(f, "1/1", 88, 412, 56, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      f.page = f.page + 1
+      f.Refresh()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 150, 12)
+    BindWheelPaging(f, function(step)
+      f.page = math.max(1, f.page + step)
+      f.Refresh()
+    end)
+
+    f.Refresh = function()
+      local now = time()
+      local list = DS.AllRaidCDs and DS.AllRaidCDs(now) or {}
+      local pages = math.max(1, math.ceil(#list / CD_ROWS))
+      if f.page > pages then f.page = pages end
+      if f.page < 1 then f.page = 1 end
+      f.summary:SetText(string.format("已记录 %s%d|r 个满级角色（悬停查看各团本精确重置时间）", C.gold, #list))
+      local startIdx = (f.page - 1) * CD_ROWS
+      for i = 1, CD_ROWS do
+        local row = f.rows[i]
+        local c = list[startIdx + i]
+        if c then
+          row.item = c
+          SetText(row.char, (c.isCur and C.gold or C.white) .. c.name .. "|r")
+          if #c.cds == 0 then
+            row.cds:SetText(C.green .. "全部可用（当前无锁定）|r")
+          else
+            local parts = {}
+            for _, r in ipairs(c.cds) do
+              local left = math.max(0, (r.expiresAt or 0) - now)
+              local d = math.floor(left / 86400)
+              local h = math.floor((left % 86400) / 3600)
+              local tStr = d > 0 and string.format("%dd%dh", d, h) or string.format("%dh", h)
+              parts[#parts + 1] = string.format("%s(%d/%d·%s)", r.name, r.progress or 0, r.total or 0, tStr)
+            end
+            SetText(row.cds, C.orange .. table.concat(parts, "  ") .. "|r")
+          end
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+      if f.prevBtn.SetEnabled then f.prevBtn:SetEnabled(f.page > 1) end
+      if f.nextBtn.SetEnabled then f.nextBtn:SetEnabled(f.page < pages) end
+      f.pageTxt:SetText(string.format("%d/%d", f.page, pages))
+    end
+    UI.raidCDFrame = f
+  end
+  if DS.UpdateRaidCDs then DS.UpdateRaidCDs() end
+  CloseOtherSubModals("raidcd")
+  f.Refresh()
+  f:Show()
+  return f
+end
+
 -- 打开专业技能窗口时的轻量侧边小助手（自动附着展示当前最高利 Top 5 配方，关闭专业窗口自动隐藏）
 function UI.ShowTradeSkillHelper()
   local f = UI.tsHelperFrame
@@ -4934,6 +5172,124 @@ function UI.ShowBossRecords()
     UI.bossFrame = f
   end
   CloseOtherSubModals("boss")
+  f.Refresh()
+  f:Show()
+  return f
+end
+
+-- 满级角色团本 CD 总览弹窗
+function UI.ShowRaidCDs()
+  local f = UI.raidCDFrame
+  if not f then
+    f = ModalPanel("CHGoldStatsRaidCDFrame", 720, 446, C.gold .. "CH 收支账本 · 满级角色团本 CD 总览|r", "raidCDPos")
+    AttachModalNav(f, "raidcd")
+    f.page = 1
+    f.summary = AddText(f, "", 18, 48, 560, 18, FS_SMALL)
+    local refreshBtn = Button(f, "刷新", 60, 22, function()
+      if type(RequestRaidInfo) == "function" then pcall(RequestRaidInfo) end
+      if DS.UpdateRaidCDs then DS.UpdateRaidCDs() end
+      if f.Refresh then f.Refresh() end
+    end)
+    refreshBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
+    Rule(f, 18, 74, 684, C.border[1], C.border[2], C.border[3], 0.35)
+    AddText(f, C.header .. "角色|r", 22, 80, 110, 18, FS_SMALL)
+    AddText(f, C.header .. "已锁定团本进度（进度 / 剩余重置时间）|r", 138, 80, 560, 18, FS_SMALL)
+    Rule(f, 18, 101, 684, C.border[1], C.border[2], C.border[3], 0.30)
+
+    local CD_ROWS = 10
+    f.rows = {}
+    for i = 1, CD_ROWS do
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(684, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(104 + (i - 1) * 29))
+      row:EnableMouse(true)
+      Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.char = AddText(row, "", 4, 4, 110, 20, FS_BODY)
+      row.cds = AddText(row, "", 120, 4, 560, 20, FS_SMALL)
+      AttachTip(row, function()
+        local c = row.item
+        if not c then return nil end
+        local lines = { string.format("%s%s|r（%d级）", C.gold, c.name, c.level or 60) }
+        if #c.cds == 0 then
+          lines[#lines + 1] = C.green .. "当前无团本锁定，全部团本可打|r"
+        else
+          local now = time()
+          for _, r in ipairs(c.cds) do
+            local left = math.max(0, (r.expiresAt or 0) - now)
+            local d = math.floor(left / 86400)
+            local h = math.floor((left % 86400) / 3600)
+            local m = math.floor((left % 3600) / 60)
+            local timeStr = d > 0 and string.format("%d天%d小时", d, h) or string.format("%d小时%d分", h, m)
+            lines[#lines + 1] = string.format("  %s (%d/%d) — %s 后重置 (%s)",
+              r.name, r.progress or 0, r.total or 0, timeStr, date("%m-%d %H:%M", r.expiresAt))
+          end
+        end
+        if c.updatedAt then
+          lines[#lines + 1] = C.dim .. "最后更新：" .. date("%m-%d %H:%M", c.updatedAt) .. "|r"
+        end
+        return lines
+      end)
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, C.dim .. "暂无满级角色记录（登录满级角色后自动采集）", 18, 220, 684, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      f.page = math.max(1, f.page - 1)
+      f.Refresh()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 12)
+    f.pageTxt = AddText(f, "1/1", 88, 412, 56, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      f.page = f.page + 1
+      f.Refresh()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 150, 12)
+    BindWheelPaging(f, function(step)
+      f.page = math.max(1, f.page + step)
+      f.Refresh()
+    end)
+
+    f.Refresh = function()
+      local now = time()
+      local list = DS.AllRaidCDs and DS.AllRaidCDs(now) or {}
+      local pages = math.max(1, math.ceil(#list / CD_ROWS))
+      if f.page > pages then f.page = pages end
+      if f.page < 1 then f.page = 1 end
+      f.summary:SetText(string.format("已记录 %s%d|r 个满级角色（悬停查看各团本精确重置时间）", C.gold, #list))
+      local startIdx = (f.page - 1) * CD_ROWS
+      for i = 1, CD_ROWS do
+        local row = f.rows[i]
+        local c = list[startIdx + i]
+        if c then
+          row.item = c
+          SetText(row.char, (c.isCur and C.gold or C.white) .. c.name .. "|r")
+          if #c.cds == 0 then
+            row.cds:SetText(C.green .. "全部可用（当前无锁定）|r")
+          else
+            local parts = {}
+            for _, r in ipairs(c.cds) do
+              local left = math.max(0, (r.expiresAt or 0) - now)
+              local d = math.floor(left / 86400)
+              local h = math.floor((left % 86400) / 3600)
+              local tStr = d > 0 and string.format("%dd%dh", d, h) or string.format("%dh", h)
+              parts[#parts + 1] = string.format("%s(%d/%d·%s)", r.name, r.progress or 0, r.total or 0, tStr)
+            end
+            SetText(row.cds, C.orange .. table.concat(parts, "  ") .. "|r")
+          end
+          row:Show()
+        else
+          row.item = nil
+          row:Hide()
+        end
+      end
+      f.empty:SetShown(#list == 0)
+      if f.prevBtn.SetEnabled then f.prevBtn:SetEnabled(f.page > 1) end
+      if f.nextBtn.SetEnabled then f.nextBtn:SetEnabled(f.page < pages) end
+      f.pageTxt:SetText(string.format("%d/%d", f.page, pages))
+    end
+    UI.raidCDFrame = f
+  end
+  if DS.UpdateRaidCDs then DS.UpdateRaidCDs() end
+  CloseOtherSubModals("raidcd")
   f.Refresh()
   f:Show()
   return f

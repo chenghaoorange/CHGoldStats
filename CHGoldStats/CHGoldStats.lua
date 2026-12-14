@@ -8668,7 +8668,7 @@ for _, name in ipairs({
   "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
   "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_CLOSE", "TRADE_SKILL_DATA_SOURCE_CHANGED", "TRADE_SKILL_LIST_UPDATE",
   "CRAFT_SHOW", "CRAFT_UPDATE", "CRAFT_CLOSE",
-  "PLAYER_LOGOUT",
+  "PLAYER_LOGOUT", "UPDATE_INSTANCE_INFO",
 }) do
   pcall(events.RegisterEvent, events, name)
 end
@@ -8685,6 +8685,9 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     return
   elseif event == "PLAYER_LOGIN" then
     DS.OnLogin()
+    if type(RequestRaidInfo) == "function" then pcall(RequestRaidInfo) end
+  elseif event == "UPDATE_INSTANCE_INFO" then
+    if DS.UpdateRaidCDs then DS.UpdateRaidCDs() end
   elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
     DS.CheckZone()
   elseif event == "PLAYER_REGEN_ENABLED" then
@@ -9325,4 +9328,84 @@ function DS.CalcEnchantCost(recipe)
     missingCost = missingCost,
     allReady = allReady,
   }
+end
+
+-- ---------------------------------------------------------------------------
+-- 满级角色团本 CD 自动采集与全账号汇总
+-- ---------------------------------------------------------------------------
+function DS.UpdateRaidCDs()
+  if not DS.ready or not DS.data then return end
+  local now = time()
+  if type(UnitLevel) == "function" then
+    local okL, lvl = pcall(UnitLevel, "player")
+    if okL and DS.Usable(lvl) and tonumber(lvl) then
+      DS.data.level = tonumber(lvl)
+    end
+  end
+  if type(UnitClass) == "function" then
+    local okC, _, cls = pcall(UnitClass, "player")
+    if okC and Text(cls) then
+      DS.data.class = cls
+    end
+  end
+  if type(GetNumSavedInstances) ~= "function" or type(GetSavedInstanceInfo) ~= "function" then
+    return
+  end
+  local okN, count = pcall(GetNumSavedInstances)
+  if not okN or not tonumber(count) then return end
+  local list = {}
+  for i = 1, tonumber(count) do
+    local okI, name, id, reset, _, locked, _, _, isRaid, _, diffName, numEnc, progress = pcall(GetSavedInstanceInfo, i)
+    if okI and Text(name) and name ~= "" and isRaid and locked and tonumber(reset) and tonumber(reset) > 0 then
+      list[#list + 1] = {
+        name = name,
+        id = tonumber(id),
+        expiresAt = now + tonumber(reset),
+        progress = tonumber(progress) or 0,
+        total = tonumber(numEnc) or 0,
+        diff = Text(diffName) and diffName or "",
+      }
+    end
+  end
+  DS.data.raidCDs = list
+  DS.data.raidCDUpdatedAt = now
+end
+
+function DS.AllRaidCDs(now)
+  now = now or time()
+  local out = {}
+  local chars = (DS.db and type(DS.db.chars) == "table") and DS.db.chars or {}
+  if not next(chars) and DS.data then
+    chars = { [DS.CharKey and DS.CharKey() or "当前角色"] = DS.data }
+  end
+  local curKey = DS.CharKey and DS.CharKey() or nil
+  for k, cd in pairs(chars) do
+    if type(cd) == "table" then
+      local lvl = tonumber(cd.level) or 0
+      local active = {}
+      for _, r in ipairs(type(cd.raidCDs) == "table" and cd.raidCDs or {}) do
+        if type(r) == "table" and (tonumber(r.expiresAt) or 0) > now then
+          active[#active + 1] = r
+        end
+      end
+      if lvl >= 60 or #active > 0 then
+        local short = k:match("^([^%-]+)") or k
+        out[#out + 1] = {
+          key = k,
+          name = short,
+          level = lvl,
+          class = cd.class,
+          isCur = (cd == DS.data) or (curKey and k == curKey),
+          cds = active,
+          updatedAt = cd.raidCDUpdatedAt,
+        }
+      end
+    end
+  end
+  table.sort(out, function(a, b)
+    if a.isCur ~= b.isCur then return a.isCur end
+    if #a.cds ~= #b.cds then return #a.cds > #b.cds end
+    return a.name < b.name
+  end)
+  return out
 end
