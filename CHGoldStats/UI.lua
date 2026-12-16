@@ -2128,7 +2128,11 @@ local function RaidLootTip(item)
   else
     lines[#lines + 1] = C.grey .. "掉落物品：暂无记录（击杀后 3 分钟内自动记录团队掉落）|r"
   end
-  lines[#lines + 1] = C.dim .. "Shift+右键：删除记录|r"
+  if #drops > 0 then
+    lines[#lines + 1] = C.dim .. "左键点击：查看掉落装备属性（多件可连点切换）  ·  Shift+右键：删除记录|r"
+  else
+    lines[#lines + 1] = C.dim .. "Shift+右键：删除记录|r"
+  end
   return lines
 end
 
@@ -5919,6 +5923,19 @@ local function BuildMain()
       end
       if button == "LeftButton" and self.recordKind == "raidLoot" then
         UI.OpenRaidPricePopup(self.record)
+        return
+      elseif button == "LeftButton" and self.recordKind == "bossKill" then
+        local drops = self.record.drops
+        if type(drops) == "table" and #drops > 0 then
+          self.dropCycle = ((self.dropCycle or 0) % #drops) + 1
+          local d = drops[self.dropCycle]
+          if d then
+            local link = d.link or (d.id and select(2, DS.ItemInfo(d.id))) or (d.id and ("item:" .. d.id))
+            if link and type(SetItemRef) == "function" then
+              pcall(SetItemRef, link, link, "LeftButton")
+            end
+          end
+        end
         return
       end
       if button ~= "RightButton" then
