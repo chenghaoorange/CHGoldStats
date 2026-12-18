@@ -5149,7 +5149,11 @@ local function BuildMain()
     DS.Slash(string.format("rule %d%s %d", nextPreset[1], suffix, nextPreset[2]))
   end)
   B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 538, -(Y.LOCK_TITLE - 2))
-  AttachTip(B.rule, { C.gold .. "爆本规则|r", "点击循环切换预设规则（更多自定义请点右上「设置」）" })
+  AttachTip(B.rule, {
+    C.gold .. "爆本规则预设|r",
+    "默认「无限服」：全账号五人本共享 2次/60分（出本/重置起算）",
+    "玩怀旧服(5次/时)或正式服(10次/时)可点此切换或进「设置」修改",
+  })
 
   -- 全本共享名额条：每个名额一格（绿=空闲，金=本内进行中，红=冷却中）
   do
