@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "1.3.1"
+  return "2.4.0"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -179,60 +179,49 @@ function DS.Try(where, fn)
   end
 end
 
--- 铜币写成“3金20银”（英文客户端为“3g 20s”）。signed 为真时正数前面带 +
+-- 金额统一精确到“银”（四舍五入舍弃铜，如“3金20银” / 英文“3g 20s”）。signed 为真时正数前面带 +
 function DS.Money(copper, signed)
-  copper = math.floor((tonumber(copper) or 0) + 0.5)
-  local sign = copper < 0 and "-" or ((signed and copper > 0) and "+" or "")
-  copper = math.abs(copper)
-  local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+  copper = tonumber(copper) or 0
+  local isNeg = copper < 0
+  local totalSilver = math.floor((math.abs(copper) + 50) / 100)
+  local sign = ""
+  if totalSilver > 0 then
+    sign = isNeg and "-" or (signed and "+" or "")
+  end
+  local g, s = math.floor(totalSilver / 100), totalSilver % 100
   local loc = DS.LocaleMode and DS.LocaleMode() or (DS.IsEnglish and DS.IsEnglish() and "enUS" or "zhCN")
   if loc == "enUS" then
     if g > 0 then
-      if c == 0 and s == 0 then
+      if s == 0 then
         return string.format("%s%dg", sign, g)
-      elseif c == 0 then
-        return string.format("%s%dg %ds", sign, g, s)
       end
-      return string.format("%s%dg %ds %dc", sign, g, s, c)
-    elseif s > 0 then
-      if c == 0 then
-        return string.format("%s%ds", sign, s)
-      end
-      return string.format("%s%ds %dc", sign, s, c)
+      return string.format("%s%dg %ds", sign, g, s)
     end
-    return string.format("%s%dc", sign, c)
+    return string.format("%s%ds", sign, s)
   end
   local unitS = loc == "zhTW" and "銀" or "银"
-  local unitC = loc == "zhTW" and "銅" or "铜"
   if g > 0 then
-    if c == 0 and s == 0 then
+    if s == 0 then
       return string.format("%s%d金", sign, g)
-    elseif c == 0 then
-      return string.format("%s%d金%d%s", sign, g, s, unitS)
     end
-    return string.format("%s%d金%d%s%d%s", sign, g, s, unitS, c, unitC)
-  elseif s > 0 then
-    if c == 0 then
-      return string.format("%s%d%s", sign, s, unitS)
-    end
-    return string.format("%s%d%s%d%s", sign, s, unitS, c, unitC)
+    return string.format("%s%d金%d%s", sign, g, s, unitS)
   end
-  return string.format("%s%d%s", sign, c, unitC)
+  return string.format("%s%d%s", sign, s, unitS)
 end
 
--- 金币/小时这类数字：12.3金（英文客户端为 12.3g）；不足 1 金写成银
+-- 金币/小时这类折算数字：12.3金（英文客户端为 12.3g）；不足 1 金四舍五入写成银，彻底舍弃铜
 function DS.Gold(copper)
   copper = tonumber(copper) or 0
   local loc = DS.LocaleMode and DS.LocaleMode() or (DS.IsEnglish and DS.IsEnglish() and "enUS" or "zhCN")
   local en = loc == "enUS"
   local unitS = loc == "zhTW" and "銀" or "银"
-  local unitC = loc == "zhTW" and "銅" or "铜"
   if math.abs(copper) >= 10000 then
     return string.format(en and "%.1fg" or "%.1f金", copper / 10000)
-  elseif math.abs(copper) >= 100 then
-    return string.format(en and "%.0fs" or ("%.0f" .. unitS), copper / 100)
   end
-  return string.format(en and "%dc" or ("%d" .. unitC), math.floor(copper + 0.5)) -- 折合出来的数带小数（比如每小时 1.8 铜），四舍五入
+  local isNeg = copper < 0
+  local s = math.floor((math.abs(copper) + 50) / 100)
+  local sign = (isNeg and s > 0) and "-" or ""
+  return string.format(en and "%s%ds" or ("%s%d" .. unitS), sign, s)
 end
 
 -- 83 秒 -> "1:23"；超过一小时 -> "1:02:03"；负数钳制为 0（避免 -1 % 60 变成 59:59 回卷）
@@ -245,30 +234,26 @@ function DS.Clock(secs)
   return string.format("%d:%02d", m, s)
 end
 
--- 原生金银铜币图标格式（UI 专用，大幅减少“金/银/铜”文字视觉干扰）
+-- 原生金银币图标格式（UI 专用，彻底舍弃铜币单位，减少视觉干扰）
 function DS.MoneyIcon(copper, signed, iconSize)
-  copper = math.floor((tonumber(copper) or 0) + 0.5)
+  copper = tonumber(copper) or 0
   local sz = tonumber(iconSize) or 11
-  local sign = copper < 0 and "-" or ((signed and copper > 0) and "+" or "")
-  copper = math.abs(copper)
-  local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+  local isNeg = copper < 0
+  local totalSilver = math.floor((math.abs(copper) + 50) / 100)
+  local sign = ""
+  if totalSilver > 0 then
+    sign = isNeg and "-" or (signed and "+" or "")
+  end
+  local g, s = math.floor(totalSilver / 100), totalSilver % 100
   local ig = string.format("|TInterface\\MoneyFrame\\UI-GoldIcon:%d:%d:0:0|t", sz, sz)
   local is = string.format("|TInterface\\MoneyFrame\\UI-SilverIcon:%d:%d:0:0|t", sz, sz)
-  local ic = string.format("|TInterface\\MoneyFrame\\UI-CopperIcon:%d:%d:0:0|t", sz, sz)
   if g > 0 then
-    if s == 0 and c == 0 then
+    if s == 0 then
       return string.format("%s%d%s", sign, g, ig)
-    elseif c == 0 then
-      return string.format("%s%d%s %d%s", sign, g, ig, s, is)
     end
-    return string.format("%s%d%s %d%s %d%s", sign, g, ig, s, is, c, ic)
-  elseif s > 0 then
-    if c == 0 then
-      return string.format("%s%d%s", sign, s, is)
-    end
-    return string.format("%s%d%s %d%s", sign, s, is, c, ic)
+    return string.format("%s%d%s %d%s", sign, g, ig, s, is)
   end
-  return string.format("%s%d%s", sign, c, ic)
+  return string.format("%s%d%s", sign, s, is)
 end
 
 -- 获取魔兽原生裁剪后的物品图标内联标签（安全兼容零售/无限/离线环境）
@@ -2734,41 +2719,82 @@ end
       end
     end)
   end
-  -- 5c. 邮箱收款（拍卖行售出邮件 / 玩家邮寄金币）
-  local function HookMailTake(mailIndex)
-    if type(GetInboxInvoiceInfo) == "function" then
-      local okI, invType, itemName, playerName, _, _, _, _, _, _, _, count = pcall(GetInboxInvoiceInfo, mailIndex)
-      if okI and invType == "seller" and Text(itemName) and itemName ~= "" then
-        local c = tonumber(count) or 1
-        local itemID
-        if type(GetInboxItemLink) == "function" then
-          local okL, link = pcall(GetInboxItemLink, mailIndex, 1)
-          if okL and Text(link) then
-            itemID = tonumber(link:match("|Hitem:(%-?%d+)"))
-          end
-        end
-        local detail = "拍卖行售出 " .. itemName .. (c > 1 and (" ×" .. c) or "")
-        DS.NoteIncomeHint("auction", detail, itemID, c, nil, itemName)
-        return
+  -- 5c. 邮箱收款/取件（区分拍卖成功收款 vs 拍卖行撤销/到期/被超退回）
+  local function IsAuctionReturnMail(subject, sender, invType)
+    if invType == "seller" then
+      return false
+    end
+    local sub = Text(subject) and subject or ""
+    if sub ~= "" then
+      if sub:find("拍卖成功", 1, true) or sub:find("Auction successful", 1, true) then
+        return false
+      end
+      if sub:find("拍卖已取消", 1, true) or sub:find("拍卖取消", 1, true) or sub:find("已取消拍卖", 1, true)
+        or sub:find("拍卖已过期", 1, true) or sub:find("拍卖过期", 1, true) or sub:find("拍卖流拍", 1, true)
+        or sub:find("竞拍被超过", 1, true) or sub:find("出价被超过", 1, true)
+        or sub:find("Auction cancelled", 1, true) or sub:find("Auction canceled", 1, true)
+        or sub:find("Auction expired", 1, true) or sub:find("Outbid", 1, true) then
+        return true
       end
     end
+    local snd = Text(sender) and sender or ""
+    if snd:find("拍卖行", 1, true) or snd:find("Auction House", 1, true) then
+      return true
+    end
+    return false
+  end
+  local function HookMailTake(mailIndex)
+    DS.lastMailAt = time()
+    local invType, itemName, count
+    if type(GetInboxInvoiceInfo) == "function" then
+      local okI, it, iname, _, _, _, _, _, _, _, _, cnt = pcall(GetInboxInvoiceInfo, mailIndex)
+      if okI then
+        invType, itemName, count = it, iname, cnt
+      end
+    end
+    local sender, subject
     if type(GetInboxHeaderInfo) == "function" then
-      local okH, _, _, sender, subject = pcall(GetInboxHeaderInfo, mailIndex)
-      if okH and Text(subject) and subject ~= "" then
-        if subject:find("拍卖成功", 1, true) or subject:find("Auction successful", 1, true) then
-          local itemName = subject:match("拍卖成功：(.+)$") or subject:match("拍卖成功:%s*(.+)$") or subject:match("Auction successful:%s*(.+)$")
-          DS.NoteIncomeHint("auction", subject, nil, 1, nil, itemName)
-          return
+      local okH, _, _, snd, sub = pcall(GetInboxHeaderInfo, mailIndex)
+      if okH then
+        sender, subject = snd, sub
+      end
+    end
+    if IsAuctionReturnMail(subject, sender, invType) then
+      DS.lastMailReturnAt = time()
+      DS.lastIncomeHint = nil
+      return
+    end
+    DS.lastMailReturnAt = nil
+    if invType == "seller" and Text(itemName) and itemName ~= "" then
+      local c = tonumber(count) or 1
+      local itemID
+      if type(GetInboxItemLink) == "function" then
+        local okL, link = pcall(GetInboxItemLink, mailIndex, 1)
+        if okL and Text(link) then
+          itemID = tonumber(link:match("|Hitem:(%-?%d+)"))
         end
-        if Text(sender) and sender ~= "" then
-          DS.NoteIncomeHint("mail", "收到邮件：" .. sender .. "（" .. subject .. "）")
-          return
-        end
+      end
+      local detail = "拍卖行售出 " .. itemName .. (c > 1 and (" ×" .. c) or "")
+      DS.NoteIncomeHint("auction", detail, itemID, c, nil, itemName)
+      return
+    end
+    if Text(subject) and subject ~= "" then
+      if subject:find("拍卖成功", 1, true) or subject:find("Auction successful", 1, true) then
+        local sName = subject:match("拍卖成功：(.+)$") or subject:match("拍卖成功:%s*(.+)$") or subject:match("Auction successful:%s*(.+)$")
+        DS.NoteIncomeHint("auction", subject, nil, 1, nil, sName)
+        return
+      end
+      if Text(sender) and sender ~= "" then
+        DS.NoteIncomeHint("mail", "收到邮件：" .. sender .. "（" .. subject .. "）")
+        return
       end
     end
   end
   if type(TakeInboxMoney) == "function" then
     pcall(hooksecurefunc, "TakeInboxMoney", HookMailTake)
+  end
+  if type(TakeInboxItem) == "function" then
+    pcall(hooksecurefunc, "TakeInboxItem", HookMailTake)
   end
   if type(AutoLootMailItem) == "function" then
     pcall(hooksecurefunc, "AutoLootMailItem", HookMailTake)
@@ -4806,6 +4832,16 @@ function DS.OnMoney()
     end
     return
   end
+  -- 拍卖行撤销/到期/竞拍被超退回的金币不计入今日收入和净盈余，仅同步余额基准
+  if delta > 0 and DS.lastMailReturnAt and (nowTime - DS.lastMailReturnAt) <= 3
+    and (FrameShown("MailFrame") or (DS.lastMailAt and nowTime - DS.lastMailAt <= 3)) then
+    DS.lastMailReturnAt = nil
+    if l then
+      l.lastMoney = now
+    end
+    DS.Refresh()
+    return
+  end
   local cat = MoneyCategory(delta)
   -- 收支分离：delta > 0 记入收入（永远 >= 0），delta < 0 记入花费并记录明细
   if l then
@@ -5058,6 +5094,10 @@ function DS.OnLoot(msg)
   local run = DS.data and DS.data.current
   local inDungeon = run and run.inside
   local nowTime = time()
+  -- 邮箱打开或刚从邮箱取件时（含副本内随身邮箱），绝不将取出的物品计入拾取价值或掉落
+  if FrameShown("MailFrame") or (DS.lastMailAt and nowTime - DS.lastMailAt <= 3) then
+    return
+  end
   local canFarm = (not run) and (not Where()) and (DS.db and DS.db.settings and DS.db.settings.farmEnabled ~= false)
     and not FrameShown("MailFrame") and not FrameShown("MerchantFrame")
     and not FrameShown("AuctionFrame") and not FrameShown("AuctionHouseFrame")
@@ -5989,7 +6029,7 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
   local s = DS.db and DS.db.settings or DEFAULT_SETTINGS
   local minCopper = math.max(10000, (tonumber(s.bankAlertMinGold) or 5) * 10000)
   local pctThresh = math.max(5, tonumber(s.bankAlertPct) or 20)
-  local bankItems, mailItems = {}, {}
+  local bankItems, mailItems, bagItems = {}, {}, {}
   local mailGold, cashGold = 0, 0
   local snapMap = {}
   local updatedAt = nil
@@ -6010,6 +6050,21 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
   local function mergeChar(charData)
     if type(charData) ~= "table" then return end
     cashGold = cashGold + latestLedgerMoney(charData)
+    if charData == DS.data then
+      local curBag = type(overrideBagCounts) == "table" and overrideBagCounts or ScanBagItemCounts()
+      for id, cnt in pairs(curBag) do
+        if (tonumber(cnt) or 0) > 0 then
+          bagItems[id] = (bagItems[id] or 0) + (tonumber(cnt) or 0)
+        end
+      end
+    elseif type(charData.bag) == "table" and type(charData.bag.items) == "table" then
+      for sid, q in pairs(charData.bag.items) do
+        local id, cnt = tonumber(sid), tonumber(q) or 0
+        if id and cnt > 0 then
+          bagItems[id] = (bagItems[id] or 0) + cnt
+        end
+      end
+    end
     local b = charData.bank
     if type(b) == "table" and type(b.items) == "table" then
       if b.updatedAt and (not updatedAt or b.updatedAt > updatedAt) then
@@ -6129,9 +6184,8 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
     return a.id < b.id
   end)
 
-  local bagCounts = type(overrideBagCounts) == "table" and overrideBagCounts or ScanBagItemCounts()
   local bagMatTotal, bagAllTotal = 0, 0
-  for id, cnt in pairs(bagCounts) do
+  for id, cnt in pairs(bagItems) do
     if cnt > 0 then
       local isMat = DS.IsMaterialItem(id)
       local p = SellableUnitPrice(id, isMat)
