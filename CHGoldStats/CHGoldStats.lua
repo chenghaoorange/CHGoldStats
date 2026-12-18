@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.2"
+  return "2.4.3"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -58,6 +58,7 @@ local DEFAULT_SETTINGS = {
   farmIdle = 300, -- 野外 Farm 超过多少秒无拾取自动停止（默认 5 分钟）
   vendorWindow = 300, -- 出本后多少秒内在商人处卖店/修装备，自动归入刚打完的那一趟（默认 5 分钟）
   tradeSkillHelper = true, -- 打开专业技能窗口时自动显示 Top 5 盈利配方侧边小助手
+  itemTooltip = true, -- 是否在物品鼠标提示底部追加 CH账本 库存/制造/均价/附魔信息
   lockWarn = true, -- 全本共享名额用尽 / 释放时在屏幕中央弹出醒目提示
   releaseLead = 1, -- 名额释放前多少分钟提前提醒（0 为不提前提醒）
   hudScale = 1, -- 常驻面板缩放倍率（0.8 ~ 1.3）

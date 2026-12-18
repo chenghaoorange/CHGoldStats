@@ -3086,6 +3086,7 @@ local function RefreshSettingsUI()
   c.hudMode:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   c.hudLock:SetText("位置：" .. (s.hudLocked and (C.green .. "已锁定|r") or (C.grey .. "可拖动|r")))
   c.minimap:SetText("小地图按钮：" .. OnOff(s.minimapBtn ~= false))
+  c.itemTip:SetText("物品提示：" .. OnOff(s.itemTooltip ~= false))
   local sc = tonumber(s.hudScale) or 1
   for _, v in ipairs({ 80, 90, 100, 110, 125 }) do
     Pick(c["scale" .. v], math.abs(sc * 100 - v) < 1, v .. "%")
@@ -3418,6 +3419,9 @@ function UI.ShowSettings()
         ApplyHudAlpha()
       end)
     end
+    PutBtn("itemTip", "", RX, 368, 148, function()
+      s().itemTooltip = s().itemTooltip == false and true or false
+    end, { C.gold .. "物品鼠标提示信息|r", "关闭后不再在物品提示框底部追加「CH账本 库存 / 制造 / 均价 / 附魔」" })
 
     -- 底部：数据维护
     Rule(settingsFrame, 18, 414, W - 36, C.border[1], C.border[2], C.border[3], 0.35)
@@ -5758,6 +5762,9 @@ local function AppendBankTooltipLine(tooltip, itemID)
   if not tooltip or not itemID or not DS.ready then
     return
   end
+  if DS.db and DS.db.settings and DS.db.settings.itemTooltip == false then
+    return
+  end
   local curPrice = (DS.CurrentAssetPrice and DS.CurrentAssetPrice(itemID)) or (DS.ItemPrice and DS.ItemPrice(itemID)) or nil
 
   -- 1. 银行 / 邮箱实时库存
@@ -5985,7 +5992,7 @@ if not tooltipHooked then
       local spellID = link:match("enchant:(%d+)")
       local rec = DS.FindEnchantRecipe(link, spellID)
       if rec then
-        if spellID then
+        if spellID and (not DS.db or not DS.db.settings or DS.db.settings.itemTooltip ~= false) then
           UI.AppendEnchantTooltip(tooltip, rec)
           tooltip:Show()
         end
