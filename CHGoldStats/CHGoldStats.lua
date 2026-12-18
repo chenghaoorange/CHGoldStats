@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.1"
+  return "2.4.2"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -24,10 +24,10 @@ _G.CHGoldStats = DS
 local PREFIX = "|cff33ccff[CH账本]|r "
 
 local DEFAULT_SETTINGS = {
-  limit = 2, -- 无限服默认：全本共享每 window 分钟 2 次，从最终离开/重置时刻起算
+  limit = 2, -- 无限服默认：全本共享每 window 分钟 2 次，从进本时刻起算 60 分钟释放
   window = 60, -- 计时的窗口，分钟
   lockByReset = false, -- 为 true 时按“每 window 分钟最多重置 limit 次”计算
-  lockByLeave = true, -- 为 true 时从每次最终离开/重置时刻起算 window 冷却（国服无限服实测：2次/60分，出本起算）
+  lockByLeave = false, -- 为 false 时从进本时刻起算 window 冷却（符合 1小时20分出本立刻能进、55分出本等5分的真实规则）
   lockGlobal = true, -- 为 true 时全账号跨所有五人本共享爆本限制（如厄运爆本后通灵也进不去）
   resetMinutes = 30, -- 副本无人状态下自然软重置时间（默认 30 分钟，超出后重新进本视作新进度）
   hud = "always", -- 面板：always 一直显示（默认），instance 只在副本里显示，off 不显示
@@ -399,7 +399,12 @@ function DS.OnLoaded()
     settings.lockByLeave = DEFAULT_SETTINGS.lockByLeave
     settings.lockGlobal = DEFAULT_SETTINGS.lockGlobal
     settings.lockByReset = DEFAULT_SETTINGS.lockByReset
+  elseif not settings.ruleMigV242 then
+    if settings.limit == 2 and settings.window == 60 and settings.lockGlobal == true and settings.lockByLeave == true then
+      settings.lockByLeave = false
+    end
   end
+  settings.ruleMigV242 = true
   if settings.hudRows ~= 3 then
     -- v0.7.1 面板精简：默认只保留标题、用时、今日收入、今日花费、每小时、副本计时，其余行默认隐藏（只迁移一次，且尊重玩家已手动选过的配置）
     local hidden = type(settings.hudHidden) == "table" and settings.hudHidden or {}
@@ -9012,7 +9017,7 @@ function DS.Slash(input)
       DS.Print(string.format("爆本规则改成：同一个副本 %d 分钟内最多进 %d 次。", s.window, s.limit))
       DS.Refresh()
     else
-      DS.Print("用法：/chgs rule 次数 分钟（如 /chgs rule 5 60），或 /chgs rule 2lg 60（无限服全本共享2次出本起算）。")
+      DS.Print("用法：/chgs rule 次数 分钟（如 /chgs rule 5 60），或 /chgs rule 2g 60（无限服全本共享2次进本起算）。")
     end
   elseif cmd == "share" then
     if rest == "" then

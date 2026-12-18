@@ -50,10 +50,10 @@ UI.BOSS_FILTERS = { "all", "raid", "party" }
 UI.BOSS_FILTER_LABEL = { all = "全部", raid = "仅团本", party = "五人本" }
 UI.bossKillFilter = "all"
 UI.mainQuery = ""
-local RULE_PRESETS = { { 5, 60, false, false, false }, { 10, 60, false, false, false }, { 3, 60, false, false, false }, { 2, 60, false, true, true }, { 1, 60, false, false, false } }
+local RULE_PRESETS = { { 5, 60, false, false, false }, { 10, 60, false, false, false }, { 3, 60, false, false, false }, { 2, 60, false, true, false }, { 1, 60, false, false, false } }
 -- 爆本规则预设（右键菜单、设置窗口共用）：limit, window, 出本起算, 全本共享
 UI.RULE_CHOICES = {
-  { key = "infinite", label = "无限服：全本共享 2次/60分（出本起算）", limit = 2, window = 60, leave = true, global = true },
+  { key = "infinite", label = "无限服：全本共享 2次/60分（进本起算）", limit = 2, window = 60, leave = false, global = true },
   { key = "classic", label = "怀旧服：同一副本 5次/60分", limit = 5, window = 60, leave = false, global = false },
   { key = "retail", label = "正式服：同一副本 10次/60分", limit = 10, window = 60, leave = false, global = false },
   { key = "strict", label = "严格：同一副本 1次/60分", limit = 1, window = 60, leave = false, global = false },
@@ -3282,7 +3282,7 @@ function UI.ShowSettings()
     local LX, LW = 18, 300
     Section("爆本规则（点一下切换）", LX, 50, LW)
     local short = {
-      infinite = "无限服 全本共享2次/时(出本算)",
+      infinite = "无限服 全本共享2次/时(进本算)",
       classic = "怀旧服 同副本5次/60分",
       retail = "正式服 同副本10次/60分",
       strict = "严格 同副本1次/60分",
@@ -3540,7 +3540,7 @@ function UI.RefreshMain()
   if B.hud then
     B.hud:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   end
-  if s.lockByLeave and s.lockGlobal then
+  if s.lockGlobal and s.limit == 2 and not s.lockByLeave then
     B.rule:SetText("无限 2次/时")
   elseif s.lockByLeave then
     B.rule:SetText(string.format("出本 %d分%d次", s.window, s.limit))
@@ -5151,7 +5151,7 @@ local function BuildMain()
   B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 538, -(Y.LOCK_TITLE - 2))
   AttachTip(B.rule, {
     C.gold .. "爆本规则预设|r",
-    "默认「无限服」：全账号五人本共享 2次/60分（出本/重置起算）",
+    "默认「无限服」：全账号五人本共享 2次/60分（进本起算）",
     "玩怀旧服(5次/时)或正式服(10次/时)可点此切换或进「设置」修改",
   })
 
