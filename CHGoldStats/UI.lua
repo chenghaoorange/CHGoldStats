@@ -1731,7 +1731,9 @@ local function ExpenseTip(ex)
     lines[#lines + 1] = string.format("明细：%s", DS.ResolveItemText(ex.detail or label))
   end
   lines[#lines + 1] = string.format("合计花费：%s", DS.Money(ex.amount or 0))
-  if not ex.char then
+  if ex.grouped then
+    lines[#lines + 1] = C.dim .. "已按天合并小额花费（大笔 >= 10金 单独列出）|r"
+  elseif not ex.char then
     lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条花费|r"
   end
   return lines
@@ -1791,7 +1793,9 @@ local function IncomeTip(inc)
       end
     end
   end
-  if not inc.char then
+  if inc.grouped then
+    lines[#lines + 1] = C.dim .. "已按天合并小额收入（大笔 >= 10金 单独列出）|r"
+  elseif not inc.char then
     lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条收入|r"
   end
   return lines
@@ -2460,6 +2464,59 @@ local function ApplyTab()
   page = 1
 end
 
+-- 收支展示聚合：大笔（>= bigCashGold 金，默认 10 金）单独列出；小额按「日期 + 类别 + 角色」分类合并统计
+local function GroupCashEntries(list, isIncome)
+  local thresh = math.max(1, (tonumber(DS.db and DS.db.settings and DS.db.settings.bigCashGold) or 10)) * 10000
+  local labels = isIncome and DS.INCOME_LABEL or DS.EXPENSE_LABEL
+  local out, buckets = {}, {}
+  for _, rec in ipairs(list or {}) do
+    local amt = math.abs(tonumber(rec.amount) or 0)
+    if amt >= thresh then
+      out[#out + 1] = rec
+    else
+      local dayStr = date("%Y-%m-%d", rec.at or 0)
+      local kind = rec.kind or "other"
+      local who = rec.char or ""
+      local key = dayStr .. "|" .. kind .. "|" .. who
+      local b = buckets[key]
+      if not b then
+        local label = (labels and labels[kind]) or (isIncome and "其他收入" or "其他花费")
+        b = {
+          at = rec.at or 0,
+          amount = 0,
+          kind = kind,
+          char = rec.char,
+          count = 0,
+          sub = {},
+          grouped = true,
+          label = label,
+          detail = label,
+        }
+        buckets[key] = b
+        out[#out + 1] = b
+      end
+      b.amount = b.amount + (tonumber(rec.amount) or 0)
+      if (rec.at or 0) > (b.at or 0) then
+        b.at = rec.at
+      end
+      local n = math.max(1, tonumber(rec.count) or 1)
+      b.count = b.count + n
+      if #b.sub < 30 then
+        b.sub[#b.sub + 1] = {
+          text = rec.detail or b.label,
+          count = n,
+          amount = tonumber(rec.amount) or 0,
+        }
+      end
+      b.detail = string.format("%s · 汇总（%d 笔）", b.label, b.count)
+    end
+  end
+  table.sort(out, function(a, b)
+    return (a.at or 0) < (b.at or 0)
+  end)
+  return out
+end
+
 local function RefreshList()
   local data = DS.data
   local total
@@ -2519,7 +2576,7 @@ local function RefreshList()
     local t = DS.Totals("all")
     main.count:SetText(string.format("%d 个副本  ·  %s", total, DS.Money(t.real, true)))
   elseif tab == "incomes" then
-    local rawList = FilterMainList("incomes", DS.AllIncomes(allChars, incomeFilter))
+    local rawList = GroupCashEntries(FilterMainList("incomes", DS.AllIncomes(allChars, incomeFilter)), true)
     local sum, maxAmt = 0, 0
     for _, inc in ipairs(rawList) do
       local amt = inc.amount or 0
@@ -2538,9 +2595,9 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%d 笔  收入 %s", total, DS.Money(sum, true)))
+    main.count:SetText(string.format("%d 项  收入 %s", total, DS.Money(sum, true)))
   elseif tab == "expenses" then
-    local rawList = FilterMainList("expenses", DS.AllExpenses(allChars, expenseFilter))
+    local rawList = GroupCashEntries(FilterMainList("expenses", DS.AllExpenses(allChars, expenseFilter)), false)
     local sum, maxAmt = 0, 0
     for _, ex in ipairs(rawList) do
       local amt = ex.amount or 0
@@ -2559,7 +2616,7 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%d 笔  花费 %s", total, DS.Money(sum)))
+    main.count:SetText(string.format("%d 项  花费 %s", total, DS.Money(sum)))
   elseif tab == "trades" then
     local rawList = FilterMainList("trades", DS.AllTrades(allChars))
     local sumNet, maxAmt = 0, 0
@@ -5531,7 +5588,7 @@ local function BuildMain()
       if button ~= "RightButton" then
         return
       end
-      if self.recordKind == "auctionItem" or self.record.char then
+      if self.recordKind == "auctionItem" or self.record.char or self.record.grouped then
         return
       end
       local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown()
