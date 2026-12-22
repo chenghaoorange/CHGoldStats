@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.4"
+  return "2.4.5"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -2042,7 +2042,7 @@ local function StripBrackets(s)
 end
 
 -- 持久化配方制造成本（跨角色共享，供批量制造/小号代卖/历史补全使用）
-function DS.SaveCraftRecipeCost(itemID, itemName, unitCost, mats, profName)
+function DS.SaveCraftRecipeCost(itemID, itemName, unitCost, mats, profName, madeQty)
   if not DS.db then return end
   local u = math.floor((tonumber(unitCost) or 0) + 0.5)
   if u <= 0 then return end
@@ -2050,10 +2050,13 @@ function DS.SaveCraftRecipeCost(itemID, itemName, unitCost, mats, profName)
   local id = tonumber(itemID)
   local clean = StripBrackets(itemName)
   local prev = (id and DS.db.craftCosts["id:" .. id]) or (clean and clean ~= "" and DS.db.craftCosts["name:" .. clean]) or nil
+  local made = tonumber(madeQty) or (type(prev) == "table" and tonumber(prev.made)) or 1
+  if made < 1 then made = 1 end
   local entry = {
     itemID = id,
     name = clean,
     cost = u,
+    made = made,
     mats = type(mats) == "table" and mats or (type(prev) == "table" and prev.mats or nil),
     prof = (Text(profName) and profName ~= "" and profName) or (type(prev) == "table" and prev.prof or nil),
     at = time(),
@@ -3073,7 +3076,7 @@ function DS.ScanTradeSkillCosts()
         end
         local unitCost = math.floor(total / made + 0.5)
         if unitCost > 0 and (outID or Text(skillName)) then
-          DS.SaveCraftRecipeCost(outID, Text(link) and link or skillName, unitCost, mats, profName)
+          DS.SaveCraftRecipeCost(outID, Text(link) and link or skillName, unitCost, mats, profName, made)
           scanned = scanned + 1
         end
       end
@@ -3995,57 +3998,73 @@ function DS.CraftProfitRanking(onlyProfitable, knownMode)
         end
       end
       if matchActive and (not useKnown or known) then
-      local cost = tonumber(entry.cost) or 0
-      local liveMats = {}
-      if type(entry.mats) == "table" and #entry.mats > 0 then
-        local sum = 0
-        local allValid = true
-        for _, m in ipairs(entry.mats) do
-          local mid = tonumber(m.id)
-          local cnt = tonumber(m.count) or 0
-          if mid and cnt > 0 then
-            local u, src = DS.MaterialUnitCost(mid)
-            if (u or 0) <= 0 then
-              allValid = false
-              u = tonumber(m.unit) or 0
+        -- 过滤拾取绑定(BoP=1)或任务物品(4)，这些成品无法在拍卖行出售
+        local info = DS.GetItemInfo and DS.GetItemInfo(id) or nil
+        local bindType = info and info.bindType
+        local tradable = (bindType ~= 1 and bindType ~= 4)
+        local cost = 0
+        local allValid = false
+        local liveMats = {}
+        local made = math.max(1, tonumber(entry.made) or 1)
+        if tradable and type(entry.mats) == "table" and #entry.mats > 0 then
+          local sum = 0
+          allValid = true
+          for _, m in ipairs(entry.mats) do
+            local mid = tonumber(m.id)
+            local cnt = tonumber(m.count) or 0
+            if cnt > 0 then
+              if not mid then
+                allValid = false
+              else
+                local u, src = DS.MaterialUnitCost(mid)
+                if (u or 0) <= 0 then
+                  u = tonumber(m.unit) or 0
+                  src = m.src
+                end
+                if (u or 0) <= 0 then
+                  -- 有任意一种材料完全缺少价格时，绝不能当 0 算导致虚高暴利
+                  allValid = false
+                else
+                  sum = sum + u * cnt
+                end
+                liveMats[#liveMats + 1] = {
+                  id = mid,
+                  name = m.name or DS.ItemName(mid),
+                  count = cnt,
+                  unit = u,
+                  src = src or m.src or "缓存",
+                }
+              end
             end
-            sum = sum + u * cnt
-            liveMats[#liveMats + 1] = {
-              id = mid,
-              name = m.name or DS.ItemName(mid),
-              count = cnt,
-              unit = u,
-              src = src or m.src or "缓存",
+          end
+          if allValid and sum > 0 then
+            cost = math.floor(sum / made + 0.5)
+          end
+        end
+        local sellPrice, sellSrc = nil, nil
+        if tradable and allValid and cost > 0 then
+          sellPrice, sellSrc = DS.CurrentAssetPrice(id)
+        end
+        if tradable and allValid and cost > 0 and sellPrice and sellPrice > 0 then
+          local netSell = math.floor(sellPrice * 0.95 + 0.5)
+          local profit = netSell - cost
+          local margin = profit * 100 / cost
+          if not onlyProfitable or profit > 0 then
+            out[#out + 1] = {
+              itemID = id,
+              name = entry.name or DS.ItemName(id),
+              prof = entry.prof,
+              known = known,
+              cost = cost,
+              sellPrice = sellPrice,
+              sellSrc = sellSrc or "拍卖行",
+              netSell = netSell,
+              profit = profit,
+              margin = margin,
+              mats = #liveMats > 0 and liveMats or entry.mats,
             }
           end
         end
-        if sum > 0 and allValid then
-          cost = math.floor(sum + 0.5)
-        elseif sum > 0 and cost <= 0 then
-          cost = math.floor(sum + 0.5)
-        end
-      end
-      local sellPrice, sellSrc = DS.CurrentAssetPrice(id)
-      if cost > 0 and sellPrice and sellPrice > 0 then
-        local netSell = math.floor(sellPrice * 0.95 + 0.5)
-        local profit = netSell - cost
-        local margin = profit * 100 / cost
-        if not onlyProfitable or profit > 0 then
-          out[#out + 1] = {
-            itemID = id,
-            name = entry.name or DS.ItemName(id),
-            prof = entry.prof,
-            known = known,
-            cost = cost,
-            sellPrice = sellPrice,
-            sellSrc = sellSrc or "拍卖行",
-            netSell = netSell,
-            profit = profit,
-            margin = margin,
-            mats = #liveMats > 0 and liveMats or entry.mats,
-          }
-        end
-      end
       end
     end
   end
