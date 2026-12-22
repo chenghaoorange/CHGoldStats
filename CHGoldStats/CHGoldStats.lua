@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.3"
+  return "2.4.4"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -246,15 +246,15 @@ function DS.MoneyIcon(copper, signed, iconSize)
     sign = isNeg and "-" or (signed and "+" or "")
   end
   local g, s = math.floor(totalSilver / 100), totalSilver % 100
-  local ig = string.format("|TInterface\\MoneyFrame\\UI-GoldIcon:%d:%d:0:0|t", sz, sz)
-  local is = string.format("|TInterface\\MoneyFrame\\UI-SilverIcon:%d:%d:0:0|t", sz, sz)
+  local ig = string.format("|TInterface\\MoneyFrame\\UI-GoldIcon:%d:%d:1:0|t", sz, sz)
+  local is = string.format("|TInterface\\MoneyFrame\\UI-SilverIcon:%d:%d:1:0|t", sz, sz)
   if g > 0 then
     if s == 0 then
-      return string.format("%s%d%s", sign, g, ig)
+      return string.format("%s%d %s", sign, g, ig)
     end
-    return string.format("%s%d%s %d%s", sign, g, ig, s, is)
+    return string.format("%s%d %s %d %s", sign, g, ig, s, is)
   end
-  return string.format("%s%d%s", sign, s, is)
+  return string.format("%s%d %s", sign, s, is)
 end
 
 -- 获取魔兽原生裁剪后的物品图标内联标签（安全兼容零售/无限/离线环境）

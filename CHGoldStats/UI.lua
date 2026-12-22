@@ -3086,7 +3086,7 @@ local function RefreshSettingsUI()
   c.hudMode:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   c.hudLock:SetText("位置：" .. (s.hudLocked and (C.green .. "已锁定|r") or (C.grey .. "可拖动|r")))
   c.minimap:SetText("小地图按钮：" .. OnOff(s.minimapBtn ~= false))
-  c.itemTip:SetText("物品提示：" .. OnOff(s.itemTooltip ~= false))
+  c.itemTip:SetText("物品提示（库存/制造/均价/附魔）：" .. OnOff(s.itemTooltip ~= false))
   local sc = tonumber(s.hudScale) or 1
   for _, v in ipairs({ 80, 90, 100, 110, 125 }) do
     Pick(c["scale" .. v], math.abs(sc * 100 - v) < 1, v .. "%")
@@ -3419,7 +3419,7 @@ function UI.ShowSettings()
         ApplyHudAlpha()
       end)
     end
-    PutBtn("itemTip", "", RX, 368, 148, function()
+    PutBtn("itemTip", "", RX, 368, RW, function()
       s().itemTooltip = s().itemTooltip == false and true or false
     end, { C.gold .. "物品鼠标提示信息|r", "关闭后不再在物品提示框底部追加「CH账本 库存 / 制造 / 均价 / 附魔」" })
 
@@ -3497,7 +3497,7 @@ function UI.RefreshMain()
   RefreshTop(DS.data.current)
   if main.totalAssetBtn and main.totalAssetVal and DS.TotalAssetsValue then
     local totalAll = DS.TotalAssetsValue(true) or 0
-    main.totalAssetVal:SetText(C.gold .. DS.MoneyIcon(totalAll, false, 13) .. "|r")
+    main.totalAssetVal:SetText(C.gold .. DS.MoneyIcon(totalAll, false, 12) .. "|r")
     if main.kpiAssetTrend and DS.AssetTrend then
       local t7 = DS.AssetTrend(7)
       if t7 and t7.hasHistory and t7.deltaPct then
@@ -3531,8 +3531,15 @@ function UI.RefreshMain()
         end
       end
       if main.totalAssetLabel then
+        local function ShortG(v)
+          v = tonumber(v) or 0
+          if math.abs(v) >= 10000 then
+            return string.format("%d金", math.floor(v / 10000 + 0.5))
+          end
+          return DS.Gold(v)
+        end
         main.totalAssetLabel:SetText(string.format("%s现金 %s|r · %s银行 %s|r · %s包/邮 %s|r",
-          C.gold, DS.Gold(cash), C.blue, DS.Gold(bankV), C.green, DS.Gold(bagV + mailV)))
+          C.gold, ShortG(cash), C.blue, ShortG(bankV), C.green, ShortG(bagV + mailV)))
       end
     end
   end
