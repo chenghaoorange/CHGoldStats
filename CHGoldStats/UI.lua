@@ -721,6 +721,29 @@ local function ApplyHudAlpha(hover)
 end
 
 -- 常驻面板悬停速览：精简呈现今日核心收支与资产构成
+-- 将银行/背包/邮箱总价值前 5 的物品及所在角色分布追加到悬停提示
+local function AppendTop5AssetsLines(lines, bs)
+  local top5 = bs and bs.top5
+  if type(top5) ~= "table" or #top5 == 0 then
+    return
+  end
+  lines[#lines + 1] = C.header .. "当前价值前 5 物品（含角色分布）：|r"
+  for i, it in ipairs(top5) do
+    local ownerParts = {}
+    for _, o in ipairs(it.owners or {}) do
+      local locParts = {}
+      if (o.bank or 0) > 0 then locParts[#locParts + 1] = "银×" .. o.bank end
+      if (o.bag or 0) > 0 then locParts[#locParts + 1] = "包×" .. o.bag end
+      if (o.mail or 0) > 0 then locParts[#locParts + 1] = "邮×" .. o.mail end
+      local locStr = table.concat(locParts, " ")
+      ownerParts[#ownerParts + 1] = string.format("%s(%s)", o.char or "?", locStr)
+    end
+    local ownerText = #ownerParts > 0 and ("  " .. C.dim .. table.concat(ownerParts, " · ") .. "|r") or ""
+    lines[#lines + 1] = string.format("  %d. %s ×%d  %s%s|r%s",
+      i, DS.ItemName(it.id), it.count or 0, C.gold, DS.Money(it.totalPrice or 0), ownerText)
+  end
+end
+
 local function HudHoverLines()
   local now = time()
   local bag = DS.BagLedger("today", now)
@@ -740,6 +763,7 @@ local function HudHoverLines()
     lines[#lines + 1] = string.format("角色资产 %s %s(现 %s · 银 %s · 包/邮 %s)|r",
       CoinText(bs.totalAssetsValue or 0), C.dim, DS.Gold(bs.cashGold or 0), DS.Gold(bs.bankAllTotal or 0),
       DS.Gold((bs.bagAllTotal or 0) + (bs.mailAllTotal or 0)))
+    AppendTop5AssetsLines(lines, bs)
   end
   if unsoldItems and #unsoldItems > 0 then
     AppendUnsoldLines(lines, unsoldItems, 5)
@@ -4983,23 +5007,7 @@ local function BankHoverLines()
     string.format("现金金币：%s%s|r   材料合计：%s%s|r   总资产：%s%s|r",
       C.gold, DS.Money(bs.cashGold or 0), C.green, DS.Money(bs.totalMatValue or 0), C.gold, DS.Money(bs.totalAssetsValue or 0)),
   }
-  local shown = 0
-  for _, it in ipairs(bs.items or {}) do
-    if it.isHigh or it.isAlert then
-      if shown == 0 then
-        lines[#lines + 1] = C.header .. "银行高价值物品库存：|r"
-      end
-      local pctStr = ""
-      if it.isAlert then
-        local sign = (it.pct or 0) >= 0 and "+" or ""
-        local col = (it.pct or 0) >= 0 and C.green or C.red
-        pctStr = string.format(" %s(%s%.0f%%)|r", col, sign, it.pct or 0)
-      end
-      lines[#lines + 1] = string.format("  %s ×%d  %s%s|r%s", DS.ItemName(it.id), it.count or 0, C.gold, DS.Money(it.totalPrice or 0), pctStr)
-      shown = shown + 1
-      if shown >= 6 then break end
-    end
-  end
+  AppendTop5AssetsLines(lines, bs)
   lines[#lines + 1] = C.dim .. "点击打开银行物价与库存监控面板|r"
   return lines
 end
@@ -5139,6 +5147,7 @@ local function BuildMain()
         lines[#lines + 1] = string.format("近30天净值：%s%s%s|r", c30, DS.Money(t30.delta, true), p30)
       end
     end
+    AppendTop5AssetsLines(lines, bs)
     lines[#lines + 1] = C.dim .. "点击查看详细物品清单与物价波动|r"
     return lines
   end)

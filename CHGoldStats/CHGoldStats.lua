@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.6"
+  return "2.4.7"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -2439,7 +2439,7 @@ function DS.ResolveUnsoldItemID(query)
 end
 
 -- 扫描指定容器编号列表的所有物品数量映射
-local function ScanContainerList(bagIDs)
+local function ScanContainerList(bagIDs, skipBound)
   local counts = {}
   local getNumSlots = (type(C_Container) == "table" and C_Container.GetContainerNumSlots) or GetContainerNumSlots
   local getInfo = (type(C_Container) == "table" and C_Container.GetContainerItemInfo) or nil
@@ -2452,17 +2452,28 @@ local function ScanContainerList(bagIDs)
     local okN, slots = pcall(getNumSlots, bag)
     slots = okN and tonumber(slots) or 0
     for slot = 1, slots do
-      local id, qty
+      local id, qty, isBound
       if type(getInfo) == "function" then
         local ok, info = pcall(getInfo, bag, slot)
         if ok and type(info) == "table" then
           id = tonumber(info.itemID)
           qty = tonumber(info.stackCount) or 1
+          isBound = info.isBound == true
         end
       elseif type(GetContainerItemInfo) == "function" then
         local ok, _, stackCount = pcall(GetContainerItemInfo, bag, slot)
         if ok then
           qty = tonumber(stackCount) or 1
+        end
+      end
+      if skipBound and not isBound and type(ItemLocation) == "table" and type(ItemLocation.CreateFromBagAndSlot) == "function"
+        and type(C_Item) == "table" and type(C_Item.IsBound) == "function" then
+        local okLoc, loc = pcall(ItemLocation.CreateFromBagAndSlot, bag, slot)
+        if okLoc and loc then
+          local okB, b = pcall(C_Item.IsBound, loc)
+          if okB and b == true then
+            isBound = true
+          end
         end
       end
       if not id and type(getID) == "function" then
@@ -2477,7 +2488,7 @@ local function ScanContainerList(bagIDs)
           id = tonumber(link:match("|Hitem:(%-?%d+)"))
         end
       end
-      if id and (qty or 1) > 0 then
+      if id and (qty or 1) > 0 and (not skipBound or not isBound) then
         counts[id] = (counts[id] or 0) + (qty or 1)
       end
     end
@@ -2486,16 +2497,16 @@ local function ScanContainerList(bagIDs)
 end
 
 -- 扫描当前背包所有物品的数量映射（用于商人卖店差值扣减与背包材料估值）
-local function ScanBagItemCounts()
+local function ScanBagItemCounts(skipBound)
   local list = {}
   local maxBag = tonumber(rawget(_G, "NUM_BAG_SLOTS")) or 4
   for bag = 0, maxBag do
     list[#list + 1] = bag
   end
-  return ScanContainerList(list)
+  return ScanContainerList(list, skipBound)
 end
 
--- 扫描银行主栏位及银行扩展包的物品数量映射（兼容经典 BANK_CONTAINER=-1 与新版 CharacterBankTab）
+-- 扫描银行主栏位及银行扩展包的可出售物品数量映射（skipBound=true 自动过滤灵魂绑定装备）
 local function ScanBankItemCounts()
   local list = {}
   local seen = {}
@@ -2517,7 +2528,7 @@ local function ScanBankItemCounts()
       addBag(enum.BagIndex["CharacterBankTab_" .. i])
     end
   end
-  return ScanContainerList(list)
+  return ScanContainerList(list, true)
 end
 
 local merchantBagSnap = nil
@@ -6056,9 +6067,28 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
   local minCopper = math.max(10000, (tonumber(s.bankAlertMinGold) or 5) * 10000)
   local pctThresh = math.max(5, tonumber(s.bankAlertPct) or 20)
   local bankItems, mailItems, bagItems = {}, {}, {}
+  local itemOwners = {}
   local mailGold, cashGold = 0, 0
   local snapMap = {}
   local updatedAt = nil
+  local function addOwner(id, charName, loc, cnt)
+    if not id or not charName or cnt <= 0 then return end
+    itemOwners[id] = itemOwners[id] or {}
+    local o = itemOwners[id][charName]
+    if not o then
+      o = { char = charName, bank = 0, bag = 0, mail = 0, total = 0 }
+      itemOwners[id][charName] = o
+    end
+    o[loc] = (o[loc] or 0) + cnt
+    o.total = (o.total or 0) + cnt
+  end
+  local function shortName(charKey)
+    if type(charKey) ~= "string" or charKey == "" then
+      local cur = DS.CharKey and DS.CharKey() or ""
+      return (cur:match("^([^%-]+)") or cur)
+    end
+    return (charKey:match("^([^%-]+)") or charKey)
+  end
   local function latestLedgerMoney(charData)
     if charData == DS.data then
       local cur = GetMoneySafe()
@@ -6073,14 +6103,17 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
     end
     return latestMoney
   end
-  local function mergeChar(charData)
+  local function mergeChar(charData, charKey)
     if type(charData) ~= "table" then return end
+    local who = shortName(charKey)
     cashGold = cashGold + latestLedgerMoney(charData)
     if charData == DS.data then
-      local curBag = type(overrideBagCounts) == "table" and overrideBagCounts or ScanBagItemCounts()
+      local curBag = type(overrideBagCounts) == "table" and overrideBagCounts or ScanBagItemCounts(true)
       for id, cnt in pairs(curBag) do
-        if (tonumber(cnt) or 0) > 0 then
-          bagItems[id] = (bagItems[id] or 0) + (tonumber(cnt) or 0)
+        local q = tonumber(cnt) or 0
+        if q > 0 then
+          bagItems[id] = (bagItems[id] or 0) + q
+          addOwner(id, who, "bag", q)
         end
       end
     elseif type(charData.bag) == "table" and type(charData.bag.items) == "table" then
@@ -6088,6 +6121,7 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
         local id, cnt = tonumber(sid), tonumber(q) or 0
         if id and cnt > 0 then
           bagItems[id] = (bagItems[id] or 0) + cnt
+          addOwner(id, who, "bag", cnt)
         end
       end
     end
@@ -6100,6 +6134,7 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
         local id, cnt = tonumber(sid), tonumber(q) or 0
         if id and cnt > 0 then
           bankItems[id] = (bankItems[id] or 0) + cnt
+          addOwner(id, who, "bank", cnt)
         end
       end
     end
@@ -6114,6 +6149,7 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
           local id, cnt = tonumber(sid), tonumber(q) or 0
           if id and cnt > 0 then
             mailItems[id] = (mailItems[id] or 0) + cnt
+            addOwner(id, who, "mail", cnt)
           end
         end
       end
@@ -6128,27 +6164,40 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
     end
   end
   if filterCharKey and DS.db and type(DS.db.chars) == "table" and DS.db.chars[filterCharKey] then
-    mergeChar(DS.db.chars[filterCharKey])
+    mergeChar(DS.db.chars[filterCharKey], filterCharKey)
   elseif allChars and DS.db and type(DS.db.chars) == "table" then
-    for _, charData in pairs(DS.db.chars) do
-      mergeChar(charData)
+    for ck, charData in pairs(DS.db.chars) do
+      mergeChar(charData, ck)
     end
   else
-    mergeChar(DS.data)
+    mergeChar(DS.data, DS.CharKey and DS.CharKey() or nil)
   end
 
   local allStoredIds = {}
   for id in pairs(bankItems) do allStoredIds[id] = true end
   for id in pairs(mailItems) do allStoredIds[id] = true end
 
-  -- 统一可变量/可出售物品估值：材料全部计入；拾绑(BoP)按商人收购价算且 >=5G 计入；装绑(BoE)/不绑定物品按实时当前市场价 >=5G 计入
-  local function SellableUnitPrice(id)
+  -- 统一可出售物品估值：
+  --   1. 拾绑(BoP=1)/任务物品(4)取消价值统计（返回 0）；灵魂绑定物品在扫描阶段已 skipBound 过滤
+  --   2. 非材料类物品若拍卖价扣 5% 手续费后相对商店价利润过小（不好卖），自动按商店收购价保守估值
+  local function SellableUnitPrice(id, isMat)
     local info = DS.GetItemInfo(id)
     local bind = info and info.bindType
     if bind == 1 or bind == 4 then
-      return DS.VendorPrice(id), "vendor"
+      return 0, nil
     end
-    return DS.CurrentAssetPrice(id)
+    local p, src = DS.CurrentAssetPrice(id)
+    local v = DS.VendorPrice and DS.VendorPrice(id) or 0
+    if not p or p <= 0 then
+      return v, v > 0 and "vendor" or nil
+    end
+    if src ~= "vendor" and v > 0 and not isMat then
+      local netAH = p * 0.95
+      if netAH <= v * 1.35 or (netAH - v) < 10000 then
+        return v, "vendor"
+      end
+    end
+    return p, src
   end
 
   local matCosts = (DS.data and type(DS.data.matCosts) == "table") and DS.data.matCosts or nil
@@ -6160,7 +6209,7 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
     local mCnt = mailItems[id] or 0
     local cnt = bCnt + mCnt
     local isMat = DS.IsMaterialItem(id)
-    local p, src = SellableUnitPrice(id)
+    local p, src = SellableUnitPrice(id, isMat)
     if p and p > 0 and cnt > 0 then
       local bTot = math.floor(p * bCnt + 0.5)
       local mTot = math.floor(p * mCnt + 0.5)
@@ -6230,6 +6279,48 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
   local mailAllTotal = mailItemsTotal + mailGold
   local totalAssetsValue = cashGold + bankAllTotal + bagAllTotal + mailAllTotal
 
+  -- 计算全位置（银行+背包+邮箱）价值 Top 5 物品及角色分布
+  local allIdsForTop = {}
+  for id in pairs(bankItems) do allIdsForTop[id] = true end
+  for id in pairs(bagItems) do allIdsForTop[id] = true end
+  for id in pairs(mailItems) do allIdsForTop[id] = true end
+  local topAll = {}
+  for id in pairs(allIdsForTop) do
+    local bCnt = bankItems[id] or 0
+    local bgCnt = bagItems[id] or 0
+    local mCnt = mailItems[id] or 0
+    local cnt = bCnt + bgCnt + mCnt
+    if cnt > 0 then
+      local isMat = DS.IsMaterialItem(id)
+      local p = SellableUnitPrice(id, isMat)
+      if p and p > 0 then
+        local tot = math.floor(p * cnt + 0.5)
+        if isMat or tot >= minCopper then
+          local owners = {}
+          for _, o in pairs(itemOwners[id] or {}) do
+            owners[#owners + 1] = o
+          end
+          table.sort(owners, function(a, b) return (a.total or 0) > (b.total or 0) end)
+          topAll[#topAll + 1] = {
+            id = id,
+            count = cnt,
+            unitPrice = p,
+            totalPrice = tot,
+            owners = owners,
+          }
+        end
+      end
+    end
+  end
+  table.sort(topAll, function(a, b)
+    if a.totalPrice ~= b.totalPrice then return a.totalPrice > b.totalPrice end
+    return a.id < b.id
+  end)
+  local top5 = {}
+  for i = 1, math.min(5, #topAll) do
+    top5[i] = topAll[i]
+  end
+
   return {
     bankMatTotal = bankMatTotal,
     bagMatTotal = bagMatTotal,
@@ -6243,6 +6334,7 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
     totalAssetsValue = totalAssetsValue,
     alertCount = alertCount,
     items = list,
+    top5 = top5,
     updatedAt = updatedAt,
   }
 end
