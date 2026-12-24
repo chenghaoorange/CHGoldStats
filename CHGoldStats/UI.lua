@@ -1584,7 +1584,7 @@ end
 
 local function HistoryTip(rec)
   local f = DS.Figures(rec)
-  local lines = { string.format("%s   %s", DS.RunTitle(rec), date("%Y-%m-%d %H:%M", rec.at)) }
+  local lines = { string.format("%s   %s%s", DS.RunTitle(rec), date("%Y-%m-%d %H:%M", rec.at), rec.char and ("   " .. rec.char) or "") }
   lines[#lines + 1] = string.format("用时 %s（这一回进了 %d 次本）", DS.Clock(rec.secs), rec.entries or 1)
   if f.short then
     lines[#lines + 1] = string.format("收入 %s。不到 %d 分钟，不计入平均用时、最快一次和每小时", DS.Money(f.real, true), tonumber(DS.db.settings.shortMinutes) or 3)
@@ -1923,7 +1923,7 @@ end
 
 -- 高价值掉落的一行和它的提示。估价用的是拍卖行的最低一口价（扣过手续费），和“等价物”用的保守价不一样
 local function ValuableTip(v)
-  local lines = { date("%Y-%m-%d %H:%M", v.at) }
+  local lines = { date("%Y-%m-%d %H:%M", v.at) .. (v.char and ("   " .. v.char) or "") }
   lines[#lines + 1] = string.format("在%s拾到 %d 件", v.name or "副本", v.n or 1)
   if v.from == "epic" then
     lines[#lines + 1] = string.format("紫色品质默认收录（参考保底价 %s，可在设置中关闭）", DS.Money(v.price or 0))
@@ -2008,7 +2008,7 @@ local function FillAuctionItem(row, item, maxProfit)
 end
 
 local function FarmTip(rec)
-  local lines = { date("%Y-%m-%d %H:%M", rec.at or 0) .. "   " .. (rec.name or "野外区域") }
+  local lines = { date("%Y-%m-%d %H:%M", rec.at or 0) .. (rec.char and ("   " .. rec.char) or "") .. "   " .. (rec.name or "野外区域") }
   lines[#lines + 1] = string.format("用时 %s，拾取 %d 件物品", DS.Clock(rec.secs or 0), rec.itemCount or DS.ItemCount(rec))
   lines[#lines + 1] = string.format("直接金币 %s   拾取参考 %s", DS.Money(rec.coin or 0, true), DS.Money(rec.loot or 0))
   for _, item in ipairs(rec.items or {}) do
@@ -2545,7 +2545,7 @@ local function RefreshList()
   local data = DS.data
   local total
   if tab == "history" then
-    local rawRuns = data.runs or {}
+    local rawRuns = DS.AllRuns and DS.AllRuns(allChars) or (data.runs or {})
     local isFiltered = (UI.historyFilter ~= "all") or (DS.Trim(UI.mainQuery or "") ~= "")
     if isFiltered then
       local filtered = FilterMainList("history", rawRuns)
@@ -2570,10 +2570,9 @@ local function RefreshList()
     else
       total = #rawRuns
       page = math.max(1, math.min(page, math.ceil(total / ROWS)))
-      local sorted = UI.listSort.col and ApplyMainListSort("history", rawRuns, false) or nil
+      local list = ApplyMainListSort("history", rawRuns, true)
       for i = 1, ROWS do
-        local idx = (page - 1) * ROWS + i
-        local rec = sorted and sorted[idx] or RunAt(idx)
+        local rec = list[(page - 1) * ROWS + i]
         rows[i].tip = nil
         if rec then
           FillHistory(rows[i], rec)
@@ -2581,11 +2580,11 @@ local function RefreshList()
           rows[i]:Hide()
         end
       end
-      local t = DS.Totals("all") -- 主窗口的合计是全部记录
+      local t = DS.Totals("all", time(), allChars) -- 随「当前角色 / 全部角色」视角联动
       main.count:SetText(string.format("%d 次  ·  %s", total, DS.Money(t.real, true)))
     end
   elseif tab == "summary" then
-    local list = ApplyMainListSort("summary", FilterMainList("summary", DS.Summary()), false)
+    local list = ApplyMainListSort("summary", FilterMainList("summary", DS.Summary(allChars)), false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
     for i = 1, ROWS do
@@ -2597,7 +2596,7 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    local t = DS.Totals("all")
+    local t = DS.Totals("all", time(), allChars)
     main.count:SetText(string.format("%d 个副本  ·  %s", total, DS.Money(t.real, true)))
   elseif tab == "incomes" then
     local rawList = GroupCashEntries(FilterMainList("incomes", DS.AllIncomes(allChars, incomeFilter)), true)
@@ -2664,7 +2663,7 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%d 笔  ·  净收支 %s", total, DS.Money(sumNet, true)))
   elseif tab == "valuables" then
-    local rawList = FilterMainList("valuables", data.valuables or {})
+    local rawList = FilterMainList("valuables", DS.AllValuables and DS.AllValuables(allChars) or (data.valuables or {}))
     local sum = 0
     for _, v in ipairs(rawList) do
       sum = sum + (v.v or 0)
@@ -2704,7 +2703,7 @@ local function RefreshList()
     end
     main.count:SetText(string.format("%s %s  待售 %d件", st.craftProfit >= 0 and "盈" or "亏", DS.Money(math.abs(st.craftProfit)), st.pendingCount))
   elseif tab == "farms" then
-    local rawList = FilterMainList("farms", (DS.data and DS.data.farms) or {})
+    local rawList = FilterMainList("farms", DS.AllFarms and DS.AllFarms(allChars) or ((DS.data and DS.data.farms) or {}))
     local sumVal, maxVal = 0, 0
     for _, f in ipairs(rawList) do
       local v = (f.coin or 0) + (f.loot or 0)

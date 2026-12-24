@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.7"
+  return "2.4.8"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -6889,12 +6889,57 @@ end
 -- 返回 { secs, bosses, items, coin, quest, loot, total, count, partial, short, rated, rateSecs, ratedTotal, perHour }，
 -- partial 为真表示这里面还包含着一趟没打完的；
 -- perHour（每小时）只按不太短的趟算：rated 是这样的趟数，rateSecs 是它们的用时，ratedTotal 是它们的预估收益
-function DS.Totals(which, now)
+-- 通用跨角色列表收集（allChars 为真时汇总全部角色并附带短角色名 char）
+local function CollectCharList(allChars, fieldName)
+  local out = {}
+  local function push(list, charName)
+    for _, rec in ipairs(list or {}) do
+      if type(rec) == "table" then
+        if charName then
+          local copy = {}
+          for k, v in pairs(rec) do copy[k] = v end
+          copy.char = charName
+          out[#out + 1] = copy
+        else
+          out[#out + 1] = rec
+        end
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for key, charData in pairs(DS.db.chars) do
+      if type(charData) == "table" then
+        local shortChar = key:match("^([^%-]+)")
+        push(charData[fieldName], shortChar and DS.Trim(shortChar) or key)
+      end
+    end
+    table.sort(out, function(a, b)
+      return (a.at or 0) < (b.at or 0)
+    end)
+  else
+    push(DS.data and DS.data[fieldName], nil)
+  end
+  return out
+end
+
+function DS.AllRuns(allChars)
+  return CollectCharList(allChars, "runs")
+end
+
+function DS.AllValuables(allChars)
+  return CollectCharList(allChars, "valuables")
+end
+
+function DS.AllFarms(allChars)
+  return CollectCharList(allChars, "farms")
+end
+
+function DS.Totals(which, now, allChars)
   which = which or "run"
   now = now or time()
   local data = DS.data or {}
   local run = data.current
-  local runs = data.runs or {}
+  local runs = allChars and DS.AllRuns(true) or (data.runs or {})
   -- “这个副本”：正在打的那个；没在打就看最后一次打完的是哪个
   local last = runs[#runs]
   local group = run and DS.Group(run.name) or (last and DS.Group(last.name)) or nil
@@ -6965,22 +7010,34 @@ function DS.Totals(which, now)
         add(DS.Figures(rec))
       end
     end
-    if which == "all" and type(data.archivedDays) == "table" then
-      for _, d in pairs(data.archivedDays) do
-        t.secs = t.secs + (d.secs or 0)
-        t.bosses = t.bosses + (d.bosses or 0)
-        t.items = t.items + (d.items or 0)
-        t.coin = t.coin + (d.coin or 0)
-        t.quest = t.quest + (d.quest or 0)
-        t.vendorLoot = t.vendorLoot + (d.vendorLoot or 0)
-        t.loot = t.loot + (d.loot or 0)
-        t.count = t.count + (d.count or 0)
-        t.short = t.short + (d.short or 0)
-        t.rated = t.rated + (d.rated or 0)
-        t.rateSecs = t.rateSecs + (d.rateSecs or 0)
-        t.ratedYield = t.ratedYield + (d.ratedYield or 0)
-        t.ratedReal = t.ratedReal + (d.ratedReal or 0)
-        t.ratedTotal = t.ratedTotal + (d.ratedTotal or 0)
+    if which == "all" then
+      local sources = {}
+      if allChars and DS.db and type(DS.db.chars) == "table" then
+        for _, cd in pairs(DS.db.chars) do
+          if type(cd) == "table" and type(cd.archivedDays) == "table" then
+            sources[#sources + 1] = cd.archivedDays
+          end
+        end
+      elseif type(data.archivedDays) == "table" then
+        sources[1] = data.archivedDays
+      end
+      for _, arch in ipairs(sources) do
+        for _, d in pairs(arch) do
+          t.secs = t.secs + (d.secs or 0)
+          t.bosses = t.bosses + (d.bosses or 0)
+          t.items = t.items + (d.items or 0)
+          t.coin = t.coin + (d.coin or 0)
+          t.quest = t.quest + (d.quest or 0)
+          t.vendorLoot = t.vendorLoot + (d.vendorLoot or 0)
+          t.loot = t.loot + (d.loot or 0)
+          t.count = t.count + (d.count or 0)
+          t.short = t.short + (d.short or 0)
+          t.rated = t.rated + (d.rated or 0)
+          t.rateSecs = t.rateSecs + (d.rateSecs or 0)
+          t.ratedYield = t.ratedYield + (d.ratedYield or 0)
+          t.ratedReal = t.ratedReal + (d.ratedReal or 0)
+          t.ratedTotal = t.ratedTotal + (d.ratedTotal or 0)
+        end
       end
     end
     if run and wanted(run) then
@@ -8682,9 +8739,9 @@ function DS.RunLine(rec)
 end
 
 -- 按副本汇总，次数多的排前面。共用爆本计时的几个分区合成一行。
-function DS.Summary()
+function DS.Summary(allChars)
   local by, order = {}, {}
-  local runs = (DS.data and DS.data.runs) or {}
+  local runs = allChars and DS.AllRuns(true) or ((DS.data and DS.data.runs) or {})
   for i = #runs, 1, -1 do
     local r = runs[i]
     local group = DS.Group(r.name)
