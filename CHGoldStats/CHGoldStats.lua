@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.9"
+  return "2.4.10"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -555,8 +555,15 @@ function DS.OnLogin()
     end
   end
   DS.RecordAssetSnapshot(now, false)
-  DS.CheckZone()
+  -- 不在 PLAYER_LOGIN 抢跑结算：此时 IsInInstance / GetInstanceInfo 可能尚未就绪，
+  -- 统一由 PLAYER_ENTERING_WORLD + 延迟补检 + Tick 兜底触发 CheckZone，避免误清副本状态或漏检
+  DS.zonePending = true
   if C_Timer and C_Timer.After then
+    C_Timer.After(1.0, function()
+      if DS.ready and DS.zonePending then
+        DS.CheckZone()
+      end
+    end)
     C_Timer.After(3, function()
       if DS.ready then
         DS.CheckBankPriceAlerts()
@@ -601,34 +608,45 @@ local LOGOUT_RESUME = 300 -- 秒：小退或退出游戏后，间隔小于 5 分
 
 local events -- 接事件的框，在文件末尾建出来
 
--- 人现在在不在一个要计时的副本里。战场、竞技场不算
+-- 人现在在不在一个要计时的副本里。战场、竞技场不算。
+-- 第二个返回值 pending=true 表示客户端已确认在副本里，但副本名/类型刚上线尚未就绪（需稍后重试，绝不能当作在副本外）
 local function Where()
   local ok, inInstance, instanceType = pcall(IsInInstance)
   if not ok or not inInstance then
-    return nil
+    return nil, false
   end
   -- 第 8 个返回值是副本编号：每个副本、每个分区都有自己的编号，比名字可靠
   -- （血色修道院的墓地区和教堂区，名字是一样的）
   -- 每一个返回值都可能是 secret（有的客户端里副本编号就是）：先问能不能用，不能用就当没有
   local okI, name, itype, _, diff, _, _, _, id = pcall(GetInstanceInfo)
-  if not okI or not Text(name) or name == "" then
-    return nil
+  if not okI then
+    name, itype, diff, id = nil, nil, nil, nil
   end
   if not Text(itype) then
     itype = instanceType
   end
-  if not Text(itype) then
-    return nil
+  if Text(itype) and (itype == "pvp" or itype == "arena" or itype == "none" or itype == "scenario") then
+    return nil, false
   end
-  if itype == "pvp" or itype == "arena" or itype == "none" or itype == "scenario" then
-    return nil
+  if not Text(name) or name == "" then
+    -- 刚进世界首帧 GetInstanceInfo() 偶尔为空：先用 GetRealZoneText 兜底
+    local fallback = ZoneText(GetRealZoneText)
+    if fallback ~= "" and Text(itype) and DS.IsInstanceType(itype) then
+      name = fallback
+    else
+      return nil, true
+    end
+  end
+  if not Text(itype) or not DS.IsInstanceType(itype) then
+    -- 已知在副本中但类型暂时未就绪（或为 secret），等待下一次重试
+    return nil, true
   end
   return {
     name = name,
     type = itype,
     diff = Text(diff) and DS.Trim(diff) or "",
     id = DS.Usable(id) and tonumber(id) or nil,
-  }
+  }, false
 end
 
 -- 是不是副本（五人本、团队本）。野外、战场、竞技场、场景都不算
@@ -1550,7 +1568,8 @@ local function Begin(info, first, noEntry)
   if noEntry then
     -- 不算又进了一次
   elseif first then
-    DS.Print(string.format("进游戏时你已经在%s里，从这里开始计时（这一回没有记入爆本次数）。", RunTitle(run)))
+    local minSec = math.max(10, tonumber(DS.db and DS.db.settings and DS.db.settings.minRun) or 60)
+    DS.Print(string.format("进游戏时你已经在%s里，已开始计时（停留满 %d 秒或有击杀/拾取将自动计入爆本；如只是上线离开请直接出本）。", RunTitle(run), minSec))
   else
     local sameCD = IsSameActiveCD(info, now, false)
     if sameCD then
@@ -1899,9 +1918,15 @@ function DS.CheckZone()
     return
   end
   DS.data = DS.data or DS.Data()
+  local info, pending = Where()
+  if pending then
+    -- 客户端已报告在副本内，但名称/类型尚未加载完成：保留 firstCheck 等待稍后重试，绝不误结算或漏检
+    DS.zonePending = true
+    return
+  end
+  DS.zonePending = false
   local first = DS.firstCheck
   DS.firstCheck = false
-  local info = Where()
   local run = DS.data.current
   local now = time()
   if info then
@@ -8853,6 +8878,18 @@ function DS.Tick()
   if craftReportBatch and (now - craftReportBatch.lastAt) >= 3 then
     FlushCraftReport()
   end
+  -- 副本位置兜底轮询：刚上线 API 延迟就绪、或当前认为在副本外但客户端实际已在副本内时立即补检
+  if not DS.manual then
+    local curRun = DS.data and DS.data.current
+    if DS.zonePending then
+      DS.CheckZone()
+    elseif not (curRun and curRun.inside) then
+      local okI, inInst, itype = pcall(IsInInstance)
+      if okI and inInst and (not Text(itype) or DS.IsInstanceType(itype)) then
+        DS.CheckZone()
+      end
+    end
+  end
   local run = DS.data and DS.data.current
   if run then
     if run.inside then
@@ -9123,7 +9160,30 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "UPDATE_INSTANCE_INFO" then
     if DS.UpdateRaidCDs then DS.UpdateRaidCDs() end
   elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
-    DS.CheckZone()
+    if event == "PLAYER_ENTERING_WORLD" then
+      DS.enteredWorld = true
+      if arg1 == true or arg2 == true then
+        DS.zonePending = true
+      end
+      DS.CheckZone()
+      if C_Timer and C_Timer.After then
+        for _, delay in ipairs({ 0.5, 1.5, 3.0 }) do
+          C_Timer.After(delay, function()
+            if DS.ready and not DS.manual then
+              local cur = DS.data and DS.data.current
+              if DS.zonePending or not (cur and cur.inside) then
+                local okI, inInst, itype = pcall(IsInInstance)
+                if okI and inInst and (not Text(itype) or DS.IsInstanceType(itype)) then
+                  DS.CheckZone()
+                end
+              end
+            end
+          end)
+        end
+      end
+    else
+      DS.CheckZone()
+    end
   elseif event == "PLAYER_REGEN_ENABLED" then
     -- 出战斗了。检查刚刚击杀的目标首领并补上战斗中限制的面板布局刷新
     DS.OnPlayerCombatEnd()
