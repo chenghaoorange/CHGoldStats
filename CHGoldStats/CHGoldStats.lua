@@ -1494,8 +1494,20 @@ local function IsSameActiveCD(info, now, isLogin)
   return cd
 end
 
+-- 切图时 GetMoney() 可能暂时返回 0。已有正余额时先沿用本次登录的基准，
+-- 否则下一笔拾取会把整包金币一起算进去。真正从 0 起步的角色照常统计。
+local zoneMoneyPending = false
+local function SyncZoneMoney()
+  local cur = GetMoneySafe()
+  zoneMoneyPending = (cur == nil or cur == 0) and (DS.lastMoney or 0) > 0
+  if not zoneMoneyPending then
+    DS.lastMoney = cur
+  end
+  return DS.lastMoney
+end
+
 -- 将已保存的历史记录（同 CD）重新还原为进行中的 run，避免同一 CD 被拆成多条记录
-local function ReopenRun(rec, info, sameCD, now)
+local function ReopenRun(rec, info, sameCD, now, curMoney)
   local items = {}
   local recorded = {}
   local vline = DS.ValuableLine()
@@ -1516,7 +1528,6 @@ local function ReopenRun(rec, info, sameCD, now)
   for _, bname in ipairs(bossNames) do
     bossDone[bname] = true
   end
-  local curMoney = GetMoneySafe()
   return {
     name = info.name, type = info.type, diff = info.diff, id = info.id or rec.id,
     startedAt = rec.at or now, cdFirstAt = rec.cdFirstAt or sameCD.firstAt or rec.at,
@@ -1553,7 +1564,7 @@ local function Begin(info, first, noEntry)
     DS.FinishFarm(false)
   end
   local now = time()
-  local curMoney = GetMoneySafe()
+  local curMoney = SyncZoneMoney()
   local run = {
     name = info.name, type = info.type, diff = info.diff, id = info.id,
     startedAt = now, secs = 0, syncAt = now, outsideSince = nil, inside = true,
@@ -1563,7 +1574,6 @@ local function Begin(info, first, noEntry)
   }
   DS.data.current = run
   RecordSubZone(run)
-  DS.lastMoney = curMoney
   DS.ApplyAutoSwitchScope(true)
   if noEntry then
     -- 不算又进了一次
@@ -1576,7 +1586,7 @@ local function Begin(info, first, noEntry)
       DS.ClearServerBlock()
       local prevRec = TakeSameCDRun(info, sameCD)
       if prevRec then
-        run = ReopenRun(prevRec, info, sameCD, now)
+        run = ReopenRun(prevRec, info, sameCD, now, curMoney)
         DS.data.current = run
         TouchEntryState(run, true, now)
         DS.Print(string.format("回到未重置的%s：合并入 %s 的记录继续统计（同一 CD 不拆开、不重复计入爆本）。", RunTitle(run), date("%H:%M", run.startedAt)))
@@ -1690,7 +1700,7 @@ local function Reenter(run)
   local leftAt = run.outsideSince
   run.inside, run.syncAt, run.outsideSince, run.leftWorldAt = true, now, nil, nil
   run.corpseRun, run.deadAt = nil, nil
-  DS.lastMoney = GetMoneySafe()
+  SyncZoneMoney()
   DS.ApplyAutoSwitchScope(true)
   DS.ClearServerBlock()
   local group = DS.Group(run.name)
@@ -1952,7 +1962,7 @@ function DS.CheckZone()
           run.syncAt = now
           run.inside, run.outsideSince, run.leftWorldAt = true, nil, nil
           TouchEntryState(run, true, now)
-          DS.lastMoney = GetMoneySafe()
+          SyncZoneMoney()
           DS.ApplyAutoSwitchScope(true)
         else
           -- 离线超过 5 分钟（如被系统送回副本门口仍在副本内）或上下线多次：
@@ -2015,7 +2025,7 @@ function DS.CheckZone()
       if run.leftWorldAt and gap < LOGOUT_RESUME then
         -- 短时间小退后上线人在副本外：先保留 20 秒缓冲（马上跑回本里可继续算，否则 20 秒后自动记进历史）
         run.inside, run.outsideSince, run.leftWorldAt = false, now, nil
-        DS.lastMoney = GetMoneySafe()
+        SyncZoneMoney()
         DS.ApplyAutoSwitchScope(false)
       else
         DS.FinishNow(run, run.leftWorldAt or now, true, run.leftWorldAt ~= nil)
@@ -5035,6 +5045,13 @@ end
 function DS.OnMoney()
   local now = GetMoneySafe()
   local last = DS.lastMoney
+  if zoneMoneyPending then
+    -- 读条期间重复通知的 0 不算花费；有明确来源的支出（如交易）仍可花到 0。
+    if not now or (now == 0 and last and MoneyCategory(-last) == "loot") then
+      return
+    end
+    zoneMoneyPending = false
+  end
   DS.lastMoney = now
   if not now then
     return
@@ -8873,6 +8890,10 @@ end
 function DS.Tick()
   if not DS.ready then
     return
+  end
+  -- 余额恢复不一定触发 PLAYER_MONEY。这里只结束等待，不抢先吃掉下一笔差额。
+  if zoneMoneyPending and (GetMoneySafe() or 0) > 0 then
+    zoneMoneyPending = false
   end
   local now = time()
   if craftReportBatch and (now - craftReportBatch.lastAt) >= 3 then
