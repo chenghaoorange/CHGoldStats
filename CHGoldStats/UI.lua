@@ -401,6 +401,10 @@ local function EntryTips(status, settings)
   if status.globalMode then
     tips[#tips + 1] = "全账号全五人本共享名额"
     local slots = status.activeSlots or {}
+    local byLeave = settings.lockByLeave == true
+    if status.serverBlocked and status.nextAt then
+      tips[#tips + 1] = C.red .. string.format("服务器已拒绝进本，受限至 %s", date("%H:%M", status.nextAt)) .. "|r"
+    end
     if #slots == 0 then
       tips[#tips + 1] = "当前没有正在占用的名额"
     else
@@ -408,25 +412,42 @@ local function EntryTips(status, settings)
         local name = (type(slot.name) == "string" and slot.name ~= "") and (" " .. slot.name) or ""
         local who = (type(slot.char) == "string" and slot.char ~= "") and (" · " .. slot.char) or ""
         tips[#tips + 1] = string.format("%s%s%s", slot.group or "?", name, who)
-        if slot.inside then
-          tips[#tips + 1] = string.format("  %s 进本（本内进行中，出本后 %d 分钟释放）", date("%H:%M", slot.at), slot.window or settings.window)
+        if byLeave then
+          if slot.inside then
+            tips[#tips + 1] = string.format("  %s 进本（本内进行中，出本后 %d 分钟释放）", date("%H:%M", slot.at), slot.window or settings.window)
+          else
+            tips[#tips + 1] = string.format("  %s 进 / %s 出 → %s 释放", date("%H:%M", slot.at), date("%H:%M", slot.leftAt or slot.at), date("%H:%M", slot.expiresAt))
+          end
         else
-          tips[#tips + 1] = string.format("  %s 进 / %s 出 → %s 释放", date("%H:%M", slot.at), date("%H:%M", slot.leftAt or slot.at), date("%H:%M", slot.expiresAt))
+          local tail = slot.expiresAt and date("%H:%M", slot.expiresAt) or "--:--"
+          if slot.leftAt then
+            tips[#tips + 1] = string.format("  %s 进 / %s 出 → %s 释放（进本起算）", date("%H:%M", slot.at), date("%H:%M", slot.leftAt), tail)
+          else
+            tips[#tips + 1] = string.format("  %s 进本 → %s 释放（进本起算）", date("%H:%M", slot.at), tail)
+          end
         end
       end
     end
-    tips[#tips + 1] = string.format("规则：%d 分钟内全账号最多 %d 个进度（%s）", settings.window, settings.limit, settings.lockByLeave and "出本/重置后计时" or "进本后计时")
+    tips[#tips + 1] = string.format("规则：%d 分钟内全账号最多 %d 个进度（%s）", settings.window, settings.limit, byLeave and "出本/重置后计时" or "进本后计时")
     return tips
   elseif status.slotRow then
+    local byLeave = settings.lockByLeave == true
     if status.char and status.char ~= "" then
       tips[#tips + 1] = "角色：" .. status.char
     end
-    if status.inside then
-      tips[#tips + 1] = string.format("%s 进本，当前仍在副本内", date("%m-%d %H:%M", status.at))
-      tips[#tips + 1] = string.format("出本或重置后 %d 分钟释放此名额", status.window or settings.window)
+    if byLeave then
+      if status.inside then
+        tips[#tips + 1] = string.format("%s 进本，当前仍在副本内", date("%m-%d %H:%M", status.at))
+        tips[#tips + 1] = string.format("出本或重置后 %d 分钟释放此名额", status.window or settings.window)
+      else
+        tips[#tips + 1] = string.format("进本：%s | 出本：%s", date("%H:%M", status.at), date("%H:%M", status.leftAt or status.at))
+        tips[#tips + 1] = string.format("释放：%s（共冷却 %d 分钟）", date("%H:%M", status.expiresAt), status.window or settings.window)
+      end
     else
-      tips[#tips + 1] = string.format("进本：%s | 出本：%s", date("%H:%M", status.at), date("%H:%M", status.leftAt or status.at))
-      tips[#tips + 1] = string.format("释放：%s（共冷却 %d 分钟）", date("%H:%M", status.expiresAt), status.window or settings.window)
+      tips[#tips + 1] = status.leftAt
+        and string.format("进本：%s | 出本/离线：%s", date("%m-%d %H:%M", status.at), date("%H:%M", status.leftAt))
+        or string.format("进本：%s（当前仍在副本内）", date("%m-%d %H:%M", status.at))
+      tips[#tips + 1] = string.format("释放：%s（进本后 %d 分钟释放）", date("%H:%M", status.expiresAt), status.window or settings.window)
     end
     tips[#tips + 1] = string.format("规则：占用全本共享名额（%d 分钟内最多 %d 次）", settings.window, settings.limit)
     local grpList = DS.data and DS.data.entries and status.group and DS.data.entries[status.group]
@@ -2891,10 +2912,12 @@ local function RefreshLock()
       sb.text:SetWidth(412 - limit * 30 - 6)
       local remain = math.max(0, (gAll.limit or 2) - (gAll.used or 0))
       local msg
-      if gAll.blocked and gAll.nextAt then
+      if gAll.serverBlocked and gAll.nextAt then
+        msg = string.format("%s服务器受限|r %s· %s 后可进 (%s)|r", C.red, C.grey, DS.Clock(math.max(0, gAll.nextAt - now)), date("%H:%M", gAll.nextAt))
+      elseif gAll.blocked and gAll.nextAt then
         msg = string.format("%s已爆本|r %s· %s 后可进 (%s)|r", C.red, C.grey, DS.Clock(math.max(0, gAll.nextAt - now)), date("%H:%M", gAll.nextAt))
       elseif gAll.blocked then
-        msg = string.format("%s名额已满|r %s· 出本后 %d分释放|r", C.red, C.grey, s.window)
+        msg = string.format("%s名额已满|r %s· %s后 %d分释放|r", C.red, C.grey, s.lockByLeave and "出本" or "进本", s.window)
       elseif remain == 1 and (gAll.limit or 2) > 1 then
         msg = string.format("%s可进 1 次|r", C.orange)
       else
@@ -2976,7 +2999,7 @@ local function RefreshLock()
         if line.delBtn then
           line.delBtn:Show()
         end
-        if status.inside then
+        if status.inside and s.lockByLeave then
           line.left:SetText(C.gold .. date("%H:%M", status.at) .. " 进本|r")
           line.at:SetText(C.grey .. "本内进行中|r")
           if line.progBar then
@@ -2987,7 +3010,11 @@ local function RefreshLock()
         else
           local rem = math.max(0, (status.expiresAt or now) - now)
           local winSec = math.max(60, (tonumber(s.window) or 60) * 60)
-          line.left:SetText(C.grey .. string.format("%s进 / %s出|r", date("%H:%M", status.at), date("%H:%M", status.leftAt or status.at)))
+          if status.leftAt then
+            line.left:SetText(C.grey .. string.format("%s进 / %s出|r", date("%H:%M", status.at), date("%H:%M", status.leftAt)))
+          else
+            line.left:SetText(C.gold .. date("%H:%M", status.at) .. " 进本|r")
+          end
           line.at:SetText(C.red .. string.format("%s 释放|r", date("%H:%M", status.expiresAt)))
           if line.progBar then
             local ratio = math.max(0.03, math.min(1, rem / winSec))

@@ -4,6 +4,18 @@
 
 ---
 
+## v2.4.9（2026-12-25）
+- **全面重构爆本监测边界场景（参考别爆本 / GearInsight 等规则）**：
+  - **修复副本内下线 ≥ 5 分钟传回门口及上下线多次**：完整保留原 `entryAt`、`entries` 与 `subZones`；按完整爆本窗口（60 分钟）保留名额，修复此前因 30 分钟软重置提前丢弃 `entryAt` 导致误补记 `2/2` 假爆本及 `entries` 归零的 Bug；离线超过 60 分钟上线仍在副本内时正确视为旧名额已释放。
+  - **修复离线后上线在副本外时的软重置时刻偏差**：`FinishNow` 正确记录真实离线时刻 `outsideSince = leftWorldAt`，避免误将上线时刻当成出本时刻导致软重置判定失灵。
+  - **修复过蓝门出本后 `leftWorldAt` 残留**：在 `Leave` 与 `Reenter` 中清除 `leftWorldAt`，防止回本后后续切图误触发“离线超过 5 分钟”强制分段。
+  - **新增队伍成员对比与本内退队识别**：参考 `GearInsight_Forever_Lockout`，A 队出本直接换进 B 队（全员无交集）或副本内退队后重进自动判定为新进度；有共同队友留存仍沿用旧进度。
+  - **新增账号级「服务器受限」标记（`lockBlockedUntil`）**：扩展暴雪拒本提示识别（`ERR_TOO_MANY_INSTANCES`、`TRANSFER_ABORT_TOO_MANY_INSTANCES`、`副本过多`、`too many instances`），被拒时立即在主窗口与常驻面板标为「服务器受限」并给出预计可进时间（漏记时兜底 30 分钟）；下次真实进本成功自动解除。
+  - **修复 `DS.Enter` 重进旧进度保护与重置消息过滤**：满额 `2/2` 强行进其他本绝不再篡改其他副本记录状态；`OnResetMessage` 自动排除“无法重置 / 不能重置 / cannot be reset”等失败提示。
+  - **统一「进本起算 / 出本起算」界面文案**：主窗口爆本槽位与悬停提示现严格跟随当前计时起点设置显示。
+
+---
+
 ## v2.4.8（2026-12-24）
 - **全面修复「全部角色」视角下 4 个页签仍只显示单号数据的问题**：
   - 新增 `DS.AllRuns(allChars)`、`DS.AllValuables(allChars)`、`DS.AllFarms(allChars)` 跨角色聚合方法，并升级 `DS.Summary(allChars)` 与 `DS.Totals(which, now, allChars)`（含归档天数汇总）。

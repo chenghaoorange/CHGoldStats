@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.8"
+  return "2.4.9"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -728,6 +728,80 @@ local function IsEntryStillInside(charKey, charData, e)
   return true
 end
 
+-- 清空服务器爆本受限标记（成功进入副本或超过受限时间时调用）
+function DS.ClearServerBlock()
+  if DS.db then
+    DS.db.lockBlockedUntil = nil
+    DS.db.lockBlockedReason = nil
+  end
+end
+
+-- 读取当前账号级服务器受限到期时刻（过期自动清除）
+function DS.GetServerBlockUntil(now)
+  now = now or time()
+  local u = DS.db and tonumber(DS.db.lockBlockedUntil) or nil
+  if u and u > now then
+    return u
+  end
+  if u and DS.db then
+    DS.db.lockBlockedUntil = nil
+    DS.db.lockBlockedReason = nil
+  end
+  return nil
+end
+
+-- 获取当前队伍/团队成员集合（不含自己，仅存内存不入存档，用于识别换队进新进度）
+local function GetGroupRoster()
+  local inRaid = type(IsInRaid) == "function" and IsInRaid()
+  local inGroup = type(IsInGroup) == "function" and IsInGroup()
+  if not (inRaid or inGroup) then
+    return nil
+  end
+  local set = {}
+  local me = type(UnitName) == "function" and UnitName("player") or nil
+  local pre, maxN = inRaid and "raid" or "party", inRaid and 40 or 4
+  for i = 1, maxN do
+    local ok, nm = pcall(UnitName, pre .. i)
+    if ok and Text(nm) and nm ~= "" and nm ~= me then
+      set[nm] = true
+    end
+  end
+  return set
+end
+
+-- 两个队伍名单是否完全换人（均单人=false；单人↔有队=true；全员无交集=true；有任意共同队友=false）
+local function RosterTotallyChanged(a, b)
+  if (a == nil) ~= (b == nil) then
+    return true
+  end
+  if a == nil then
+    return false
+  end
+  for k in pairs(a) do
+    if b[k] then
+      return false
+    end
+  end
+  return next(a) ~= nil or next(b) ~= nil
+end
+
+-- 检查某角色 entries[group] 中是否存在指定 entryAt 的未过期记录
+local function FindEntryByAt(charData, group, entryAt)
+  if not charData or not group or not entryAt or type(charData.entries) ~= "table" then
+    return nil
+  end
+  local list = charData.entries[group]
+  if type(list) ~= "table" then
+    return nil
+  end
+  for i = #list, 1, -1 do
+    if list[i].at == entryAt then
+      return list[i]
+    end
+  end
+  return nil
+end
+
 -- 全账号跨所有五人本共享的爆本状态（当设置 lockGlobal=true 时启用，如国服无限服/怀旧服全号全本共享限制）
 function DS.GlobalLockStatus(now)
   now = now or time()
@@ -839,6 +913,16 @@ function DS.GlobalLockStatus(now)
     nextAt = oldest and (oldest + window) or nil
     nextLeft = oldest and math.max(0, oldest + window - now) or 0
   end
+  local srvUntil = DS.GetServerBlockUntil(now)
+  local serverBlocked = false
+  if srvUntil then
+    serverBlocked = true
+    blocked = true
+    if not nextAt or srvUntil > nextAt then
+      nextAt = srvUntil
+      nextLeft = math.max(0, srvUntil - now)
+    end
+  end
   return {
     group = "全本共享",
     used = used,
@@ -850,6 +934,7 @@ function DS.GlobalLockStatus(now)
     window = window,
     last = lastAny,
     blocked = blocked,
+    serverBlocked = serverBlocked,
     nextAt = nextAt,
     nextLeft = nextLeft,
     resetLeft = 0,
@@ -915,6 +1000,16 @@ function DS.LockStatus(group, now)
     nextAt = oldest and (oldest + window) or nil
     nextLeft = oldest and math.max(0, oldest + window - now) or 0
   end
+  local srvUntil = DS.GetServerBlockUntil(now)
+  local serverBlocked = false
+  if srvUntil then
+    serverBlocked = true
+    blocked = true
+    if not nextAt or srvUntil > nextAt then
+      nextAt = srvUntil
+      nextLeft = math.max(0, srvUntil - now)
+    end
+  end
   -- 自动重置：副本在“这一轮”第一次进本的 resetMinutes 分钟后重置，之后再进去就是新的一轮。
   -- 进去一下就出来、隔一会儿又进去，只要离这一轮的第一次还不到 resetMinutes 分钟，算同一轮；
   -- 离上一次到期已经过了（或者服务器说了“已重置”）以后的第一次进本，才算新一轮。
@@ -950,8 +1045,9 @@ function DS.LockStatus(group, now)
     dungeon = DS.KnownDungeon(group)
   end
   return {
-    group = group, used = used, usedResets = usedResets, resetMode = byReset, limit = limit, window = window, last = last,
+    group = group, used = used, usedResets = usedResets, resetMode = byReset, leaveMode = byLeave, limit = limit, window = window, last = last,
     blocked = blocked,
+    serverBlocked = serverBlocked,
     nextAt = nextAt, -- 最近这一次过期的时刻
     nextLeft = nextLeft, -- 还有多久空出一次
     count = #list,
@@ -1056,8 +1152,13 @@ local function TouchEntryState(run, inside, nowTime)
         break
       end
     end
+    -- 明确指定了 entryAt 但记录已过期或被删除时，不要误改同副本其他记录
+    if not target then
+      return
+    end
+  else
+    target = list[#list]
   end
-  target = target or list[#list]
   if target then
     target.inside = inside and true or false
     if not inside then
@@ -1313,9 +1414,11 @@ local function SaveActiveCD(run, now)
     firstAt = firstAt, leftAt = now, corpseRun = run.corpseRun or nil,
     subZones = subZones,
   }
+  DS.cdRoster = DS.cdRoster or {}
+  DS.cdRoster[group] = GetGroupRoster()
 end
 
-local function IsSameActiveCD(info, now)
+local function IsSameActiveCD(info, now, isLogin)
   if not info or not DS.data or type(DS.data.activeCD) ~= "table" then
     return nil
   end
@@ -1332,12 +1435,31 @@ local function IsSameActiveCD(info, now)
   end
   if IsResetSince(group, cd.leftAt) then
     DS.data.activeCD[group] = nil
+    if DS.cdRoster then DS.cdRoster[group] = nil end
     return nil
   end
   local resetSecs = math.max(1, tonumber(DS.db and DS.db.settings and DS.db.settings.resetMinutes) or 30) * 60
   if cd.leftAt and now - cd.leftAt >= resetSecs then
     DS.data.activeCD[group] = nil
+    if DS.cdRoster then DS.cdRoster[group] = nil end
     return nil
+  end
+  -- 副本内退过队，或非登录重进时队伍成员已全部更换（如 A 队直接转进 B 队未经过单人状态），视作新进度
+  if not isLogin then
+    if DS.leftGroupInside then
+      DS.data.activeCD[group] = nil
+      if DS.cdRoster then DS.cdRoster[group] = nil end
+      DS.leftGroupInside = false
+      return nil
+    end
+    if DS.cdRoster and DS.cdRoster[group] ~= nil then
+      local curRoster = GetGroupRoster()
+      if RosterTotallyChanged(DS.cdRoster[group], curRoster) then
+        DS.data.activeCD[group] = nil
+        DS.cdRoster[group] = nil
+        return nil
+      end
+    end
   end
   -- 同名同 ID 多翼副本（如厄运东→厄运北）：不重置直接换门进另一个翼，按子区域识别为新进度
   if MULTI_WING_GROUPS[group] and type(cd.subZones) == "table" and next(cd.subZones) then
@@ -1430,8 +1552,9 @@ local function Begin(info, first, noEntry)
   elseif first then
     DS.Print(string.format("进游戏时你已经在%s里，从这里开始计时（这一回没有记入爆本次数）。", RunTitle(run)))
   else
-    local sameCD = IsSameActiveCD(info, now)
+    local sameCD = IsSameActiveCD(info, now, false)
     if sameCD then
+      DS.ClearServerBlock()
       local prevRec = TakeSameCDRun(info, sameCD)
       if prevRec then
         run = ReopenRun(prevRec, info, sameCD, now)
@@ -1440,12 +1563,16 @@ local function Begin(info, first, noEntry)
         DS.Print(string.format("回到未重置的%s：合并入 %s 的记录继续统计（同一 CD 不拆开、不重复计入爆本）。", RunTitle(run), date("%H:%M", run.startedAt)))
       else
         run.cdFirstAt = sameCD.firstAt
+        run.entries = math.max(1, run.entries or 1)
         TouchEntryState(run, true, now)
         DS.Print(string.format("回到未重置的%s：沿用 %s 的进本计时（同一 CD 不重复计入爆本）。", RunTitle(run), date("%H:%M", sameCD.firstAt or now)))
       end
     else
       if DS.data.activeCD then
         DS.data.activeCD[DS.Group(info.name)] = nil
+      end
+      if DS.cdRoster then
+        DS.cdRoster[DS.Group(info.name)] = nil
       end
       DS.Enter(run)
     end
@@ -1469,11 +1596,20 @@ end
 function DS.Enter(run)
   local now = time()
   local s = DS.db and DS.db.settings
+  -- 成功进入副本：说明服务器已放行，立即解除先前的“服务器受限”标记
+  DS.ClearServerBlock()
   if s and s.lockGlobal and not DS.manual and DS.IsInstanceType(run.type) and (run.type ~= "raid" or s.countRaids) then
     local g = DS.GlobalLockStatus(now)
     if g and (g.used or 0) >= (g.limit or 2) then
       run.entries = math.max(1, run.entries or 0)
-      TouchEntryState(run, true, now)
+      -- 仅在同副本确有未过期的旧记录时才绑定并更新其状态，绝不篡改别的副本记录
+      local grp = DS.Group(run.name)
+      local list = DS.data and DS.data.entries and DS.data.entries[grp]
+      local latest = type(list) == "table" and list[#list] or nil
+      if latest and (now - (latest.at or 0)) < (s.window or 60) * 60 then
+        run.entryAt = latest.at
+        TouchEntryState(run, true, now)
+      end
       if run.entries == 1 then
         DS.Print(string.format("开始计时：%s（名额已满 %d/%d 仍成功进本：判定为重进旧进度，不重复占名额）。", RunTitle(run), g.used, g.limit))
       end
@@ -1485,6 +1621,9 @@ function DS.Enter(run)
   if rec then
     run.entryAt = rec.at
   end
+  DS.leftGroupInside = false
+  DS.cdRoster = DS.cdRoster or {}
+  DS.cdRoster[DS.Group(run.name)] = GetGroupRoster()
   if run.entries == 1 then
     DS.Print(string.format("开始计时：%s。", RunTitle(run)))
   end
@@ -1530,14 +1669,18 @@ end
 local function Reenter(run)
   local now = time()
   local leftAt = run.outsideSince
-  run.inside, run.syncAt, run.outsideSince = true, now, nil
+  run.inside, run.syncAt, run.outsideSince, run.leftWorldAt = true, now, nil, nil
   run.corpseRun, run.deadAt = nil, nil
   DS.lastMoney = GetMoneySafe()
   DS.ApplyAutoSwitchScope(true)
+  DS.ClearServerBlock()
   local group = DS.Group(run.name)
   if IsResetSince(group, leftAt) then
     if DS.data and DS.data.activeCD then
       DS.data.activeCD[group] = nil
+    end
+    if DS.cdRoster then
+      DS.cdRoster[group] = nil
     end
     DS.Enter(run)
   else
@@ -1547,7 +1690,7 @@ end
 
 local function Leave(run, now)
   Sync(run, now)
-  run.inside, run.outsideSince = false, now
+  run.inside, run.outsideSince, run.leftWorldAt = false, now, nil
   DS.ApplyAutoSwitchScope(false)
   local deadOrGhost = (type(UnitIsDeadOrGhost) == "function" and UnitIsDeadOrGhost("player") == true)
     or (type(UnitIsGhost) == "function" and UnitIsGhost("player") == true)
@@ -1572,10 +1715,15 @@ end
 local lastGroupCount
 function DS.OnGroupChanged()
   local n = (type(GetNumGroupMembers) == "function" and GetNumGroupMembers()) or 0
-  if lastGroupCount ~= nil and lastGroupCount > 0 and n == 0 and DS.data and type(DS.data.activeCD) == "table" then
-    local run = DS.data.current
-    if not (run and run.inside) then
-      DS.data.activeCD = {}
+  if lastGroupCount ~= nil and lastGroupCount > 0 and n == 0 then
+    local run = DS.data and DS.data.current
+    if run and run.inside then
+      DS.leftGroupInside = true
+    else
+      if DS.data and type(DS.data.activeCD) == "table" then
+        DS.data.activeCD = {}
+      end
+      DS.cdRoster = {}
     end
   end
   lastGroupCount = n
@@ -1630,9 +1778,12 @@ function DS.FinishNow(run, now, first, quiet)
     if not first then
       Leave(run, now)
     else
-      -- 上线时人已经不在里面了：最后那一段不知道什么时候出去的，最多按 RESUME_GAP 秒算
+      -- 上线时人已经不在里面了：最后那一段不知道什么时候出去的，最多按 RESUME_GAP 秒算；
+      -- 并把 outsideSince 设为真正的离线/离开时刻 now，避免 SaveActiveCD 错用上线时刻导致软重置判定失灵
       run.secs = (run.secs or 0) + math.min(RESUME_GAP, math.max(0, now - (run.syncAt or now)))
       run.inside = false
+      run.outsideSince = now
+      run.leftWorldAt = nil
       TouchEntryState(run, false, now)
     end
   end
@@ -1775,36 +1926,50 @@ function DS.CheckZone()
           -- 小退、重载或短时间退出重登（间隔小于 5 分钟）：无缝接着上次的计时、金币、拾取和首领算，中间离线/读条那段不计入用时
           run.syncAt = now
           run.inside, run.outsideSince, run.leftWorldAt = true, nil, nil
+          TouchEntryState(run, true, now)
           DS.lastMoney = GetMoneySafe()
           DS.ApplyAutoSwitchScope(true)
         else
-          -- 离线超过 5 分钟：历史计时分段结算；仅当离线未超过副本重置/爆本窗口时才延续同一进度，
-          -- 离线太久（如超过 60 分钟，下午离线晚上上线）说明旧进度与爆本名额早已释放，不得复活旧名额
+          -- 离线超过 5 分钟（如被系统送回副本门口仍在副本内）或上下线多次：
+          -- 历史计时分段结算；爆本名额按完整爆本窗口（默认 60 分钟）保留，不因 30 分钟软重置提前丢弃旧 entryAt，避免误补记 2/2 假爆本；
+          -- 若离线已超过整个爆本窗口（如下午离线晚上上线），旧名额已释放，不再延续旧 entryAt
           local s = DS.db and DS.db.settings
-          local resetSecs = math.max(1, tonumber(s and s.resetMinutes) or 60) * 60
-          local winSecs = math.max(1, tonumber(s and s.window) or 60) * 60
-          local keepWindow = math.min(resetSecs, winSecs)
+          local winSecs = math.max(60, (tonumber(s and s.window) or 60) * 60)
+          local grp = DS.Group(info.name)
           local keepEntryAt = run.entryAt
+          local keepEntries = math.max(0, run.entries or 0)
           local keepFirstAt = run.cdFirstAt or run.startedAt
           local keepSubZones = CopyTable(run.subZones or {})
+          local keepRoster = DS.cdRoster and DS.cdRoster[grp] or nil
+          local validEntry = keepEntryAt and FindEntryByAt(DS.data, grp, keepEntryAt) or nil
+          local entryStillAlive = validEntry and (now - (validEntry.at or 0) < winSecs) and not IsResetSince(grp, validEntry.at)
           DS.FinishNow(run, leftAt, true, true)
           Begin(info, true)
           local cur = DS.data and DS.data.current
-          if gap < keepWindow then
+          if entryStillAlive then
             if cur then
               cur.entryAt = keepEntryAt
+              cur.entries = math.max(1, keepEntries)
               cur.cdFirstAt = keepFirstAt
+              cur.leftWorldAt = nil
               for k, v in pairs(keepSubZones) do
                 if v then
                   cur.subZones = cur.subZones or {}
                   cur.subZones[k] = true
                 end
               end
+              if keepRoster ~= nil then
+                DS.cdRoster = DS.cdRoster or {}
+                DS.cdRoster[grp] = keepRoster
+              end
               TouchEntryState(cur, true, now)
             end
           else
             if DS.data and DS.data.activeCD then
-              DS.data.activeCD[DS.Group(info.name)] = nil
+              DS.data.activeCD[grp] = nil
+            end
+            if DS.cdRoster then
+              DS.cdRoster[grp] = nil
             end
             DS.PurgeEntries(now)
           end
@@ -2640,6 +2805,8 @@ function DS.HookSpendSources()
         data.resetAt = data.resetAt or {}
         data.resetAt["*"] = now
         data.activeCD = {}
+        DS.cdRoster = {}
+        DS.leftGroupInside = false
         local lastGrp = DS.LastGroup and DS.LastGroup() or nil
         if lastGrp and DS.RecordResetEvent then
           DS.RecordResetEvent(lastGrp, now)
@@ -8462,7 +8629,11 @@ end
 -- 爆本提示
 -- ---------------------------------------------------------------------------
 
-local BLOCK_WORDS = { "instances recently", "进入副本次数", "进入副本的次数", "短时间内进入副本" }
+local BLOCK_WORDS = {
+  "instances recently", "too many instances",
+  "进入副本次数", "进入副本的次数", "短时间内进入副本",
+  "副本过多", "副本過多", "进入副本过多",
+}
 local lastBlocked = 0
 
 function DS.IsBlockedMessage(text)
@@ -8470,14 +8641,21 @@ function DS.IsBlockedMessage(text)
   if not Text(text) or text == "" then
     return false
   end
-  local exact = ERR_TOO_MANY_INSTANCES
-  if type(exact) == "string" and exact ~= "" and text:find(exact, 1, true) then
-    return true
-  end
-  for _, word in ipairs(BLOCK_WORDS) do
-    if text:find(word, 1, true) then
+  for _, gname in ipairs({ "ERR_TOO_MANY_INSTANCES", "TRANSFER_ABORT_TOO_MANY_INSTANCES", "ERR_INSTANCE_LIMIT" }) do
+    local exact = rawget(_G, gname)
+    if type(exact) == "string" and exact ~= "" and text:find(exact, 1, true) then
       return true
     end
+  end
+  local low = text:lower()
+  for _, word in ipairs(BLOCK_WORDS) do
+    if text:find(word, 1, true) or low:find(word, 1, true) then
+      return true
+    end
+  end
+  if (text:find("进入副本", 1, true) or text:find("進入副本", 1, true))
+    and (text:find("次数过多", 1, true) or text:find("次數過多", 1, true) or text:find("上限", 1, true)) then
+    return true
   end
   return false
 end
@@ -8503,26 +8681,44 @@ function DS.OnBlocked()
   while #data.blocked > 20 do
     table.remove(data.blocked, 1)
   end
-  local text = string.format("进不了副本（爆本了），%s，在%s。", date("%H:%M", now), where)
   local s = DS.db and DS.db.settings
+  local winSec = math.max(60, (tonumber(s and s.window) or 60) * 60)
+  local fallbackUntil = now + math.min(1800, winSec)
+  local text = string.format("进不了副本（爆本了），%s，在%s。", date("%H:%M", now), where)
   if s and s.lockGlobal then
     local gSt = DS.GlobalLockStatus(now)
-    text = text .. string.format("按现在的规则（全本共享 %d 分钟 %d 次）已用 %d 次，", s.window, gSt.limit, gSt.used)
-    if gSt.blocked and gSt.nextAt then
-      text = text .. string.format("预计 %s 能再进（还有 %s）。", ClockText(gSt.nextAt), DS.Clock(gSt.nextAt - now))
+    local untilT = (gSt.nextAt and gSt.nextAt > now) and gSt.nextAt or fallbackUntil
+    if DS.db then
+      DS.db.lockBlockedUntil = untilT
+      DS.db.lockBlockedReason = group or where
+    end
+    text = text .. string.format("按现在的规则（全本共享 %d 分钟 %d 次）已记 %d 次，", s.window, gSt.limit, gSt.used)
+    text = text .. string.format("已标为受限，预计 %s 可再进（还有 %s）", ClockText(untilT), DS.Clock(untilT - now))
+    if (gSt.used or 0) < (gSt.limit or 2) then
+      text = text .. "（可能存在其他设备或未开插件时的进本记录）。"
     else
-      text = text .. "按规则现在应该能进。规则可能和实际不一样，可以用 /chgs rule 改。"
+      text = text .. "。"
     end
   elseif group then
     local status = DS.LockStatus(group, now)
-    text = text .. string.format("最近进的是%s：按现在的规则（%d 分钟内 %d 次）已经进了 %d 次，", group, DS.db.settings.window, status.limit, status.used)
-    if status.blocked and status.nextAt then
-      text = text .. string.format("预计 %s 能再进（还有 %s）。", ClockText(status.nextAt), DS.Clock(status.nextAt - now))
+    local untilT = (status.nextAt and status.nextAt > now) and status.nextAt or fallbackUntil
+    if DS.db then
+      DS.db.lockBlockedUntil = untilT
+      DS.db.lockBlockedReason = group
+    end
+    text = text .. string.format("最近进的是%s：按规则（%d 分钟内 %d 次）已记 %d 次，", group, DS.db.settings.window, status.limit, status.used)
+    text = text .. string.format("已标为受限，预计 %s 可再进（还有 %s）", ClockText(untilT), DS.Clock(untilT - now))
+    if (status.used or 0) < (status.limit or 1) then
+      text = text .. "（可能存在其他设备或未开插件时的进本记录）。"
     else
-      text = text .. "按规则现在应该能进。规则可能和实际不一样，可以用 /chgs rule 改。"
+      text = text .. "。"
     end
   else
-    text = text .. "没有查到最近进过哪个副本。"
+    if DS.db then
+      DS.db.lockBlockedUntil = fallbackUntil
+      DS.db.lockBlockedReason = where
+    end
+    text = text .. string.format("未查到最近进本记录，已先标为受限至 %s（还有 %s）。", ClockText(fallbackUntil), DS.Clock(fallbackUntil - now))
   end
   DS.Print(text)
   DS.Refresh()
@@ -8535,7 +8731,13 @@ function DS.OnResetMessage(text)
     return false
   end
   local msg = tostring(text)
-  local name = msg:match("^(.-)%s*已被重置") or msg:match("^(.-)%s*已重置") or msg:match("^(.-)%s+has been reset")
+  for _, bad in ipairs({ "无法重置", "無法重置", "不能重置", "重置失败", "cannot be reset", "could not be reset", "Cannot reset" }) do
+    if msg:find(bad, 1, true) then
+      return false
+    end
+  end
+  local name = msg:match("^(.-)%s*已被重置") or msg:match("^(.-)%s*已經重置") or msg:match("^(.-)%s*已被重設")
+    or msg:match("^(.-)%s*已重置") or msg:match("^(.-)%s+has been reset")
   if not name then
     return false
   end
@@ -8552,6 +8754,9 @@ function DS.OnResetMessage(text)
   end
   if type(data.activeCD) == "table" then
     data.activeCD[group] = nil
+  end
+  if DS.cdRoster then
+    DS.cdRoster[group] = nil
   end
   DS.Refresh()
   return true
@@ -8806,7 +9011,7 @@ function DS.LockList(onlyBusy)
   local s = DS.db and DS.db.settings
   if s and s.lockGlobal then
     local gSt = DS.GlobalLockStatus(now)
-    if gSt and ((gSt.used or 0) > 0 or (gSt.usedResets or 0) > 0) then
+    if gSt and ((gSt.used or 0) > 0 or (gSt.usedResets or 0) > 0 or gSt.serverBlocked) then
       out[#out + 1] = gSt
       if onlyBusy then
         return out
@@ -9252,6 +9457,8 @@ function DS.Slash(input)
   elseif cmd == "reset" then
     if rest == "确认" then
       DS.data.runs, DS.data.entries, DS.data.resetLog, DS.data.blocked, DS.data.resetAt, DS.data.activeCD = {}, {}, {}, {}, {}, {}
+      DS.cdRoster, DS.leftGroupInside = {}, false
+      DS.ClearServerBlock()
       DS.data.valuables = {}
       DS.data.ledger = {}
       DS.data.incomes = {}
