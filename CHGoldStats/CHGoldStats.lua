@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.20"
+  return "2.4.21"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -817,7 +817,7 @@ function DS.GetServerBlockUntil(now)
   return nil
 end
 
--- 获取当前队伍/团队成员集合（不含自己，仅存内存不入存档，用于识别换队进新进度）
+-- 获取当前队伍/团队成员集合（不含自己，用于识别换队进新进度）
 local function GetGroupRoster()
   local inRaid = type(IsInRaid) == "function" and IsInRaid()
   local inGroup = type(IsInGroup) == "function" and IsInGroup()
@@ -834,6 +834,50 @@ local function GetGroupRoster()
     end
   end
   return set
+end
+
+-- 获取当前队伍/团队队长名字（兼容小队/团队）
+local function GetGroupLeader()
+  local inRaid = type(IsInRaid) == "function" and IsInRaid()
+  local inGroup = type(IsInGroup) == "function" and IsInGroup()
+  if not (inRaid or inGroup) or type(UnitIsGroupLeader) ~= "function" then
+    return nil
+  end
+  local okMe, isMe = pcall(UnitIsGroupLeader, "player")
+  if okMe and isMe then
+    local okN, nm = pcall(UnitName, "player")
+    if okN and Text(nm) and nm ~= "" then return nm end
+  end
+  local pre, maxN = inRaid and "raid" or "party", inRaid and 40 or 4
+  for i = 1, maxN do
+    local unit = pre .. i
+    local okL, isL = pcall(UnitIsGroupLeader, unit)
+    if okL and isL then
+      local okN, nm = pcall(UnitName, unit)
+      if okN and Text(nm) and nm ~= "" then return nm end
+    end
+  end
+  return nil
+end
+
+-- 统计两份队伍名单重合度：返回 共同队友数, 旧人数, 新人数, 重合比例
+local function RosterOverlap(a, b)
+  local ca, cb, common = 0, 0, 0
+  if type(a) == "table" then
+    for k in pairs(a) do
+      ca = ca + 1
+      if type(b) == "table" and b[k] then
+        common = common + 1
+      end
+    end
+  end
+  if type(b) == "table" then
+    for _ in pairs(b) do
+      cb = cb + 1
+    end
+  end
+  local denom = math.max(ca, cb)
+  return common, ca, cb, denom > 0 and (common / denom) or 1
 end
 
 -- 两个队伍名单是否完全换人（均单人=false；单人↔有队=true；全员无交集=true；有任意共同队友=false）
@@ -1457,6 +1501,37 @@ local function IsResetSince(group, since)
   return false
 end
 
+-- 已知五人本最终首领（击杀后若非跑尸出本并回城整备，极高概率是已经全通，再次进本视为新 CD）
+local FINAL_BOSS_NAMES = {
+  ["巴扎兰"] = true, ["吞噬者穆坦努斯"] = true, ["艾德温·范克里夫"] = true, ["大法师阿鲁高"] = true,
+  ["阿库麦尔"] = true, ["巴基尔·斯瑞德"] = true, ["麦克尼尔·瑟玛普拉格"] = true,
+  ["卡尔加·刺肋"] = true, ["寒冰之王亚门纳尔"] = true, ["大检察官怀特迈恩"] = true,
+  ["阿扎达斯"] = true, ["乌克兹·沙顶"] = true, ["瑟莱德丝公主"] = true, ["伊兰尼库斯的阴影"] = true,
+  ["达格兰·索瑞森大帝"] = true, ["维姆萨拉克"] = true, ["达基萨斯将军"] = true,
+  ["奥兹恩"] = true, ["托塞德林王子"] = true, ["戈多克大王"] = true, ["黑暗院长加丁"] = true,
+  ["巴纳扎尔"] = true, ["瑞文戴尔男爵"] = true,
+}
+
+local MAX_SAME_CD_SPAN = 5400 -- 同一非跑尸趟次超过 90 分钟后不再无限连环续接，防止多趟滚雪球合并成一条
+
+-- 离开副本后在主城修理/卖店时给最近 30 分钟内的 activeCD 打上标记，辅助识别“全通回城整备→新开一趟”
+local function NoteCityService(nowTime)
+  local data = DS.data
+  if not data or type(data.activeCD) ~= "table" then
+    return
+  end
+  if data.current and data.current.inside then
+    return
+  end
+  local now = nowTime or time()
+  local maxAge = math.max(1, tonumber(DS.db and DS.db.settings and DS.db.settings.resetMinutes) or 30) * 60
+  for _, cd in pairs(data.activeCD) do
+    if type(cd) == "table" and cd.leftAt and now >= cd.leftAt and (now - cd.leftAt) <= maxAge then
+      cd.cityServiceAt = now
+    end
+  end
+end
+
 local function SaveActiveCD(run, now)
   if not run or not DS.data or not DS.IsInstanceType(run.type) then
     return
@@ -1466,6 +1541,43 @@ local function SaveActiveCD(run, now)
   local prev = DS.data.activeCD[group]
   local firstAt = run.cdFirstAt or run.startedAt or now
   local subZones = CopyTable(run.subZones or {})
+  local bossDone = {}
+  local bossCount = 0
+  local clearedHint = false
+  local lastBossAt = nil
+  if type(run.bossNames) == "table" then
+    for _, bn in ipairs(run.bossNames) do
+      if Text(bn) and bn ~= "" and bn ~= "首领" and not bossDone[bn] then
+        bossDone[bn] = true
+        bossCount = bossCount + 1
+        if FINAL_BOSS_NAMES[bn] then
+          clearedHint = true
+        end
+      end
+    end
+  end
+  if type(run.bossDone) == "table" then
+    for bn, ok in pairs(run.bossDone) do
+      if ok and Text(bn) and bn ~= "" and bn ~= "首领" and not bossDone[bn] then
+        bossDone[bn] = true
+        bossCount = bossCount + 1
+        if FINAL_BOSS_NAMES[bn] then
+          clearedHint = true
+        end
+      end
+    end
+  end
+  if type(run.bossKills) == "table" then
+    for _, bk in ipairs(run.bossKills) do
+      local bat = type(bk) == "table" and tonumber(bk.at) or nil
+      if bat and (not lastBossAt or bat > lastBossAt) then
+        lastBossAt = bat
+      end
+    end
+  end
+  if bossCount >= 4 and not run.corpseRun then
+    clearedHint = true
+  end
   if prev and prev.name == run.name and prev.type == run.type and prev.diff == run.diff
     and (prev.id == nil or run.id == nil or prev.id == run.id)
     and not IsResetSince(group, prev.leftAt) and prev.firstAt and prev.firstAt < firstAt then
@@ -1475,14 +1587,35 @@ local function SaveActiveCD(run, now)
         if v then subZones[k] = true end
       end
     end
+    if type(prev.bossDone) == "table" then
+      for bn, ok in pairs(prev.bossDone) do
+        if ok and not bossDone[bn] then
+          bossDone[bn] = true
+          bossCount = bossCount + 1
+          if FINAL_BOSS_NAMES[bn] then clearedHint = true end
+        end
+      end
+    end
+    if prev.clearedHint and not run.corpseRun then
+      clearedHint = true
+    end
   end
+  local curRoster = GetGroupRoster()
+  local curLeader = GetGroupLeader()
   DS.data.activeCD[group] = {
     name = run.name, type = run.type, id = run.id, diff = run.diff,
     firstAt = firstAt, leftAt = now, corpseRun = run.corpseRun or nil,
     subZones = subZones,
+    roster = curRoster and CopyTable(curRoster) or nil,
+    leader = curLeader,
+    bossDone = next(bossDone) and bossDone or nil,
+    bossCount = bossCount > 0 and bossCount or nil,
+    lastBossAt = lastBossAt,
+    clearedHint = clearedHint or nil,
+    entryAt = run.entryAt,
   }
   DS.cdRoster = DS.cdRoster or {}
-  DS.cdRoster[group] = GetGroupRoster()
+  DS.cdRoster[group] = curRoster
 end
 
 local function IsSameActiveCD(info, now, isLogin)
@@ -1500,32 +1633,67 @@ local function IsSameActiveCD(info, now, isLogin)
   if cd.id ~= nil and info.id ~= nil and cd.id ~= info.id then
     return nil
   end
-  if IsResetSince(group, cd.leftAt) then
+  local function clearCD()
     DS.data.activeCD[group] = nil
     if DS.cdRoster then DS.cdRoster[group] = nil end
+  end
+  if IsResetSince(group, cd.leftAt) then
+    clearCD()
     return nil
   end
   local resetSecs = math.max(1, tonumber(DS.db and DS.db.settings and DS.db.settings.resetMinutes) or 30) * 60
-  if cd.leftAt and now - cd.leftAt >= resetSecs then
-    DS.data.activeCD[group] = nil
-    if DS.cdRoster then DS.cdRoster[group] = nil end
+  local awaySecs = cd.leftAt and math.max(0, now - cd.leftAt) or 0
+  if cd.leftAt and awaySecs >= resetSecs then
+    clearCD()
     return nil
   end
-  -- 副本内退过队，或非登录重进时队伍成员已全部更换（如 A 队直接转进 B 队未经过单人状态），视作新进度
+  -- 非登录情况下，先检查单趟总跨度与全通/主城整备信号
   if not isLogin then
     if DS.leftGroupInside then
-      DS.data.activeCD[group] = nil
-      if DS.cdRoster then DS.cdRoster[group] = nil end
+      clearCD()
       DS.leftGroupInside = false
       return nil
     end
-    if DS.cdRoster and DS.cdRoster[group] ~= nil then
-      local curRoster = GetGroupRoster()
-      if RosterTotallyChanged(DS.cdRoster[group], curRoster) then
-        DS.data.activeCD[group] = nil
-        DS.cdRoster[group] = nil
+    -- 1. 超过 90 分钟跨度且非跑尸重进：禁止无限滚雪球续接合并
+    if not cd.corpseRun and cd.firstAt and (now - cd.firstAt) >= MAX_SAME_CD_SPAN then
+      clearCD()
+      return nil
+    end
+    -- 2. 已击杀尾王或 >=4 个首领且非跑尸出本：离开 >= 3 分钟或回主城修理/卖店，判定为已通本开启新 CD
+    local hadCityService = cd.cityServiceAt and cd.leftAt and cd.cityServiceAt >= cd.leftAt
+    if not cd.corpseRun and cd.clearedHint and (awaySecs >= 180 or hadCityService) then
+      clearCD()
+      return nil
+    end
+    -- 3. 队伍指纹对比（优先内存，重载/重登后回退持久化存档中的 cd.roster）
+    local prevRoster = (DS.cdRoster and DS.cdRoster[group] ~= nil) and DS.cdRoster[group] or cd.roster
+    local curRoster = GetGroupRoster()
+    local curLeader = GetGroupLeader()
+    if prevRoster ~= nil then
+      if RosterTotallyChanged(prevRoster, curRoster) then
+        clearCD()
         return nil
       end
+      local common, ca, cb, ratio = RosterOverlap(prevRoster, curRoster)
+      local changedCount = math.max(ca, cb) - common
+      -- 队长变更且队友重合度低于 50%：判定换了新队/新 CD
+      if cd.leader and curLeader and cd.leader ~= curLeader and ratio < 0.5 then
+        clearCD()
+        return nil
+      end
+      -- 非跑尸出本，离开 >= 3 分钟且换掉了至少 2 人（重合度 < 60%）：判定为新队/新 CD
+      if not cd.corpseRun and awaySecs >= 180 and changedCount >= 2 and ratio < 0.6 then
+        clearCD()
+        return nil
+      end
+      -- 回过主城修理/卖店，且队伍有变动或离开 >= 5 分钟：视为新开一趟
+      if not cd.corpseRun and hadCityService and (changedCount > 0 or awaySecs >= 300) then
+        clearCD()
+        return nil
+      end
+    elseif not cd.corpseRun and hadCityService and awaySecs >= 300 then
+      clearCD()
+      return nil
     end
   end
   -- 同名同 ID 多翼副本（如厄运东→厄运北）：不重置直接换门进另一个翼，按子区域识别为新进度
@@ -1544,6 +1712,7 @@ local function IsSameActiveCD(info, now, isLogin)
 end
 
 -- 将已保存的历史记录（同 CD）重新还原为进行中的 run，避免同一 CD 被拆成多条记录
+-- 同时保存轻量 reopenSnap：一旦本内再次遇到已击杀首领（硬证），立即无损拆分为新 CD！
 local function ReopenRun(rec, info, sameCD, now, curMoney)
   local items = {}
   local recorded = {}
@@ -1562,12 +1731,25 @@ local function ReopenRun(rec, info, sameCD, now, curMoney)
   local bossNames = CopyTable(rec.bossNames or {})
   local bossKills = CopyTable(rec.bossKills or {})
   local bossDone = {}
+  local prevBossDone = {}
   for _, bname in ipairs(bossNames) do
-    bossDone[bname] = true
+    if Text(bname) and bname ~= "" and bname ~= "首领" then
+      bossDone[bname] = true
+      prevBossDone[bname] = true
+    end
   end
   if curMoney == nil then
     curMoney = SyncLastMoney(false)
   end
+  local snap = next(prevBossDone) and {
+    prevRec = CopyTable(rec),
+    prevBossDone = prevBossDone,
+    reopenAt = now,
+    baseSecs = rec.secs or 0,
+    baseCoin = rec.coin or 0,
+    baseQuest = rec.quest or 0,
+    baseItems = CopyTable(items),
+  } or nil
   return {
     name = info.name, type = info.type, diff = info.diff, id = info.id or rec.id,
     startedAt = rec.at or now, cdFirstAt = rec.cdFirstAt or sameCD.firstAt or rec.at,
@@ -1577,7 +1759,78 @@ local function ReopenRun(rec, info, sameCD, now, curMoney)
     bosses = rec.bosses or 0, bossNames = bossNames, bossKills = bossKills, bossSeen = {}, bossDone = bossDone, bossAt = {},
     items = items, valuablesRecorded = recorded,
     subZones = CopyTable(sameCD.subZones or {}),
+    reopenSnap = snap,
   }
+end
+
+-- 当续接中的副本检测到“已真实击杀过的首领再次出现/开战/被击杀”（100% 物理铁证新 CD）时，
+-- 无损还原上一趟记录回历史，并把本次重进以来的增量拆分为一条全新的独立副本记录。
+function DS.SplitReopenedRun(run, reasonBoss)
+  if not run or type(run.reopenSnap) ~= "table" then
+    return false
+  end
+  local snap = run.reopenSnap
+  run.reopenSnap = nil
+  local data = DS.data
+  if not data then
+    return false
+  end
+  data.runs = data.runs or {}
+  local prevRec = snap.prevRec
+  if type(prevRec) == "table" then
+    local inserted = false
+    for i = #data.runs, 1, -1 do
+      if (data.runs[i].at or 0) <= (prevRec.at or 0) then
+        table.insert(data.runs, i + 1, prevRec)
+        inserted = true
+        break
+      end
+    end
+    if not inserted then
+      table.insert(data.runs, 1, prevRec)
+    end
+    while #data.runs > (DS.db and DS.db.settings and DS.db.settings.maxRuns or 300) do
+      table.remove(data.runs, 1)
+    end
+  end
+  local prevAt = prevRec and prevRec.at or run.startedAt
+  -- 仅保留自 reopenAt 起算的新 CD 增量
+  local now = time()
+  local newItems = {}
+  local baseItems = type(snap.baseItems) == "table" and snap.baseItems or {}
+  for id, qty in pairs(run.items or {}) do
+    local diff = (tonumber(qty) or 0) - (tonumber(baseItems[id]) or 0)
+    if diff > 0 then
+      newItems[id] = diff
+    end
+  end
+  run.startedAt = snap.reopenAt or now
+  run.cdFirstAt = run.startedAt
+  run.secs = math.max(0, (run.secs or 0) - (snap.baseSecs or 0))
+  run.coin = (run.coin or 0) - (snap.baseCoin or 0)
+  run.quest = math.max(0, (run.quest or 0) - (snap.baseQuest or 0))
+  run.items = newItems
+  run.valuablesRecorded = {}
+  run.bosses = 0
+  run.bossNames = {}
+  run.bossKills = {}
+  run.bossDone = {}
+  run.lastName = nil
+  run.lastBossAt = nil
+  run.entries = 0
+  run.entryAt = nil
+  local group = DS.Group(run.name)
+  if type(data.activeCD) == "table" then
+    data.activeCD[group] = nil
+  end
+  if DS.cdRoster then
+    DS.cdRoster[group] = nil
+  end
+  DS.Enter(run)
+  DS.Print(string.format("检测到已击杀首领 [%s] 再次出现：判定为新 CD 的%s，已自动拆出新记录（上一趟 %s 已独立保留）。",
+    tostring(reasonBoss or "首领"), RunTitle(run), date("%H:%M", prevAt or now)))
+  DS.Refresh()
+  return true
 end
 
 local function TakeSameCDRun(info, sameCD)
@@ -1805,6 +2058,7 @@ function DS.Finish(run, quiet)
     return
   end
   data.current = nil
+  run.reopenSnap = nil
   SaveActiveCD(run, run.outsideSince or time())
   local secs = math.floor((run.secs or 0) + 0.5)
   -- 高价值掉落先记下来：太短、没记进历史的一趟，捡到值钱的东西也算
@@ -3991,6 +4245,7 @@ function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, it
   local prev = data.incomes[#data.incomes]
   if mergeable and prev and prev.mergeable and prev.kind == k and prev.zone == z and math.abs(at - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
     MergeIncomeInto(prev, amt, d, at)
+    if k == "vendor" then NoteCityService(at) end
     return
   end
   local cost, mats, craftMatched, buyCost, buyMatched = 0, nil, 0, 0, 0
@@ -4043,6 +4298,9 @@ function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, it
   data.incomes[#data.incomes + 1] = rec
   while #data.incomes > MAX_EXPENSES do
     table.remove(data.incomes, 1)
+  end
+  if k == "vendor" then
+    NoteCityService(at)
   end
 end
 
@@ -4759,6 +5017,9 @@ function DS.RecordExpense(amount, kind, detail, nowTime)
   }
   while #data.expenses > MAX_EXPENSES do
     table.remove(data.expenses, 1)
+  end
+  if k == "repair" then
+    NoteCityService(at)
   end
 end
 
@@ -7884,7 +8145,21 @@ function DS.MergeSameCDRuns(maxGapMins)
     local gap = (cur.at or 0) - prevEnd
     local sameCDTag = prev.cdFirstAt and cur.cdFirstAt and prev.cdFirstAt == cur.cdFirstAt
     local sameInstance = prev.name == cur.name and prev.type == cur.type and (prev.diff or "") == (cur.diff or "")
-    if sameInstance and (sameCDTag or (gap >= -60 and gap <= maxGap)) then
+    -- 若两趟记录中都击杀了同一个有名首领（物理上不可能存在于同一 CD），严禁合并
+    local bossConflict = false
+    if sameInstance and type(prev.bossNames) == "table" and type(cur.bossNames) == "table" then
+      local prevBosses = {}
+      for _, bn in ipairs(prev.bossNames) do
+        if Text(bn) and bn ~= "" and bn ~= "首领" then prevBosses[bn] = true end
+      end
+      for _, bn in ipairs(cur.bossNames) do
+        if Text(bn) and bn ~= "" and bn ~= "首领" and prevBosses[bn] then
+          bossConflict = true
+          break
+        end
+      end
+    end
+    if sameInstance and not bossConflict and (sameCDTag or (gap >= -60 and gap <= maxGap)) then
       prev.secs = (prev.secs or 0) + (cur.secs or 0)
       prev.endAt = math.max(prevEnd, cur.endAt or ((cur.at or 0) + (cur.secs or 0)))
       prev.coin = (prev.coin or 0) + (cur.coin or 0)
@@ -8448,6 +8723,7 @@ local KNOWN_BOSS_NAMES = {
   ["卫兵摩尔达"] = true, ["卫兵芬古斯"] = true, ["卫兵斯里基克"] = true, ["践踏者克雷格"] = true, ["克罗卡斯"] = true, ["戈多克大王"] = true,
   ["传令官基尔图诺斯"] = true, ["詹迪斯·巴罗夫"] = true, ["血骨傀儡"] = true, ["马杜克·布莱克波尔"] = true, ["维克图斯"] = true, ["莱斯·霜语"] = true, ["讲师玛丽希亚"] = true,
   ["瑟尔林·卡斯迪诺夫教授"] = true, ["博学者普克尔特"] = true, ["拉文尼亚"] = true, ["阿雷克斯·巴罗夫领主"] = true, ["黑暗院长加丁"] = true,
+  ["艾兹拉·格里姆"] = true, ["残忍的提米"] = true, ["狂热的玛洛尔"] = true, ["巴瑟拉斯镇长"] = true,
   ["弗雷斯特恩"] = true, ["不可宽恕者"] = true, ["悲惨的提米"] = true, ["炮手威利"] = true, ["档案管理员加尔福特"] = true, ["巴纳扎尔"] = true, ["安娜丝塔丽男爵夫人"] = true, ["奈鲁布恩坎"] = true, ["苍白的玛勒基"] = true, ["治安官巴瑟拉斯"] = true, ["吞咽者拉姆斯登"] = true, ["瑞文戴尔男爵"] = true,
   -- 经典团本：熔火之心 / 奥妮克希亚 / 黑翼之巢 / 祖尔格拉布 / 安其拉废墟 / 安其拉神殿 / 纳克萨玛斯
   ["鲁西弗隆"] = true, ["玛格曼达"] = true, ["基赫纳斯"] = true, ["加尔"] = true, ["迦顿男爵"] = true, ["沙斯拉尔"] = true, ["萨弗隆先驱者"] = true, ["焚化者古雷曼格"] = true, ["管理者埃克索图斯"] = true, ["拉格纳罗斯"] = true,
@@ -8772,6 +9048,10 @@ local function NoteBossKill(run, name, fight)
     return
   end
   local named = Text(name) and name ~= ""
+  -- 若处于续接（reopen）状态，却真实击杀了上一趟已死过的首领：100% 是新 CD，先无损拆出新趟再继续记本次击杀
+  if named and run.reopenSnap and type(run.reopenSnap.prevBossDone) == "table" and run.reopenSnap.prevBossDone[name] then
+    DS.SplitReopenedRun(run, name)
+  end
   if named and run.bossDone[name] then
     return
   end
@@ -8945,6 +9225,13 @@ function DS.ScanBosses()
         end
       else
         SampleBossHealth(run, unit, unit)
+        if run.reopenSnap and Text(name) and name ~= "" and type(run.reopenSnap.prevBossDone) == "table" and run.reopenSnap.prevBossDone[name] then
+          local maxHP = type(UnitHealthMax) == "function" and select(2, pcall(UnitHealthMax, unit)) or nil
+          local curHP = type(UnitHealth) == "function" and select(2, pcall(UnitHealth, unit)) or nil
+          if DS.Usable(maxHP) and DS.Usable(curHP) and tonumber(maxHP) and tonumber(curHP) and maxHP > 0 and (curHP / maxHP) >= 0.90 then
+            DS.SplitReopenedRun(run, name)
+          end
+        end
         local inCombat = UnitInCombatSafe(unit)
         if inCombat == false then
           -- 明确未进战斗（开怪前或拉脱重置）：清掉开战计时，绝不误计
@@ -8983,6 +9270,9 @@ function DS.OnEncounterStart(encounterID, name)
     return
   end
   BossTables(run)
+  if Text(name) and name ~= "" and run.reopenSnap and type(run.reopenSnap.prevBossDone) == "table" and run.reopenSnap.prevBossDone[name] then
+    DS.SplitReopenedRun(run, name)
+  end
   run.encounterStart = {
     id = DS.Usable(encounterID) and tonumber(encounterID) or nil,
     name = Text(name) and name or nil,
@@ -9073,6 +9363,14 @@ function DS.ScanTargetBoss()
     return
   end
   SampleBossHealth(run, "target", tKey)
+  -- 若处于续接（reopen）状态，在副本内看到上一趟已真实死亡的首领仍以 >=90% 血量存活敌对出现：100% 是新 CD！
+  if hpState ~= "dead" and run.reopenSnap and type(run.reopenSnap.prevBossDone) == "table" and run.reopenSnap.prevBossDone[name] then
+    local maxHP = type(UnitHealthMax) == "function" and select(2, pcall(UnitHealthMax, "target")) or nil
+    local curHP = type(UnitHealth) == "function" and select(2, pcall(UnitHealth, "target")) or nil
+    if DS.Usable(maxHP) and DS.Usable(curHP) and tonumber(maxHP) and tonumber(curHP) and maxHP > 0 and (curHP / maxHP) >= 0.90 then
+      DS.SplitReopenedRun(run, name)
+    end
+  end
   local playerCombat = UnitInCombatSafe("player") == true
   local targetCombat = UnitInCombatSafe("target")
   if (playerCombat or targetCombat == true) and targetCombat ~= false then
