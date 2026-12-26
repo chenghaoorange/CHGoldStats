@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.21"
+  return "2.4.22"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -602,6 +602,9 @@ function DS.OnLogin()
     if res and res.totalArchived > 0 then
       DS.Print(string.format("已自动归档 %d 天前的 %d 条零散历史明细（高价值记录已完整保留）。", ARCHIVE_KEEP_DAYS, res.totalArchived))
     end
+  end
+  if DS.SyncSoldPrices then
+    DS.SyncSoldPrices()
   end
   DS.RecordAssetSnapshot(now, false)
   -- 不在 PLAYER_LOGIN 抢跑结算：此时 IsInInstance / GetInstanceInfo 可能尚未就绪，
@@ -2450,8 +2453,218 @@ function DS.NoteSpendHint(kind, detail, itemID, qty)
   DS.lastSpendHint = { kind = kind, detail = detail, itemID = tonumber(itemID) or nil, qty = tonumber(qty) or nil, at = time() }
 end
 
+-- 从拍卖收入 detail/itemName 中提取纯净物品名（去掉方括号、数量后缀与“拍卖成功：”等前缀）
+local function ExtractAuctionItemName(itemName, detail)
+  local s = Text(itemName) and tostring(itemName) or nil
+  if not s and Text(detail) then
+    s = tostring(detail)
+  end
+  if not s then return nil end
+  s = s:match("^拍卖行售出%s+(.-)%s*[×x]%d+$")
+    or s:match("^拍卖行售出%s+(.+)$")
+    or s:match("^拍卖成功：(.+)$")
+    or s:match("^拍卖成功:%s*(.+)$")
+    or s:match("^Auction successful:%s*(.+)$")
+    or s
+  local inLink = s:match("|h%[(.-)%]|h")
+  if inLink and inLink ~= "" then
+    s = inLink
+  else
+    s = s:gsub("^%[", ""):gsub("%]$", "")
+  end
+  s = DS.Trim(s:gsub("%s*[×x]%d+$", ""):gsub("%s*%(%d+%)$", ""))
+  return (s and s ~= "") and s or nil
+end
+
+-- 根据物品名反查 itemID（用于“拍卖成功：骨火”等纯金币邮件无物品链接时精确绑定 itemID）
+function DS.FindItemIDByName(itemName)
+  local want = ExtractAuctionItemName(itemName, nil)
+  if not want then return nil end
+  -- 1. 游戏本地缓存
+  if type(GetItemInfo) == "function" then
+    local ok, _, link = pcall(GetItemInfo, want)
+    if ok and Text(link) then
+      local id = tonumber(link:match("|Hitem:(%-?%d+)"))
+      if id and id > 0 then return id end
+    end
+  end
+  -- 2. craftCosts 名字索引
+  local cc = DS.db and DS.db.craftCosts
+  if type(cc) == "table" then
+    local e = cc["name:" .. want]
+    if type(e) == "table" and tonumber(e.itemID) and tonumber(e.itemID) > 0 then
+      return tonumber(e.itemID)
+    end
+  end
+  -- 3. 全账号 valuables / bossKillLog / runs.bossKills.drops / runs.items / bank.items
+  local function scanChar(cd)
+    if type(cd) ~= "table" then return nil end
+    for _, v in ipairs(cd.valuables or {}) do
+      local id = tonumber(v.item)
+      if id and id > 0 and ExtractAuctionItemName(DS.ItemName and DS.ItemName(id) or nil, nil) == want then
+        return id
+      end
+    end
+    for _, bk in ipairs(cd.bossKillLog or {}) do
+      for _, dr in ipairs(bk.drops or {}) do
+        local id = tonumber(dr.id)
+        if id and id > 0 and ExtractAuctionItemName(dr.name, nil) == want then
+          return id
+        end
+      end
+    end
+    for _, r in ipairs(cd.runs or {}) do
+      for _, bk in ipairs(r.bossKills or {}) do
+        for _, dr in ipairs(bk.drops or {}) do
+          local id = tonumber(dr.id)
+          if id and id > 0 and ExtractAuctionItemName(dr.name, nil) == want then
+            return id
+          end
+        end
+      end
+      for _, it in ipairs(r.items or {}) do
+        local id = type(it) == "table" and tonumber(it[1]) or nil
+        if id and id > 0 and ExtractAuctionItemName(DS.ItemName and DS.ItemName(id) or nil, nil) == want then
+          return id
+        end
+      end
+    end
+    if type(cd.bank) == "table" and type(cd.bank.items) == "table" then
+      for id in pairs(cd.bank.items) do
+        local nid = tonumber(id)
+        if nid and nid > 0 and ExtractAuctionItemName(DS.ItemName and DS.ItemName(nid) or nil, nil) == want then
+          return nid
+        end
+      end
+    end
+    return nil
+  end
+  if DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do
+      local hit = scanChar(cd)
+      if hit then return hit end
+    end
+  elseif DS.data then
+    local hit = scanChar(DS.data)
+    if hit then return hit end
+  end
+  return nil
+end
+
+-- 将已确认的真实成交单价同步应用到全账号高价值掉落与历史副本记录中，并清除估价缓存
+function DS.ApplyVerifiedSalePrice(itemID, itemName, unitPrice, soldAt)
+  local u = math.floor((tonumber(unitPrice) or 0) + 0.5)
+  if u <= 0 or not DS.db then return 0 end
+  local id = tonumber(itemID)
+  local wantName = ExtractAuctionItemName(itemName, nil)
+  if not id and wantName then
+    id = DS.FindItemIDByName(wantName)
+  end
+  if id then
+    DS.priceCache[id] = nil
+    DS.marketCache[id] = nil
+  else
+    DS.priceCache = {}
+    DS.marketCache = {}
+  end
+  local updated = 0
+  local function applyChar(cd)
+    if type(cd) ~= "table" then return end
+    for _, v in ipairs(cd.valuables or {}) do
+      local vid = tonumber(v.item)
+      local match = (id and vid == id)
+        or (not id and wantName and vid and ExtractAuctionItemName(DS.ItemName and DS.ItemName(vid) or nil, nil) == wantName)
+      if match and not (v.paid and v.paid > 0) and v.from ~= "trade" and v.from ~= "manual" then
+        local n = math.max(1, tonumber(v.n) or 1)
+        if v.price ~= u or v.from ~= "sold" then
+          v.price = u
+          v.v = math.floor(u * n + 0.5)
+          v.from = "sold"
+          updated = updated + 1
+        end
+      end
+    end
+    if id then
+      for _, r in ipairs(cd.runs or {}) do
+        if type(r.items) == "table" then
+          local changed = false
+          local newLoot = 0
+          for _, it in ipairs(r.items) do
+            if type(it) == "table" then
+              if tonumber(it[1]) == id then
+                local qty = math.max(1, tonumber(it[2]) or 1)
+                local nv = math.floor(u * qty + 0.5)
+                if tonumber(it[3]) ~= nv then
+                  it[3] = nv
+                  changed = true
+                end
+              end
+              newLoot = newLoot + (tonumber(it[3]) or 0)
+            end
+          end
+          if changed then
+            r.loot = newLoot
+            updated = updated + 1
+          end
+        end
+      end
+    end
+  end
+  if type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do applyChar(cd) end
+  else
+    applyChar(DS.data)
+  end
+  return updated
+end
+
+-- 启动/手动同步：为历史中缺少 itemID 的拍卖成功记录补齐 itemID，并刷新对应成交价
+function DS.SyncSoldPrices()
+  if not DS.db then return 0 end
+  local synced = 0
+  local function scanChar(cd)
+    if type(cd) ~= "table" then return end
+    for _, inc in ipairs(cd.incomes or {}) do
+      if type(inc) == "table" and inc.kind == "auction" and (tonumber(inc.amount) or 0) > 0 then
+        local iname = ExtractAuctionItemName(inc.itemName, inc.detail)
+        local iid = tonumber(inc.itemID)
+        if not iid and iname then
+          iid = DS.FindItemIDByName(iname)
+          if iid then
+            inc.itemID = iid
+            inc.itemName = inc.itemName or iname
+          end
+        end
+        if iid then
+          local qty = math.max(1, tonumber(inc.qty) or 1)
+          local unit = math.floor(tonumber(inc.amount) / qty + 0.5)
+          synced = synced + DS.ApplyVerifiedSalePrice(iid, iname, unit, inc.at)
+        end
+      end
+    end
+  end
+  if type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do scanChar(cd) end
+  else
+    scanChar(DS.data)
+  end
+  if synced > 0 then
+    DS.Refresh()
+  end
+  return synced
+end
+
 function DS.NoteIncomeHint(kind, detail, itemID, qty, quality, itemName)
-  DS.lastIncomeHint = { kind = kind, detail = detail, itemID = tonumber(itemID) or nil, qty = tonumber(qty) or nil, quality = quality, itemName = itemName, at = time() }
+  local h = { kind = kind, detail = detail, itemID = tonumber(itemID) or nil, qty = tonumber(qty) or nil, quality = quality, itemName = itemName, at = time() }
+  DS.lastIncomeHint = h
+  DS.incomeHintQueue = DS.incomeHintQueue or {}
+  local now = h.at
+  for i = #DS.incomeHintQueue, 1, -1 do
+    if now - (DS.incomeHintQueue[i].at or 0) > 5 then
+      table.remove(DS.incomeHintQueue, i)
+    end
+  end
+  DS.incomeHintQueue[#DS.incomeHintQueue + 1] = h
 end
 
 -- 记录材料累计加权平均买入单价（拍卖行购买后自动累加总花费与总数量，用于制造成本与资产核算）
@@ -3301,6 +3514,9 @@ end
           itemID = tonumber(link:match("|Hitem:(%-?%d+)"))
         end
       end
+      if not itemID then
+        itemID = DS.FindItemIDByName(itemName)
+      end
       local detail = "拍卖行售出 " .. itemName .. (c > 1 and (" ×" .. c) or "")
       DS.NoteIncomeHint("auction", detail, itemID, c, nil, itemName)
       return
@@ -3308,7 +3524,8 @@ end
     if Text(subject) and subject ~= "" then
       if subject:find("拍卖成功", 1, true) or subject:find("Auction successful", 1, true) then
         local sName = subject:match("拍卖成功：(.+)$") or subject:match("拍卖成功:%s*(.+)$") or subject:match("Auction successful:%s*(.+)$")
-        DS.NoteIncomeHint("auction", subject, nil, 1, nil, sName)
+        local sID = sName and DS.FindItemIDByName(sName) or nil
+        DS.NoteIncomeHint("auction", subject, sID, 1, nil, sName)
         return
       end
       if Text(sender) and sender ~= "" then
@@ -4158,6 +4375,15 @@ end
 
 -- 判断这笔正向收入（amount > 0）来自哪里，并返回是否可短期合并（灰色卖店/低价值拾取可合并；AH/玩家交易/高价单品单独列出）
 local function ClassifyIncome(nowTime, cat)
+  if type(DS.incomeHintQueue) == "table" then
+    while #DS.incomeHintQueue > 0 do
+      local qh = table.remove(DS.incomeHintQueue, 1)
+      if qh and nowTime - (qh.at or 0) <= 5 then
+        if DS.lastIncomeHint == qh then DS.lastIncomeHint = nil end
+        return qh.kind or cat or "loot", qh.detail or (DS.INCOME_LABEL[qh.kind] or "其他收入"), qh.quality, qh.itemID, qh.qty, qh.itemName
+      end
+    end
+  end
   local hint = DS.lastIncomeHint
   if hint and nowTime - hint.at <= 5 then
     DS.lastIncomeHint = nil
@@ -4292,12 +4518,26 @@ function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, it
     rec.mats = mats
   elseif k == "auction" then
     rec.qty = wantQty
-    rec.itemID = tonumber(itemID) or nil
-    rec.itemName = StripBrackets(itemName) or StripBrackets(d:match("^拍卖行售出%s+(.-)%s*[×x]%d+$") or d:match("^拍卖行售出%s+(.+)$"))
+    local resolvedName = ExtractAuctionItemName(itemName, d)
+    rec.itemID = tonumber(itemID) or (resolvedName and DS.FindItemIDByName(resolvedName)) or nil
+    rec.itemName = resolvedName
+  end
+  if k == "auction" and not rec.itemID and rec.itemName then
+    rec.itemID = DS.FindItemIDByName(rec.itemName)
   end
   data.incomes[#data.incomes + 1] = rec
   while #data.incomes > MAX_EXPENSES do
     table.remove(data.incomes, 1)
+  end
+  if k == "auction" and amt > 0 and (rec.itemID or rec.itemName) then
+    local q = math.max(1, tonumber(rec.qty) or wantQty)
+    local unit = math.floor(amt / q + 0.5)
+    local n = DS.ApplyVerifiedSalePrice(rec.itemID, rec.itemName, unit, at)
+    if n > 0 then
+      local dispName = rec.itemName or (rec.itemID and DS.ItemName and DS.ItemName(rec.itemID)) or "物品"
+      DS.Print(string.format("已按实际成交价 %s 更新 [%s] 的掉落与参考估价。", DS.Money(unit), dispName))
+      DS.Refresh()
+    end
   end
   if k == "vendor" then
     NoteCityService(at)
@@ -6420,19 +6660,36 @@ function DS.RecordPostedPrice(itemID, unitCopper, nowTime)
 end
 
 -- 查询最近 maxAgeDays 天内自己真实拍卖成交的最近一笔单价（铜）
-function DS.LastSoldUnitPrice(itemID, maxAgeDays)
+-- 支持按 itemID 精准匹配，以及在历史记录缺失 itemID 时按物品名兜底匹配并自动回填
+function DS.LastSoldUnitPrice(itemID, maxAgeDays, itemName)
   local id = tonumber(itemID)
-  if not id or not DS.db then return nil end
+  if not DS.db then return nil end
+  local wantName = ExtractAuctionItemName(itemName, nil)
+  if not id and not wantName then return nil end
+  if not wantName and id and DS.ItemName then
+    wantName = ExtractAuctionItemName(DS.ItemName(id), nil)
+  end
   local cutoff = time() - (tonumber(maxAgeDays) or 30) * 86400
   local bestAt, bestUnit = 0, nil
   local function scan(charData)
     for _, inc in ipairs((type(charData) == "table" and charData.incomes) or {}) do
-      if inc.kind == "auction" and tonumber(inc.itemID) == id and (tonumber(inc.amount) or 0) > 0 then
-        local at = tonumber(inc.at) or 0
-        if at >= cutoff and at >= bestAt then
-          local qty = math.max(1, tonumber(inc.qty) or 1)
-          bestAt = at
-          bestUnit = math.floor(tonumber(inc.amount) / qty + 0.5)
+      if inc.kind == "auction" and (tonumber(inc.amount) or 0) > 0 then
+        local incID = tonumber(inc.itemID)
+        local matched = (id and incID == id)
+        if not matched and not incID and wantName then
+          local iname = ExtractAuctionItemName(inc.itemName, inc.detail)
+          if iname and iname == wantName then
+            matched = true
+            if id then inc.itemID = id end
+          end
+        end
+        if matched then
+          local at = tonumber(inc.at) or 0
+          if at >= cutoff and at >= bestAt then
+            local qty = math.max(1, tonumber(inc.qty) or 1)
+            bestAt = at
+            bestUnit = math.floor(tonumber(inc.amount) / qty + 0.5)
+          end
         end
       end
     end
@@ -6446,14 +6703,14 @@ function DS.LastSoldUnitPrice(itemID, maxAgeDays)
 end
 
 -- 查询自己手动指定价或最近 7 天内自己实际挂单价（优先手动价 -> 成交价 -> 挂单价）
-function DS.VerifiedItemPrice(itemID)
+function DS.VerifiedItemPrice(itemID, itemName)
   local id = tonumber(itemID)
   if not id or not DS.db then return nil, nil end
   local mp = DS.db.manualPrices and tonumber(DS.db.manualPrices[id]) or nil
   if mp and mp > 0 then
     return math.floor(mp + 0.5), "manual"
   end
-  local sold = DS.LastSoldUnitPrice(id, 30)
+  local sold = DS.LastSoldUnitPrice(id, 30, itemName)
   if sold and sold > 0 then
     return sold, "sold"
   end
@@ -7811,7 +8068,8 @@ function DS.AllValuables(allChars)
       local paid, partner = DS.FindValuableTradePaid(charData, v)
       local vp, vsrc = nil, nil
       if not (paid and paid > 0) then
-        vp, vsrc = DS.VerifiedItemPrice(v.item)
+        local vname = DS.ItemName and DS.ItemName(v.item) or nil
+        vp, vsrc = DS.VerifiedItemPrice(v.item, vname)
       end
       if charName or (paid and paid > 0 and not v.paid) or (vp and vp > 0) then
         local copy = {}

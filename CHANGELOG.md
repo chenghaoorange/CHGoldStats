@@ -4,6 +4,16 @@
 
 ---
 
+## v2.4.22（2026-12-27）
+- **修复「领取拍卖行成交金币后，掉落/历史记录未实时更新为实际到手价」的 Bug**（如领取 `拍卖成功：骨火` `337金14银59铜` 后仍显示 `+445金44银`）：
+  - **原因定位**：拍卖成功邮件附件仅含金币、无物品链接，`GetInboxItemLink()` 返回 `nil`，导致入账记录缺少 `itemID`；而 `DS.LastSoldUnitPrice()` 仅按 `itemID` 匹配、且收款后未清缓存及未同步历史记录，导致掉落页签长期停留在旧拍卖行估价。
+  - **新增 `DS.FindItemIDByName()`**：领取纯金币拍卖邮件时自动从本地缓存、`craftCosts`、`valuables`、`bossKillLog`、`runs`、`bank` 反查并绑定真实 `itemID`。
+  - **新增 `DS.ApplyVerifiedSalePrice()` & `DS.SyncSoldPrices()`**：收到拍卖成交款时**立即**清空缓存、同步更新全账号对应高价值掉落（标记为 `sold` 实际成交价，不覆盖交易支出/手动价）及历史副本 `items/loot` 估价并刷新 UI；启动上线时自动补齐历史缺失 `itemID` 的成交记录并同步刷新。
+  - **升级 `DS.LastSoldUnitPrice()` & `DS.VerifiedItemPrice()`**：支持按 `itemID` 与物品名（剥离前缀与数量后缀）双重匹配并自动回填 `itemID`。
+  - **升级 `DS.incomeHintQueue`（5 秒 FIFO 队列）**：防止点击邮箱「全部打开」连领多封邮件时后者覆盖前者。
+
+---
+
 ## v2.4.21（2026-12-27）
 - **全面升级「同 CD 续接 vs 新 CD 重开」精准判定，彻底杜绝多趟同名副本被误并成一条**（修复 `12-26 19:48` 斯坦索姆多趟合并问题）：
   - **持久化队伍与首领指纹**：`activeCD` 现持久化保存 `roster`（队友列表）、`leader`（队长名）、`bossDone`（已击杀首领集合）、`bossCount`、`lastBossAt`、`clearedHint`（是否已击杀尾王/≥4 个首领）及 `cityServiceAt`（回主城修理/卖店标记），重登/`/reload` 后队伍指纹不再丢失。
