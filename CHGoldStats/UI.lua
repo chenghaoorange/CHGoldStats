@@ -128,7 +128,7 @@ local COLS = {
     { x = 124, w = 186, title = "来源" },
     { x = 318, w = 300, title = "物品" },
     { x = 626, w = 70, title = "数量", right = true },
-    { x = 704, w = 166, title = "参考价", right = true },
+    { x = 704, w = 166, title = "参考价 / 支出", right = true },
   },
   auction = {
     { x = 0, w = 246, title = "物品" },
@@ -1950,12 +1950,20 @@ end
 -- 高价值掉落的一行和它的提示。估价用的是拍卖行的最低一口价（扣过手续费），和“等价物”用的保守价不一样
 local function ValuableTip(v)
   local lines = { date("%Y-%m-%d %H:%M", v.at) .. (v.char and ("   " .. v.char) or "") }
-  lines[#lines + 1] = string.format("在%s拾到 %d 件", v.name or "副本", v.n or 1)
-  if v.from == "epic" then
-    lines[#lines + 1] = string.format("紫色品质默认收录（参考保底价 %s，可在设置中关闭）", DS.Money(v.price or 0))
+  if (tonumber(v.paid) or 0) > 0 then
+    lines[#lines + 1] = string.format("在%s通过团本交易获得 %d 件%s",
+      v.name or "团队副本", v.n or 1,
+      (type(v.partner) == "string" and v.partner ~= "") and ("（交易对象：" .. v.partner .. "）") or "")
+    lines[#lines + 1] = string.format("实际支出：%s-%s|r（按交易付出金额记录，不计入物品参考价）",
+      C.red, DS.Money(tonumber(v.paid)))
   else
-    lines[#lines + 1] = string.format("一件估价 %s（%s），一共 %s", DS.Money(v.price or 0), DS.PRICE_LABEL[v.from] or "估价", DS.Money(v.v or 0))
-    lines[#lines + 1] = "估价来源：Auctionator / TSM 拍卖行扫描价（仅供参考，不计入真实收入）"
+    lines[#lines + 1] = string.format("在%s拾到 %d 件", v.name or "副本", v.n or 1)
+    if v.from == "epic" then
+      lines[#lines + 1] = string.format("紫色品质默认收录（参考保底价 %s，可在设置中关闭）", DS.Money(v.price or 0))
+    else
+      lines[#lines + 1] = string.format("一件估价 %s（%s），一共 %s", DS.Money(v.price or 0), DS.PRICE_LABEL[v.from] or "估价", DS.Money(v.v or 0))
+      lines[#lines + 1] = "估价来源：Auctionator / TSM 拍卖行扫描价（仅供参考，不计入真实收入）"
+    end
   end
   lines[#lines + 1] = C.dim .. "左键点击：查看物品详情  ·  Shift + 右键：删除此条记录|r"
   return lines
@@ -1966,7 +1974,12 @@ local function FillValuables(row, v)
   SetText(row.cells[2], v.name or "")
   row.cells[3]:SetText(DS.ItemIconTag(v.item, 16) .. DS.ItemName(v.item)) -- 物品图标 + 链接
   row.cells[4]:SetText(tostring(v.n or 1))
-  SetText(row.cells[5], CoinText(v.v or 0))
+  local paid = tonumber(v.paid) or 0
+  if paid > 0 then
+    SetText(row.cells[5], CoinText(-paid))
+  else
+    SetText(row.cells[5], CoinText(v.v or 0))
+  end
   row.tip = ValuableTip(v)
   row.record, row.recordKind = v, "valuable"
   SetRowBar(row, nil)
@@ -2690,9 +2703,14 @@ local function RefreshList()
     main.count:SetText(string.format("%d 笔  ·  净收支 %s", total, DS.Money(sumNet, true)))
   elseif tab == "valuables" then
     local rawList = FilterMainList("valuables", DS.AllValuables and DS.AllValuables(allChars) or (data.valuables or {}))
-    local sum = 0
+    local sum, paidSum = 0, 0
     for _, v in ipairs(rawList) do
-      sum = sum + (v.v or 0)
+      local paid = tonumber(v.paid) or 0
+      if paid > 0 then
+        paidSum = paidSum + paid
+      else
+        sum = sum + (v.v or 0)
+      end
     end
     local list = ApplyMainListSort("valuables", rawList, true)
     total = #list
@@ -2706,7 +2724,11 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%d 件  ·  参考 %s", total, DS.Money(sum)))
+    if paidSum > 0 then
+      main.count:SetText(string.format("%d 件  ·  参考 %s  ·  交易支出 %s-%s|r", total, DS.Money(sum), C.red, DS.Money(paidSum)))
+    else
+      main.count:SetText(string.format("%d 件  ·  参考 %s", total, DS.Money(sum)))
+    end
   elseif tab == "auction" then
     local sortBy = (DS.db and DS.db.settings and DS.db.settings.auctionSort) or "amount"
     local st = DS.AuctionTradeStats("all", time(), allChars, sortBy)

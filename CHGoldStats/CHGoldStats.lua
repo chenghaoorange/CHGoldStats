@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.16"
+  return "2.4.17"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -4970,8 +4970,9 @@ function DS.DeleteValuable(v)
   if not v or type(list) ~= "table" then
     return false
   end
+  local target = v.raw or v
   for i = #list, 1, -1 do
-    if list[i] == v then
+    if list[i] == target then
       table.remove(list, i)
       DS.Refresh()
       return true
@@ -7262,8 +7263,93 @@ function DS.AllRuns(allChars)
   return CollectCharList(allChars, "runs")
 end
 
+-- 查询高价值掉落条目是否属于团本交易购入（先看自身 paid，再匹配同角色 raidLoot 与 trades）
+function DS.FindValuableTradePaid(charData, v)
+  if type(v) ~= "table" then return nil, nil end
+  if tonumber(v.paid) and tonumber(v.paid) > 0 then
+    return tonumber(v.paid), v.partner
+  end
+  if type(charData) ~= "table" then return nil, nil end
+  local itemID = tonumber(v.item)
+  local vAt = tonumber(v.at) or 0
+  if not itemID or itemID <= 0 then return nil, nil end
+  local maxGap = 4 * 3600
+  local bestPaid, bestPartner, bestDiff = nil, nil, maxGap + 1
+  for _, rl in ipairs(charData.raidLoot or {}) do
+    if tonumber(rl.id) == itemID and (tonumber(rl.paid) or 0) > 0 then
+      local diff = math.abs((tonumber(rl.at) or 0) - vAt)
+      if diff <= maxGap and diff < bestDiff then
+        bestDiff = diff
+        bestPaid = tonumber(rl.paid)
+        bestPartner = rl.partner
+      end
+    end
+  end
+  if bestPaid then
+    return bestPaid, bestPartner
+  end
+  local needle = "|Hitem:" .. tostring(itemID) .. ":"
+  for _, tr in ipairs(charData.trades or {}) do
+    local gm = tonumber(tr.giveMoney) or 0
+    local tm = tonumber(tr.takeMoney) or 0
+    local netPaid = gm - tm
+    if netPaid > 0 and type(tr.takeItems) == "table" then
+      local matched = false
+      for _, s in ipairs(tr.takeItems) do
+        if tostring(s):find(needle, 1, true) then
+          matched = true
+          break
+        end
+      end
+      if matched then
+        local diff = math.abs((tonumber(tr.at) or 0) - vAt)
+        if diff <= maxGap and diff < bestDiff then
+          bestDiff = diff
+          bestPaid = netPaid
+          bestPartner = tr.target
+        end
+      end
+    end
+  end
+  return bestPaid, bestPartner
+end
+
 function DS.AllValuables(allChars)
-  return CollectCharList(allChars, "valuables")
+  local out = {}
+  local function appendFrom(charData, charName)
+    if type(charData) ~= "table" then return end
+    for _, v in ipairs(charData.valuables or {}) do
+      local paid, partner = DS.FindValuableTradePaid(charData, v)
+      if charName or (paid and paid > 0 and not v.paid) then
+        local copy = {}
+        for k, val in pairs(v) do copy[k] = val end
+        copy.raw = v
+        if charName then copy.char = charName end
+        if paid and paid > 0 then
+          copy.paid = paid
+          copy.partner = partner
+          copy.from = "trade"
+        end
+        out[#out + 1] = copy
+      else
+        out[#out + 1] = v
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for key, charData in pairs(DS.db.chars) do
+      if type(charData) == "table" then
+        local short = key:match("^([^%-]+)")
+        appendFrom(charData, short and DS.Trim(short) or key)
+      end
+    end
+    table.sort(out, function(a, b)
+      return (a.at or 0) < (b.at or 0)
+    end)
+  else
+    appendFrom(DS.data, nil)
+  end
+  return out
 end
 
 function DS.AllFarms(allChars)
@@ -7518,7 +7604,14 @@ function DS.RecordValuables(run, at)
     if addN > 0 then
       run.valuablesRecorded[it.item] = it.n
       local addV = math.floor(it.price * addN + 0.5)
-      data.valuables[#data.valuables + 1] = { at = at, name = run.name, item = it.item, n = addN, price = it.price, v = addV, from = it.from or DS.marketFrom[it.item] }
+      local rec = { at = at, name = run.name, item = it.item, n = addN, price = it.price, v = addV, from = it.from or DS.marketFrom[it.item] }
+      local paid, partner = DS.FindValuableTradePaid(data, rec)
+      if paid and paid > 0 then
+        rec.paid = paid
+        rec.partner = partner
+        rec.from = "trade"
+      end
+      data.valuables[#data.valuables + 1] = rec
     end
   end
   while #data.valuables > MAX_VALUABLES do
