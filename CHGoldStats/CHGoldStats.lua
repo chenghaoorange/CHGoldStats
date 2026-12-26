@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.5.0"
+  return "2.5.1"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -883,7 +883,7 @@ local function RosterOverlap(a, b)
   return common, ca, cb, denom > 0 and (common / denom) or 1
 end
 
--- 两个队伍名单是否完全换人（均单人=false；单人↔有队=true；全员无交集=true；有任意共同队友=false）
+-- 两个队伍名单是否完全换人（均单人=false；单人与有队互切=true；全员无交集=true；有任意共同队友=false）
 local function RosterTotallyChanged(a, b)
   if (a == nil) ~= (b == nil) then
     return true
