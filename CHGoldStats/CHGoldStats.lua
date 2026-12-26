@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.11"
+  return "2.4.12"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -359,10 +359,48 @@ end
 
 local function GetMoneySafe()
   local ok, money = pcall(GetMoney)
-  if ok and type(money) == "number" then
+  if ok and type(money) == "number" and money >= 0 then
     return money
   end
   return nil
+end
+
+-- 读取最近一次有效台账余额，避免登录/过门瞬间 GetMoney() 返回过渡态 0 污染基准
+local function KnownLedgerMoney()
+  local ledger = DS.data and DS.data.ledger
+  if type(ledger) ~= "table" then
+    return nil
+  end
+  local latestDay, latestVal
+  for dk, l in pairs(ledger) do
+    if type(l) == "table" and tonumber(l.lastMoney) and tonumber(l.lastMoney) > 0 then
+      if not latestDay or dk > latestDay then
+        latestDay = dk
+        latestVal = tonumber(l.lastMoney)
+      end
+    end
+  end
+  return latestVal
+end
+
+-- 安全更新 DS.lastMoney：绝不让读条/切图/进本瞬间的过渡态 0 覆盖已知正余额
+local function SyncLastMoney(allowZero)
+  local m = GetMoneySafe()
+  if m == nil then
+    return DS.lastMoney
+  end
+  if m == 0 and not allowZero then
+    if DS.lastMoney and DS.lastMoney > 0 then
+      return DS.lastMoney
+    end
+    local known = KnownLedgerMoney()
+    if known and known > 0 then
+      DS.lastMoney = known
+      return known
+    end
+  end
+  DS.lastMoney = m
+  return m
 end
 
 -- ---------------------------------------------------------------------------
@@ -535,7 +573,7 @@ function DS.OnLogin()
     end
   end
   local now = time()
-  DS.lastMoney = GetMoneySafe()
+  SyncLastMoney(false)
   DS.HookSpendSources()
   DS.SyncLedgerStart(now)
   DS.PurgeLedger(now)
@@ -1553,7 +1591,7 @@ local function Begin(info, first, noEntry)
     DS.FinishFarm(false)
   end
   local now = time()
-  local curMoney = GetMoneySafe()
+  local curMoney = SyncLastMoney(false)
   local run = {
     name = info.name, type = info.type, diff = info.diff, id = info.id,
     startedAt = now, secs = 0, syncAt = now, outsideSince = nil, inside = true,
@@ -1563,7 +1601,6 @@ local function Begin(info, first, noEntry)
   }
   DS.data.current = run
   RecordSubZone(run)
-  DS.lastMoney = curMoney
   DS.ApplyAutoSwitchScope(true)
   if noEntry then
     -- 不算又进了一次
@@ -1690,7 +1727,7 @@ local function Reenter(run)
   local leftAt = run.outsideSince
   run.inside, run.syncAt, run.outsideSince, run.leftWorldAt = true, now, nil, nil
   run.corpseRun, run.deadAt = nil, nil
-  DS.lastMoney = GetMoneySafe()
+  SyncLastMoney(false)
   DS.ApplyAutoSwitchScope(true)
   DS.ClearServerBlock()
   local group = DS.Group(run.name)
@@ -1952,7 +1989,7 @@ function DS.CheckZone()
           run.syncAt = now
           run.inside, run.outsideSince, run.leftWorldAt = true, nil, nil
           TouchEntryState(run, true, now)
-          DS.lastMoney = GetMoneySafe()
+          SyncLastMoney(false)
           DS.ApplyAutoSwitchScope(true)
         else
           -- 离线超过 5 分钟（如被系统送回副本门口仍在副本内）或上下线多次：
@@ -2015,7 +2052,7 @@ function DS.CheckZone()
       if run.leftWorldAt and gap < LOGOUT_RESUME then
         -- 短时间小退后上线人在副本外：先保留 20 秒缓冲（马上跑回本里可继续算，否则 20 秒后自动记进历史）
         run.inside, run.outsideSince, run.leftWorldAt = false, now, nil
-        DS.lastMoney = GetMoneySafe()
+        SyncLastMoney(false)
         DS.ApplyAutoSwitchScope(false)
       else
         DS.FinishNow(run, run.leftWorldAt or now, true, run.leftWorldAt ~= nil)
@@ -4711,7 +4748,7 @@ function DS.LedgerDay(dayKey, create)
   data.ledger = data.ledger or {}
   local l = data.ledger[dayKey]
   if not l and create then
-    local cur = GetMoneySafe()
+    local cur = SyncLastMoney(false)
     l = {
       startMoney = cur,
       lastMoney = cur,
@@ -4733,9 +4770,9 @@ end
 -- 登录或新建当天台账时，把当前背包金币记为基准
 function DS.SyncLedgerStart(now)
   local l = DS.LedgerDay(DS.PeriodKey(now or time(), "day"), true)
-  local cur = GetMoneySafe()
-  if l and cur ~= nil then
-    if l.startMoney == nil then
+  local cur = SyncLastMoney(false)
+  if l and cur ~= nil and not (cur == 0 and (tonumber(l.lastMoney) or 0) > 0) then
+    if l.startMoney == nil or (l.startMoney == 0 and cur > 0) then
       l.startMoney = cur
     end
     l.lastMoney = cur
@@ -5035,14 +5072,25 @@ end
 function DS.OnMoney()
   local now = GetMoneySafe()
   local last = DS.lastMoney
-  DS.lastMoney = now
   if not now then
     return
   end
   local nowTime = time()
+  local anyCashUI = FrameShown("MerchantFrame") or FrameShown("MailFrame")
+    or FrameShown("AuctionFrame") or FrameShown("AuctionHouseFrame") or FrameShown("TradeFrame")
+  -- 防止客户端切图/读条/重载瞬间 GetMoney() 临时返回 0：
+  -- 1) 已知余额 >= 1金 且无任何花钱窗口打开却瞬变为 0 -> 视为过渡态假 0，直接忽略，不覆写 DS.lastMoney
+  if now == 0 and last and last >= 10000 and not anyCashUI then
+    return
+  end
   local dayKey = DS.PeriodKey(nowTime, "day")
   local l = DS.LedgerDay(dayKey, true)
   if not last then
+    local known = KnownLedgerMoney()
+    if now == 0 and known and known > 0 then
+      return
+    end
+    DS.lastMoney = now
     if l then
       l.lastMoney = now
     end
@@ -5050,8 +5098,31 @@ function DS.OnMoney()
   end
   local delta = now - last
   if delta == 0 then
+    DS.lastMoney = now
     return
   end
+  local cat = MoneyCategory(delta)
+  -- 2) 上次基准为 0 且本次突然恢复大额余额（>= 1金），且处于切图过渡期或被归类为 loot 无交易/邮箱窗口：
+  --    本质是余额基准丢失/归零，只同步基准不记入拾取/收入
+  if last == 0 and now >= 10000 and (
+      (DS.moneySettleUntil and nowTime <= DS.moneySettleUntil)
+      or (cat == "loot" and not anyCashUI)
+    ) then
+    DS.lastMoney = now
+    if l then
+      l.lastMoney = now
+    end
+    return
+  end
+  -- 3) 单笔所谓“地面拾取”>= 50金 且几乎等于当前全部现金余额（>= 90%），说明同样发生了余额基准归零，只同步基准
+  if cat == "loot" and delta >= 500000 and now > 0 and delta >= now * 0.90 then
+    DS.lastMoney = now
+    if l then
+      l.lastMoney = now
+    end
+    return
+  end
+  DS.lastMoney = now
   -- 如果刚收到过 QUEST_TURNED_IN 并已经记过账，这里只同步背包余额，避免任务金币双倍计算
   local pq = DS.pendingQuest
   if pq and nowTime - pq.at <= 2 and delta == pq.copper then
@@ -5071,7 +5142,6 @@ function DS.OnMoney()
     DS.Refresh()
     return
   end
-  local cat = MoneyCategory(delta)
   -- 收支分离：delta > 0 记入收入（永远 >= 0），delta < 0 记入花费并记录明细
   if l then
     NormalizeLedgerDay(l)
@@ -5115,7 +5185,7 @@ function DS.OnMoney()
   end
   -- 卖店/修装/邮件/交易只影响今日收支台账，不再塞进单趟副本效率，避免一次性卖存货拉爆每小时或重复计算
   local run = DS.data and DS.data.current
-  if run and cat == "loot" and run.inside then
+  if run and cat == "loot" and run.inside and delta > 0 then
     run.coin = (run.coin or 0) + delta
     DS.lastLootMoney = { delta = delta, at = nowTime, dayKey = dayKey, run = run }
   elseif not run and cat == "loot" and delta > 0 and not Where()
@@ -9162,6 +9232,7 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
     if event == "PLAYER_ENTERING_WORLD" then
       DS.enteredWorld = true
+      DS.moneySettleUntil = time() + 3
       if arg1 == true or arg2 == true then
         DS.zonePending = true
       end
