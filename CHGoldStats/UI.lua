@@ -3738,40 +3738,237 @@ Y.BLOCKED = Y.LOCK + LOCK_ROWS * Y.LOCK_STEP + 4
 Y.BOTTOM = Y.LIST + ROWS * ROW_H + 14
 Y.BOTTOM2 = Y.BOTTOM + Y.H_TAB + 8
 
--- 未卖出物品管理弹窗：查看价格来源，快捷核销（已卖/自用/分解）或忽略估价
+-- 今日收支明细弹窗：整合「全部收支 / 收入明细 / 支出明细 / 待售物品」四个页签，支持分类汇总、物品左键看属性、核销与忽略
 local unsoldPage = 1
 local UNSOLD_ROWS = 10
+local unsoldTab = "all" -- all | income | expense | unsold
+
+local function ExtractCashItemID(rec)
+  if not rec then return nil end
+  if rec.itemID and tonumber(rec.itemID) then return tonumber(rec.itemID) end
+  local d = tostring(rec.detail or "")
+  local id = d:match("|Hitem:(%d+)")
+  return id and tonumber(id) or nil
+end
+
+local function CollectTodayCash(now)
+  local todayKey = DS.PeriodKey(now, "day")
+  local incs, exps = {}, {}
+  local incByKind, expByKind = {}, {}
+  for _, rec in ipairs(DS.AllIncomes(allChars) or {}) do
+    if rec.at and DS.PeriodKey(rec.at, "day") == todayKey then
+      incs[#incs + 1] = rec
+      local k = rec.kind or "other"
+      incByKind[k] = (incByKind[k] or 0) + (tonumber(rec.amount) or 0)
+    end
+  end
+  for _, rec in ipairs(DS.AllExpenses(allChars) or {}) do
+    if rec.at and DS.PeriodKey(rec.at, "day") == todayKey then
+      exps[#exps + 1] = rec
+      local k = rec.kind or "other"
+      expByKind[k] = (expByKind[k] or 0) + (tonumber(rec.amount) or 0)
+    end
+  end
+  return incs, exps, incByKind, expByKind
+end
+
+local function FormatKindSummary(byKind, labels, prefixSign, color)
+  local arr = {}
+  for k, amt in pairs(byKind or {}) do
+    if amt > 0 then
+      arr[#arr + 1] = { k = k, amt = amt }
+    end
+  end
+  if #arr == 0 then
+    return C.dim .. "暂无明细|r"
+  end
+  table.sort(arr, function(a, b) return a.amt > b.amt end)
+  local parts = {}
+  for i = 1, math.min(5, #arr) do
+    local e = arr[i]
+    local lbl = (labels and labels[e.k]) or "其他"
+    parts[#parts + 1] = string.format("%s %s%s%s|r", lbl, color, prefixSign, DS.Money(e.amt))
+  end
+  return table.concat(parts, "  ·  ")
+end
+
+local function BuildTodayKindLine(byKind, bag, isIncome)
+  local hasAny = false
+  for _, v in pairs(byKind or {}) do
+    if v > 0 then hasAny = true; break end
+  end
+  if hasAny then
+    return FormatKindSummary(byKind, isIncome and DS.INCOME_LABEL or DS.EXPENSE_LABEL, isIncome and "+" or "-", isIncome and C.green or C.red)
+  end
+  -- 兼容老账本仅有汇总字段但无逐笔流水的情况
+  local fb = {}
+  if isIncome then
+    if (bag.loot or 0) > 0 then fb.loot = bag.loot end
+    if (bag.quest or 0) > 0 then fb.quest = bag.quest end
+    if (bag.vendor or 0) > 0 then fb.vendor = bag.vendor end
+    if (bag.mail or 0) > 0 then fb.mail = bag.mail end
+    if (bag.trade or 0) > 0 then fb.trade = bag.trade end
+  else
+    if (bag.repair or 0) > 0 then fb.repair = bag.repair end
+  end
+  return FormatKindSummary(fb, isIncome and DS.INCOME_LABEL or DS.EXPENSE_LABEL, isIncome and "+" or "-", isIncome and C.green or C.red)
+end
 
 RefreshUnsoldUI = function()
   if not unsoldFrame or not DS.data then
     return
   end
-  local total, items = DS.UnsoldLootDetails("today", time(), allChars)
-  items = items or {}
-  local pages = math.max(1, math.ceil(#items / UNSOLD_ROWS))
+  local now = time()
+  local bag = DS.BagLedger("today", now, allChars)
+  local incTotal = bag.income or 0
+  local expTotal = bag.expense or 0
+  local netTotal = bag.net or (incTotal - expTotal)
+  local unsoldTotal, unsoldItems = DS.UnsoldLootDetails("today", now, allChars)
+  unsoldItems = unsoldItems or {}
+  local incs, exps, incByKind, expByKind = CollectTodayCash(now)
+
+  local titleTag = allChars and "今日全号收支明细" or "今日收支明细"
+  if unsoldFrame.title then
+    unsoldFrame.title:SetText(C.gold .. titleTag .. "|r")
+  end
+  unsoldFrame.summary:SetText(string.format(
+    "收入 %s+%s|r   支出 %s-%s|r   净余 %s   待售预估 %s+%s|r",
+    C.green, DS.Money(incTotal),
+    C.red, DS.Money(expTotal),
+    CoinText(netTotal),
+    C.gold, DS.Money(unsoldTotal or 0)))
+  if unsoldFrame.kindIn then
+    unsoldFrame.kindIn:SetText(C.green .. "收入分类：|r" .. BuildTodayKindLine(incByKind, bag, true))
+  end
+  if unsoldFrame.kindOut then
+    unsoldFrame.kindOut:SetText(C.red .. "支出分类：|r" .. BuildTodayKindLine(expByKind, bag, false))
+  end
+
+  if unsoldFrame.tabs then
+    local tabCounts = {
+      all = #incs + #exps,
+      income = #incs,
+      expense = #exps,
+      unsold = #unsoldItems,
+    }
+    local tabNames = {
+      all = "全部收支",
+      income = "收入明细",
+      expense = "支出明细",
+      unsold = "待售物品",
+    }
+    for _, td in ipairs(unsoldFrame.tabs) do
+      local active = (td.key == unsoldTab)
+      local txt = string.format("%s (%d)", tabNames[td.key], tabCounts[td.key] or 0)
+      td:SetText(active and (C.gold .. txt .. "|r") or txt)
+      if td.label and td.label.SetTextColor then
+        td.label:SetTextColor(active and 1 or 0.78, active and 0.82 or 0.82, active and 0.18 or 0.88, 1)
+      end
+      if td.underline then
+        td.underline:SetShown(active)
+      end
+    end
+  end
+
+  local list = {}
+  if unsoldTab == "unsold" then
+    list = unsoldItems
+    if unsoldFrame.tipLine then
+      unsoldFrame.tipLine:SetText(C.dim .. "左键物品看属性 ·「核销」标记已卖/自用 ·「忽略」不计入预估|r")
+    end
+  else
+    if unsoldTab == "all" or unsoldTab == "income" then
+      for _, rec in ipairs(incs) do
+        list[#list + 1] = { isIncome = true, rec = rec, at = rec.at or 0 }
+      end
+    end
+    if unsoldTab == "all" or unsoldTab == "expense" then
+      for _, rec in ipairs(exps) do
+        list[#list + 1] = { isIncome = false, rec = rec, at = rec.at or 0 }
+      end
+    end
+    table.sort(list, function(a, b)
+      return (a.at or 0) > (b.at or 0)
+    end)
+    if unsoldFrame.tipLine then
+      unsoldFrame.tipLine:SetText(C.dim .. "按时间倒序显示今日逐笔明细 · 悬停看完整详情 · 左键物品可查看属性|r")
+    end
+  end
+
+  local pages = math.max(1, math.ceil(#list / UNSOLD_ROWS))
   if unsoldPage > pages then unsoldPage = pages end
   if unsoldPage < 1 then unsoldPage = 1 end
-  unsoldFrame.summary:SetText(string.format("未卖出共 %d 种  合计预估 %s%s|r",
-    #items, C.gold, DS.Money(total or 0)))
   local startIdx = (unsoldPage - 1) * UNSOLD_ROWS
   for i = 1, UNSOLD_ROWS do
     local row = unsoldFrame.rows[i]
-    local item = items[startIdx + i]
-    if item then
-      row.item = item
-      local qtyStr = (item.count or 1) > 1 and (" ×" .. item.count) or ""
-      SetText(row.name, DS.ItemName(item.id) .. qtyStr)
-      row.price:SetText(string.format("%s%s|r %s(%s)|r",
-        C.gold, DS.Money(item.totalPrice or 0), C.dim, item.sourceLabel or "估价"))
-      row.btnSold:SetShown(not allChars)
-      row.btnIgnore:SetShown(not allChars)
+    local entry = list[startIdx + i]
+    if entry then
+      row.tip = nil
+      if unsoldTab == "unsold" then
+        row.item = entry
+        row.cashEntry = nil
+        row.time:SetText("")
+        row.cat:SetText("")
+        row.name:ClearAllPoints()
+        row.name:SetPoint("LEFT", row, "LEFT", 0, 0)
+        row.name:SetWidth(292)
+        local qtyStr = (entry.count or 1) > 1 and (" ×" .. entry.count) or ""
+        SetText(row.name, DS.ItemName(entry.id) .. qtyStr)
+        row.price:ClearAllPoints()
+        row.price:SetPoint("RIGHT", row, "RIGHT", -114, 0)
+        row.price:SetWidth(186)
+        row.price:SetText(string.format("%s%s|r %s(%s)|r",
+          C.gold, DS.Money(entry.totalPrice or 0), C.dim, entry.sourceLabel or "估价"))
+        row.btnSold:SetShown(not allChars)
+        row.btnIgnore:SetShown(not allChars)
+      else
+        local rec = entry.rec
+        local isInc = entry.isIncome
+        local label = isInc and (DS.INCOME_LABEL[rec.kind] or "其他收入") or (DS.EXPENSE_LABEL[rec.kind] or "其他花费")
+        local col = isInc and C.green or C.red
+        row.item = nil
+        row.cashEntry = entry
+        row.time:SetText(C.dim .. date("%H:%M", rec.at or now) .. "|r")
+        row.cat:SetText(col .. label .. "|r")
+        row.name:ClearAllPoints()
+        row.name:SetPoint("LEFT", row, "LEFT", 128, 0)
+        row.name:SetWidth(332)
+        local detail = DS.ResolveItemText(rec.detail or label)
+        if rec.char then
+          detail = C.dim .. "[" .. rec.char .. "]|r " .. detail
+        end
+        row.name:SetText(detail)
+        row.price:ClearAllPoints()
+        row.price:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+        row.price:SetWidth(134)
+        row.price:SetText(CoinText(isInc and (rec.amount or 0) or -(rec.amount or 0)))
+        row.tip = isInc and IncomeTip(rec) or ExpenseTip(rec)
+        row.btnSold:Hide()
+        row.btnIgnore:Hide()
+      end
       row:Show()
     else
       row.item = nil
+      row.cashEntry = nil
+      row.tip = nil
       row:Hide()
     end
   end
-  unsoldFrame.empty:SetShown(#items == 0)
+
+  if #list == 0 then
+    if unsoldTab == "unsold" then
+      unsoldFrame.empty:SetText(C.dim .. "暂无未卖出物品（全部已变现或已核销）|r")
+    elseif unsoldTab == "income" then
+      unsoldFrame.empty:SetText(C.dim .. "今日暂无收入明细记录|r")
+    elseif unsoldTab == "expense" then
+      unsoldFrame.empty:SetText(C.dim .. "今日暂无支出明细记录|r")
+    else
+      unsoldFrame.empty:SetText(C.dim .. "今日暂无收支明细记录|r")
+    end
+    unsoldFrame.empty:Show()
+  else
+    unsoldFrame.empty:Hide()
+  end
   if unsoldFrame.prevBtn.SetEnabled then unsoldFrame.prevBtn:SetEnabled(unsoldPage > 1) end
   if unsoldFrame.nextBtn.SetEnabled then unsoldFrame.nextBtn:SetEnabled(unsoldPage < pages) end
   unsoldFrame.pageTxt:SetText(string.format("%d/%d", unsoldPage, pages))
@@ -3779,32 +3976,74 @@ RefreshUnsoldUI = function()
   for _ in pairs(DS.data.ignoredUnsold or {}) do
     ignoredCount = ignoredCount + 1
   end
-  unsoldFrame.clearIgnore:SetShown(ignoredCount > 0 and not allChars)
+  unsoldFrame.clearIgnore:SetShown(unsoldTab == "unsold" and ignoredCount > 0 and not allChars)
   if ignoredCount > 0 then
     unsoldFrame.clearIgnore:SetText(string.format("恢复已忽略(%d)", ignoredCount))
   end
 end
 
-function UI.ShowUnsold()
+function UI.ShowUnsold(initialTab)
+  if initialTab then
+    unsoldTab = initialTab
+    unsoldPage = 1
+  end
   if not unsoldFrame then
-    unsoldFrame = ModalPanel("CHGoldStatsUnsoldFrame", 520, 416, C.gold .. "今日待售物品|r", "unsoldPos")
-    unsoldFrame.summary = AddText(unsoldFrame, "", 18, 46, 480, 20, FS_SMALL)
-    AddText(unsoldFrame, C.dim .. "左键物品看属性 ·「核销」标记已卖/自用 ·「忽略」不计入预估", 18, 66, 480, 18, FS_SMALL)
-    Rule(unsoldFrame, 18, 88, 484, C.border[1], C.border[2], C.border[3], 0.35)
+    unsoldFrame = ModalPanel("CHGoldStatsUnsoldFrame", 640, 476, C.gold .. "今日收支明细|r", "unsoldPos")
+    unsoldFrame.summary = AddText(unsoldFrame, "", 18, 44, 604, 20, FS_SMALL)
+    unsoldFrame.kindIn = AddText(unsoldFrame, "", 18, 66, 604, 18, FS_SMALL)
+    unsoldFrame.kindOut = AddText(unsoldFrame, "", 18, 86, 604, 18, FS_SMALL)
+    unsoldFrame.tabs = {}
+    local tabDefs = {
+      { key = "all", text = "全部收支", x = 18 },
+      { key = "income", text = "收入明细", x = 148 },
+      { key = "expense", text = "支出明细", x = 278 },
+      { key = "unsold", text = "待售物品", x = 408 },
+    }
+    for _, td in ipairs(tabDefs) do
+      local tb = Button(unsoldFrame, td.text, 122, 24, function()
+        unsoldTab = td.key
+        unsoldPage = 1
+        RefreshUnsoldUI()
+      end)
+      tb:SetPoint("TOPLEFT", unsoldFrame, "TOPLEFT", td.x, -110)
+      tb.key = td.key
+      local ul = tb:CreateTexture(nil, "OVERLAY")
+      ul:SetPoint("BOTTOMLEFT", tb, "BOTTOMLEFT", 6, 1)
+      ul:SetPoint("BOTTOMRIGHT", tb, "BOTTOMRIGHT", -6, 1)
+      ul:SetHeight(2)
+      ul:SetColorTexture(1, 0.82, 0.18, 1)
+      ul:Hide()
+      tb.underline = ul
+      unsoldFrame.tabs[#unsoldFrame.tabs + 1] = tb
+    end
+    unsoldFrame.tipLine = AddText(unsoldFrame, "", 18, 140, 604, 18, FS_SMALL)
+    Rule(unsoldFrame, 18, 160, 604, C.border[1], C.border[2], C.border[3], 0.35)
     unsoldFrame.rows = {}
     for i = 1, UNSOLD_ROWS do
-      local y = 96 + (i - 1) * 26
+      local y = 166 + (i - 1) * 26
       local row = CreateFrame("Frame", nil, unsoldFrame)
       row:SetPoint("TOPLEFT", unsoldFrame, "TOPLEFT", 18, -y)
-      row:SetSize(484, 24)
+      row:SetSize(604, 24)
       row:EnableMouse(true)
+      row:SetScript("OnEnter", function(self)
+        if self.tip then ShowTip(self) end
+      end)
+      row:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
+      end)
       row:SetScript("OnMouseUp", function(_, btn)
-        if btn == "LeftButton" and row.item then
+        if btn ~= "LeftButton" then return end
+        if row.item then
           OpenItemPopup(row.item.id)
+        elseif row.cashEntry and row.cashEntry.rec then
+          local id = ExtractCashItemID(row.cashEntry.rec)
+          if id then OpenItemPopup(id) end
         end
       end)
-      row.name = AddText(row, "", 0, 3, 210, 18, FS_SMALL)
-      row.price = AddText(row, "", 214, 3, 154, 18, FS_SMALL, "RIGHT")
+      row.time = AddText(row, "", 0, 3, 46, 18, FS_SMALL)
+      row.cat = AddText(row, "", 48, 3, 76, 18, FS_SMALL)
+      row.name = AddText(row, "", 128, 3, 332, 18, FS_SMALL)
+      row.price = AddText(row, "", 466, 3, 134, 18, FS_SMALL, "RIGHT")
       row.btnSold = Button(row, "核销", 48, 20, function()
         if row.item then
           DS.NoteSoldItem(row.item.id, row.item.count or 1)
@@ -3820,13 +4059,13 @@ function UI.ShowUnsold()
       row.btnIgnore:SetPoint("RIGHT", row, "RIGHT", 0, 0)
       unsoldFrame.rows[i] = row
     end
-    unsoldFrame.empty = AddText(unsoldFrame, C.dim .. "暂无未卖出物品（全部已变现或已核销）", 18, 190, 484, 24, FS_SMALL, "CENTER")
+    unsoldFrame.empty = AddText(unsoldFrame, "", 18, 268, 604, 24, FS_SMALL, "CENTER")
     unsoldFrame.prevBtn = Button(unsoldFrame, "上一页", 64, 24, function()
       unsoldPage = math.max(1, unsoldPage - 1)
       RefreshUnsoldUI()
     end)
     unsoldFrame.prevBtn:SetPoint("BOTTOMLEFT", unsoldFrame, "BOTTOMLEFT", 18, 14)
-    unsoldFrame.pageTxt = AddText(unsoldFrame, "1/1", 88, 376, 56, 20, FS_SMALL, "CENTER")
+    unsoldFrame.pageTxt = AddText(unsoldFrame, "1/1", 88, 438, 56, 20, FS_SMALL, "CENTER")
     unsoldFrame.nextBtn = Button(unsoldFrame, "下一页", 64, 24, function()
       unsoldPage = unsoldPage + 1
       RefreshUnsoldUI()
@@ -5045,11 +5284,14 @@ local function TodayBarHoverLines()
   local realNet = bag.net or ((bag.income or 0) - (bag.expense or 0))
   local unsoldTotal, unsoldItems = DS.UnsoldLootDetails("today", now, allChars)
   local expTotal = realNet + (unsoldTotal or 0)
+  local _, _, incByKind, expByKind = CollectTodayCash(now)
   local tag = allChars and "今日全账号收支明细" or "今日收支明细"
   local lines = {
     C.gold .. tag .. "|r",
     string.format("收入：%s%s|r   花费：%s-%s|r",
       C.green, DS.Money(bag.income or 0, true), C.red, DS.Money(bag.expense or 0)),
+    string.format("  " .. C.dim .. "收入构成：|r%s", BuildTodayKindLine(incByKind, bag, true)),
+    string.format("  " .. C.dim .. "支出构成：|r%s", BuildTodayKindLine(expByKind, bag, false)),
     string.format("净余：%s  %s(收入 - 花费)|r", CoinText(realNet), C.dim),
     string.format("未卖店/待售物品预估：%s+%s|r", C.gold, DS.Money(unsoldTotal or 0)),
     string.format("预计收益：%s  %s(净余 + 未卖出物品)|r", CoinText(expTotal), C.dim),
@@ -5058,8 +5300,8 @@ local function TodayBarHoverLines()
   if ah and ah.stale then
     lines[#lines + 1] = string.format("|cffffaa33提醒：AH价格数据已 %d 天未更新，请前往拍卖行扫描！|r", ah.days or 3)
   end
-  AppendUnsoldLines(lines, unsoldItems, 15)
-  lines[#lines + 1] = C.dim .. "左键点击此栏可管理 / 核销未卖出物品|r"
+  AppendUnsoldLines(lines, unsoldItems, 10)
+  lines[#lines + 1] = C.dim .. "左键点击此栏查看今日详细收入、支出与待售物品|r"
   return lines
 end
 
@@ -5208,7 +5450,7 @@ local function BuildMain()
     main.todayOutBar:SetSize(4, 6)
     main.todayOutBar:SetColorTexture(0.92, 0.30, 0.34, 0.95)
     main.todayExpVal = AddText(tc, "", 12, 83, 260, 15, FS_SMALL, "RIGHT")
-    tc:SetScript("OnClick", DS.Try("未卖出明细", function() UI.ShowUnsold() end))
+    tc:SetScript("OnClick", DS.Try("今日收支明细", function() UI.ShowUnsold("all") end))
     AttachTip(tc, TodayBarHoverLines)
   end
 
