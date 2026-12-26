@@ -17,23 +17,47 @@ local LOCK_ROWS = 4
 local FS_TITLE, FS_SECTION, FS_BIG, FS_TIME = 19, 16, 24, 36
 local FS_BODY, FS_CELL, FS_SMALL, FS_BTN = 15, 15, 13, 14
 
--- 配色（深邃暗黑卡片 + 鎏金高光点缀）
+-- 配色（深邃暗金仪表盘 + 层次卡片 + 柔和语义色）
 local C = {
-  bg = { 0.06, 0.07, 0.10, 0.96 },
-  headerBg = { 0.09, 0.11, 0.16, 0.98 },
-  box = { 0.10, 0.12, 0.18, 0.95 },
-  border = { 0.45, 0.52, 0.68, 0.9 },
-  accent = { 0.95, 0.78, 0.25, 0.9 }, -- 鎏金高光
+  bg = { 0.05, 0.06, 0.09, 0.97 },
+  headerBg = { 0.08, 0.10, 0.15, 0.98 },
+  box = { 0.09, 0.11, 0.16, 0.96 },
+  border = { 0.36, 0.43, 0.58, 0.85 },
+  accent = { 0.95, 0.78, 0.25, 0.92 }, -- 鎏金高光
   gold = "|cffffd100",
-  green = "|cff33dd33",
-  red = "|cffff5050",
-  grey = "|cff9a9a9a",
-  dim = "|cff6f6f7a",
+  green = "|cff38e065",
+  red = "|cffff5c5c",
+  grey = "|cff9aa3b2",
+  dim = "|cff687080",
   blue = "|cff7fd0ff",
-  orange = "|cffff9900",
-  white = "|cffe6e6e6",
-  header = "|cff8fb8e6",
-  purple = "|cffc080ff",
+  cyan = "|cff48e2c2",
+  orange = "|cffffa433",
+  white = "|cffeceff4",
+  header = "|cff94bce8",
+  purple = "|cffc488ff",
+}
+
+-- 收支分类专属图标与色彩规范（用于列表图标徽章、弹窗与分类占比示意图条）
+local INCOME_STYLE = {
+  auction = { icon = "Interface\\Icons\\INV_Misc_Coin_17", col = "|cffffcc33", rgb = { 0.96, 0.78, 0.22 }, short = "拍卖" },
+  vendor  = { icon = "Interface\\Icons\\INV_Misc_Bag_10",  col = "|cff38e065", rgb = { 0.24, 0.84, 0.44 }, short = "卖店" },
+  loot    = { icon = "Interface\\Icons\\INV_Misc_Coin_01", col = "|cffffdf66", rgb = { 0.90, 0.82, 0.36 }, short = "拾取" },
+  quest   = { icon = "Interface\\Icons\\INV_Misc_Note_01", col = "|cff66c8ff", rgb = { 0.38, 0.76, 0.98 }, short = "任务" },
+  trade   = { icon = "Interface\\Icons\\INV_Misc_Coin_05", col = "|cff48e2c2", rgb = { 0.28, 0.88, 0.76 }, short = "交易" },
+  mail    = { icon = "Interface\\Icons\\INV_Letter_15",    col = "|cff94c6ff", rgb = { 0.56, 0.76, 0.98 }, short = "邮箱" },
+  other   = { icon = "Interface\\Icons\\INV_Misc_Coin_02", col = "|cffb0b8c8", rgb = { 0.65, 0.70, 0.78 }, short = "其他" },
+}
+local EXPENSE_STYLE = {
+  repair   = { icon = "Interface\\Icons\\Trade_BlackSmithing",    col = "|cffff6b6b", rgb = { 0.94, 0.38, 0.38 }, short = "修装" },
+  auction  = { icon = "Interface\\Icons\\INV_Misc_Coin_17",       col = "|cffffa433", rgb = { 0.96, 0.62, 0.22 }, short = "拍卖" },
+  merchant = { icon = "Interface\\Icons\\INV_Misc_Bag_08",        col = "|cff6eb2ff", rgb = { 0.42, 0.68, 0.98 }, short = "采购" },
+  trade    = { icon = "Interface\\Icons\\INV_Misc_Coin_05",       col = "|cffe07bff", rgb = { 0.86, 0.48, 0.96 }, short = "交易" },
+  mail     = { icon = "Interface\\Icons\\INV_Letter_15",          col = "|cffaa99ff", rgb = { 0.66, 0.60, 0.98 }, short = "邮资" },
+  other    = { icon = "Interface\\Icons\\INV_Misc_PocketWatch_02", col = "|cffb0b8c8", rgb = { 0.62, 0.68, 0.76 }, short = "其他" },
+}
+local PALETTE_RGB = {
+  { 0.95, 0.78, 0.25 }, { 0.30, 0.74, 0.96 }, { 0.26, 0.84, 0.48 },
+  { 0.76, 0.50, 0.96 }, { 0.96, 0.56, 0.26 }, { 0.32, 0.86, 0.76 },
 }
 
 local main, hud, minimapBtn, exportFrame, settingsFrame, unsoldFrame, RefreshUnsoldUI, bankFrame, RefreshBankUI
@@ -199,6 +223,12 @@ local function Panel(name, parent, width, height)
     bg:SetAllPoints(frame)
     bg:SetColorTexture(C.bg[1], C.bg[2], C.bg[3], C.bg[4])
   end
+  -- 1px 顶边柔金高光线，增强暗金仪表盘质感
+  local topGlow = frame:CreateTexture(nil, "OVERLAY")
+  topGlow:SetPoint("TOPLEFT", frame, "TOPLEFT", 14, -3)
+  topGlow:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -14, -3)
+  topGlow:SetHeight(1)
+  topGlow:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.55)
   frame:Hide()
   return frame
 end
@@ -335,6 +365,54 @@ end
 function UI.IconTag(path, size)
   local sz = tonumber(size) or 13
   return string.format("|T%s:%d:%d:0:0:64:64:5:59:5:59|t ", path, sz, sz)
+end
+
+-- 生成带专属图标与语义色的收支类别徽章（如 "[图标] 修理装备"）
+local function KindBadge(kind, isIncome, useShort)
+  local tbl = isIncome and INCOME_STYLE or EXPENSE_STYLE
+  local st = tbl[kind] or tbl.other
+  local lbl = useShort and st.short or ((isIncome and DS.INCOME_LABEL[kind]) or (not isIncome and DS.EXPENSE_LABEL[kind]) or st.short)
+  return UI.IconTag(st.icon, 13) .. st.col .. L(lbl) .. "|r"
+end
+
+-- 去除收支明细列中与类别列重复的冗余前缀（保留物品链接、合并笔数与关键动作）
+local function CleanCashDetail(rawText, kind, isIncome, zone)
+  local s = tostring(rawText or "")
+  if isIncome then
+    if kind == "vendor" then
+      if s == "商人卖店" then return (zone and zone ~= "") and (C.grey .. zone .. "|r") or C.grey .. "零散杂物|r" end
+      s = s:gsub("^卖店%s+", ""):gsub("^商人卖店", "杂物")
+    elseif kind == "auction" then
+      s = s:gsub("^拍卖行售出%s+", ""):gsub("^拍卖成功：", ""):gsub("^拍卖成功:%s*", "")
+    elseif kind == "loot" and s == "拾取金币" then
+      return (zone and zone ~= "") and (C.grey .. zone .. "|r") or C.grey .. "怪物掉落|r"
+    elseif kind == "quest" and s == "任务金币" then
+      return (zone and zone ~= "") and (C.grey .. zone .. "|r") or C.grey .. "任务奖励|r"
+    elseif kind == "mail" then
+      s = s:gsub("^收到邮件：", "")
+    end
+  else
+    if kind == "repair" then
+      if s == "修理装备" then return (zone and zone ~= "") and (C.grey .. zone .. "|r") or C.grey .. "装备维修|r" end
+      s = s:gsub("^修理装备", (zone and zone ~= "") and zone or "装备维修")
+    elseif kind == "auction" then
+      s = s:gsub("^拍卖行购买%s+", "买 "):gsub("^拍卖行上架%s+", C.dim .. "押金|r ")
+    elseif kind == "merchant" then
+      s = s:gsub("^商人购买%s+", "")
+    elseif kind == "other" and s == "其他花费" then
+      return (zone and zone ~= "") and (C.grey .. zone .. "（航班/服务）|r") or C.grey .. "航班 / 服务|r"
+    end
+  end
+  return s
+end
+
+-- 榜单前三名金/银/铜排名微章
+local function RankPrefix(rank)
+  if rank == 1 then return "|cffffd100#1|r "
+  elseif rank == 2 then return "|cffb8d4ff#2|r "
+  elseif rank == 3 then return "|cffffa44d#3|r "
+  end
+  return string.format("%s#%d|r ", C.dim, rank)
 end
 
 local function CoinText(copper)
@@ -1603,88 +1681,94 @@ local function RefCoinText(copper)
   return C.grey .. fn(copper, true, 10) .. "|r"
 end
 
+local function PriceBadgeTag()
+  local b = DS.PriceSourceBadge and DS.PriceSourceBadge() or "估价"
+  return C.dim .. "[" .. L(b) .. "]|r"
+end
+
 local function HistoryTip(rec)
   local f = DS.Figures(rec)
-  local lines = { string.format("%s   %s%s", DS.RunTitle(rec), date("%Y-%m-%d %H:%M", rec.at), rec.char and ("   " .. rec.char) or "") }
-  lines[#lines + 1] = string.format("用时 %s（这一回进了 %d 次本）", DS.Clock(rec.secs), rec.entries or 1)
+  local who = rec.char and (" · " .. C.blue .. rec.char .. "|r") or ""
+  local lines = { C.gold .. DS.RunTitle(rec) .. "|r  " .. C.dim .. date("%Y-%m-%d %H:%M", rec.at) .. "|r" .. who }
+  local entTag = (rec.entries or 1) > 1 and string.format(" · 进本 %d 次", rec.entries) or ""
   if f.short then
-    lines[#lines + 1] = string.format("收入 %s。不到 %d 分钟，不计入平均用时、最快一次和每小时", DS.Money(f.real, true), tonumber(DS.db.settings.shortMinutes) or 3)
+    lines[#lines + 1] = string.format("用时 %s%s  ·  收入 %s%s|r %s(短趟不计均速)|r",
+      DS.Clock(rec.secs), entTag, C.green, DS.Money(f.real, true), C.dim)
   else
-    lines[#lines + 1] = string.format("收入 %s，折合 %s/小时", DS.Money(f.real, true), rec.secs > 0 and DS.Gold(f.perHour) or "-")
+    lines[#lines + 1] = string.format("用时 %s%s  ·  收入 %s%s|r  ·  效率 %s%s/h|r",
+      DS.Clock(rec.secs), entTag, C.green, DS.Money(f.real, true), C.gold, rec.secs > 0 and DS.Gold(f.perHour) or "-")
   end
-  lines[#lines + 1] = "明细：" .. RealPartsLine(f.coin, f.quest, f.vendor, f.repair)
+  lines[#lines + 1] = C.dim .. "构成：|r" .. RealPartsLine(f.coin, f.quest, f.vendor, f.repair)
   if (rec.valuables or 0) > 0 then
-    lines[#lines + 1] = string.format("高价值掉落 %d 件，参考 %s（清单在“高价值掉落”页签里）", rec.valuables, DS.Money(rec.valuableGold or 0, true))
+    lines[#lines + 1] = string.format("%s◆ 高价值 %d 件|r  %s", C.purple, rec.valuables, DS.Money(rec.valuableGold or 0, true))
   end
-  local bosses = table.concat(rec.bossNames or {}, "、")
-  lines[#lines + 1] = string.format("首领 %d%s，拾到 %d 件东西", rec.bosses or 0, bosses ~= "" and ("：" .. bosses) or "", f.items)
   if type(rec.bossKills) == "table" and #rec.bossKills > 0 then
+    lines[#lines + 1] = string.format("%s首领 (%d)|r  ·  拾取 %d 件", C.header, rec.bosses or #rec.bossKills, f.items)
     for _, bk in ipairs(rec.bossKills) do
       local timeStr = bk.secs and DS.Clock(bk.secs) or "--"
       local bestRec = DS.GetBossRecord and DS.GetBossRecord(rec.name, bk.name)
-      local bestStr = (bestRec and bestRec.best) and string.format("  最快 %s", DS.Clock(bestRec.best)) or ""
-      local tag = bk.isRecord and ("  " .. C.gold .. "★新纪录|r") or ""
-      lines[#lines + 1] = string.format("   · %s  %s%s%s%s", bk.name or "首领", C.gold, timeStr, "|r", bestStr .. tag)
+      local bestStr = (bestRec and bestRec.best and not bk.isRecord) and (C.dim .. " (最快 " .. DS.Clock(bestRec.best) .. ")|r") or ""
+      local tag = bk.isRecord and (" " .. C.gold .. "★新纪录|r") or ""
+      lines[#lines + 1] = string.format("  · %s  %s%s|r%s%s", bk.name or "首领", C.gold, timeStr, tag, bestStr)
     end
+  else
+    local bosses = table.concat(rec.bossNames or {}, "、")
+    lines[#lines + 1] = string.format("首领 %d%s  ·  拾取 %d 件", rec.bosses or 0, bosses ~= "" and ("：" .. bosses) or "", f.items)
   end
   if (rec.loot or 0) > 0 or (rec.unpriced or 0) > 0 then
-    lines[#lines + 1] = string.format("拾取估价（仅供参考）%s%s", DS.Money(rec.loot or 0),
-      (rec.unpriced or 0) > 0 and string.format("（另有 %d 件没有价格，没算）", rec.unpriced) or "")
-    lines[#lines + 1] = C.dim .. DS.PriceSourceStatus() .. "|r"
-    for _, item in ipairs(rec.items or {}) do
-      lines[#lines + 1] = string.format("   %s ×%d   约 %s", DS.ItemName(item[1]), item[2], DS.Money(item[3]))
+    local unp = (rec.unpriced or 0) > 0 and string.format(" · 未定价 %d件", rec.unpriced) or ""
+    lines[#lines + 1] = string.format("%s拾取参考|r %s %s%s", C.header, DS.Money(rec.loot or 0), PriceBadgeTag(), C.dim .. unp .. "|r")
+    local maxShow = math.min(#(rec.items or {}), 10)
+    for idx = 1, maxShow do
+      local item = rec.items[idx]
+      lines[#lines + 1] = string.format("  %s%s ×%d  %s%s|r", DS.ItemIconTag(item[1], 13), DS.ItemName(item[1]), item[2], C.grey, DS.Money(item[3]))
+    end
+    if #(rec.items or {}) > maxShow then
+      lines[#lines + 1] = C.dim .. string.format("  … 另有 %d 种物品（点击本行查看完整清单）|r", #rec.items - maxShow)
     end
   end
   return lines
 end
 
 local function SummaryTip(s)
-  local lines = { string.format("%s   打了 %d 次", DS.RunTitle(s), s.count) }
+  local lines = { C.gold .. DS.RunTitle(s) .. "|r  ·  " .. string.format("累计 %d 次", s.count) }
   if s.avg then
-    lines[#lines + 1] = string.format("一共 %s，平均 %s，最快 %s", DS.Clock(s.secs), DS.Clock(s.avg), DS.Clock(s.best))
+    lines[#lines + 1] = string.format("总用时 %s  ·  平均 %s  ·  最快 %s%s|r", DS.Clock(s.secs), DS.Clock(s.avg), C.gold, DS.Clock(s.best))
   else
-    lines[#lines + 1] = string.format("一共 %s", DS.Clock(s.secs))
-  end
-  if s.short > 0 then
-    lines[#lines + 1] = string.format("有 %d 趟不到 %d 分钟，不计入平均用时、最快一次和每小时", s.short, tonumber(DS.db.settings.shortMinutes) or 3)
+    lines[#lines + 1] = string.format("总用时 %s", DS.Clock(s.secs))
   end
   if s.bestAt then
-    lines[#lines + 1] = "最快的一次：" .. date("%m-%d %H:%M", s.bestAt)
+    lines[#lines + 1] = C.dim .. "最快纪录于 " .. date("%m-%d %H:%M", s.bestAt) .. (s.short > 0 and string.format("（已过滤 %d 趟短记录）", s.short) or "") .. "|r"
   end
-  lines[#lines + 1] = string.format("收入 %s，折合 %s/小时", DS.Money(s.real, true), s.rateSecs > 0 and DS.Gold(s.perHour) or "-")
-  lines[#lines + 1] = "明细：" .. RealPartsLine(s.coin, s.quest, s.vendor, s.repair)
+  lines[#lines + 1] = string.format("真实收入 %s%s|r  ·  效率 %s%s/h|r", C.green, DS.Money(s.real, true), C.gold, s.rateSecs > 0 and DS.Gold(s.perHour) or "-")
+  lines[#lines + 1] = C.dim .. "构成：|r" .. RealPartsLine(s.coin, s.quest, s.vendor, s.repair)
   if (s.loot or 0) > 0 then
-    lines[#lines + 1] = string.format("拾取估价（仅供参考）%s", DS.Money(s.loot, true))
-    lines[#lines + 1] = C.dim .. DS.PriceSourceStatus() .. "|r"
+    lines[#lines + 1] = string.format("拾取参考 %s %s", DS.Money(s.loot, true), PriceBadgeTag())
   end
-  lines[#lines + 1] = string.format("首领 %d，拾到 %d 件东西", s.bosses, s.items)
+  lines[#lines + 1] = string.format("累计首领 %d  ·  拾取 %d 件", s.bosses, s.items)
+  lines[#lines + 1] = C.dim .. "左键点击：按该副本筛选历史趟次|r"
   return lines
 end
 
 local function PeriodTip(r, kind)
-  local lines = { string.format("%s   %d 次", r.name, r.count) }
-  lines[#lines + 1] = string.format("一共 %s，平均 %s", DS.Clock(r.secs), r.count > 0 and DS.Clock(r.secs / r.count) or "-")
-  if r.short > 0 then
-    lines[#lines + 1] = string.format("有 %d 趟不到 %d 分钟，不计入每小时", r.short, tonumber(DS.db.settings.shortMinutes) or 3)
+  local lines = { C.gold .. r.name .. "|r  ·  " .. string.format("副本 %d 次", r.count) }
+  if (r.count or 0) > 0 then
+    lines[#lines + 1] = string.format("副本用时 %s（平均 %s · %s/h）",
+      DS.Clock(r.secs), DS.Clock(r.secs / r.count), r.rateSecs > 0 and DS.Gold(r.perHour) or "-")
+    lines[#lines + 1] = C.dim .. "副本构成：|r" .. RealPartsLine(r.coin, r.quest, r.vendor, r.repair)
   end
-  lines[#lines + 1] = string.format("副本收入 %s，折合 %s/小时", DS.Money(r.real, true), r.rateSecs > 0 and DS.Gold(r.perHour) or "-")
-  lines[#lines + 1] = "明细：" .. RealPartsLine(r.coin, r.quest, r.vendor, r.repair)
-  if kind == "day" then
-    if r.hasLedger then
-      lines[#lines + 1] = string.format("当日总账：收入 %s+%s|r，支出 %s-%s|r（净余 %s）",
-        C.green, DS.Money(r.ledgerIncome or 0), C.red, DS.Money(r.ledgerExpense or 0), CoinText(r.ledgerNet or 0))
-    end
+  if kind == "day" and r.hasLedger then
+    lines[#lines + 1] = string.format("当日总账：收入 %s+%s|r  ·  支出 %s-%s|r  ·  净余 %s",
+      C.green, DS.Money(r.ledgerIncome or 0), C.red, DS.Money(r.ledgerExpense or 0), CoinText(r.ledgerNet or 0))
   end
   if (r.loot or 0) > 0 then
-    lines[#lines + 1] = string.format("拾取估价（仅供参考）%s", DS.Money(r.loot, true))
-    lines[#lines + 1] = C.dim .. DS.PriceSourceStatus() .. "|r"
+    lines[#lines + 1] = string.format("拾取参考 %s %s", DS.Money(r.loot, true), PriceBadgeTag())
   end
-  lines[#lines + 1] = string.format("首领 %d，拾到 %d 件东西", r.bosses, r.items)
-  if r.partial then
-    lines[#lines + 1] = "这里面有还没打完的一趟"
+  if (r.bosses or 0) > 0 or (r.items or 0) > 0 then
+    lines[#lines + 1] = string.format("首领 %d  ·  拾取 %d 件%s", r.bosses, r.items, r.partial and (C.orange .. "（含进行中）|r") or "")
   end
   if kind == "day" then
-    lines[#lines + 1] = C.dim .. "左键点击查看当日完整收入、支出、交易、Farm与副本明细|r"
+    lines[#lines + 1] = C.dim .. "左键点击：查看当日完整收支、Farm 与副本账单|r"
   end
   return lines
 end
@@ -1712,29 +1796,44 @@ local function FillHistory(row, rec)
   local dIcon = (rec.type == "raid")
     and UI.IconTag("Interface\\Icons\\INV_Helmet_06", 13)
     or UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 13)
-  SetText(row.cells[2], dIcon .. DS.RunTitle(rec))
+  local valBadge = (rec.valuables or 0) > 0 and (" " .. C.purple .. "◆|r") or ""
+  SetText(row.cells[2], dIcon .. DS.RunTitle(rec) .. valBadge)
   row.cells[3]:SetText(DS.Clock(rec.secs))
   SetText(row.cells[4], CoinText(f.real))
   SetText(row.cells[5], RefCoinText(f.loot))
   local bCnt = rec.bosses or 0
-  row.cells[6]:SetText(bCnt > 0 and ("|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:12:12:0:0|t" .. tostring(bCnt)) or (C.dim .. "0|r"))
+  local hasNewRec = false
+  if type(rec.bossKills) == "table" then
+    for _, bk in ipairs(rec.bossKills) do
+      if bk.isRecord then hasNewRec = true; break end
+    end
+  end
+  local recStar = hasNewRec and (C.gold .. "★|r") or ""
+  row.cells[6]:SetText(bCnt > 0 and (recStar .. "|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:12:12:0:0|t" .. tostring(bCnt)) or (C.dim .. "0|r"))
   row.tip = HistoryTip(rec)
-  row.tip[#row.tip + 1] = C.dim .. "Shift + 右键：删除此条记录|r"
+  row.tip[#row.tip + 1] = C.dim .. "左键：查看本趟明细  ·  Shift+右键：删除|r"
   row.record, row.recordKind = rec, "run"
   SetRowBar(row, nil)
   row:Show()
 end
 
-local function FillSummary(row, s)
-  SetText(row.cells[1], s.name .. (s.type == "raid" and "（团队）" or ""))
-  row.cells[2]:SetText(s.count)
-  row.cells[3]:SetText(s.avg and DS.Clock(s.avg) or "--") -- 平均用时：不算太短的趟
-  row.cells[4]:SetText(s.best and DS.Clock(s.best) or "--")
-  row.cells[5]:SetText(s.rateSecs > 0 and DS.Gold(s.perHour) or "-")
+local function FillSummary(row, s, maxReal)
+  local dIcon = (s.type == "raid")
+    and UI.IconTag("Interface\\Icons\\INV_Helmet_06", 13)
+    or UI.IconTag("Interface\\Icons\\INV_Misc_Key_14", 13)
+  SetText(row.cells[1], dIcon .. s.name .. (s.type == "raid" and (C.purple .. " [团]|r") or ""))
+  row.cells[2]:SetText(tostring(s.count))
+  row.cells[3]:SetText(s.avg and DS.Clock(s.avg) or (C.dim .. "--|r"))
+  row.cells[4]:SetText(s.best and (C.gold .. DS.Clock(s.best) .. "|r") or (C.dim .. "--|r"))
+  row.cells[5]:SetText(s.rateSecs > 0 and (C.white .. DS.Gold(s.perHour) .. C.dim .. "/h|r") or (C.dim .. "-|r"))
   SetText(row.cells[6], CoinText(s.real))
   row.tip = SummaryTip(s)
-  row.record, row.recordKind = nil, nil
-  SetRowBar(row, nil)
+  row.record, row.recordKind = s, "summary"
+  if maxReal and maxReal > 0 and (s.real or 0) > 0 then
+    SetRowBar(row, COLS.summary[6], s.real / maxReal, 0.24, 0.80, 0.42, 0.16)
+  else
+    SetRowBar(row, nil)
+  end
   row:Show()
 end
 
@@ -1742,9 +1841,10 @@ local function FillPeriod(row, r, kind, maxReal)
   local incV = r.hasLedger and (r.ledgerIncome or 0) or (r.real or 0)
   local expV = r.hasLedger and (r.ledgerExpense or 0) or 0
   local netV = r.hasLedger and (r.ledgerNet or 0) or (r.real or 0)
-  SetText(row.cells[1], r.name .. (r.partial and (C.grey .. "  进行中|r") or ""))
-  row.cells[2]:SetText(r.count or 0)
-  SetText(row.cells[3], CoinText(incV))
+  local arrow = (kind == "day") and (C.gold .. " ›|r") or ""
+  SetText(row.cells[1], r.name .. (r.partial and (C.orange .. " ●|r") or "") .. arrow)
+  row.cells[2]:SetText((r.count or 0) > 0 and tostring(r.count) or (C.dim .. "0|r"))
+  SetText(row.cells[3], incV > 0 and CoinText(incV) or (C.dim .. "0银|r"))
   SetText(row.cells[4], expV > 0 and CoinText(-expV) or (C.dim .. "0银|r"))
   SetText(row.cells[5], CoinText(netV))
   SetText(row.cells[6], RefCoinText(r.loot))
@@ -1755,7 +1855,7 @@ local function FillPeriod(row, r, kind, maxReal)
     row.record, row.recordKind = nil, nil
   end
   if maxReal and maxReal > 0 and incV > 0 then
-    SetRowBar(row, PERIOD_COLS[3], incV / maxReal, 0.18, 0.72, 0.28, 0.16)
+    SetRowBar(row, PERIOD_COLS[3], incV / maxReal, 0.22, 0.78, 0.36, 0.16)
   else
     SetRowBar(row, nil)
   end
@@ -1765,46 +1865,45 @@ end
 -- 花费明细的一行和它的提示
 local function ExpenseTip(ex)
   local label = DS.EXPENSE_LABEL[ex.kind] or "其他花费"
-  local lines = { date("%Y-%m-%d %H:%M:%S", ex.at) .. (ex.char and ("   " .. ex.char) or "") .. (ex.zone and ("   " .. ex.zone) or "") }
-  lines[#lines + 1] = string.format("类别：%s", label)
+  local lines = { KindBadge(ex.kind, false) .. "  " .. C.dim .. date("%Y-%m-%d %H:%M:%S", ex.at) .. (ex.char and (" · " .. ex.char) or "") .. (ex.zone and (" · " .. ex.zone) or "") .. "|r" }
   if type(ex.sub) == "table" and #ex.sub > 0 then
-    lines[#lines + 1] = string.format("合并明细（共 %d 笔）：", ex.count or #ex.sub)
+    lines[#lines + 1] = C.header .. string.format("合并明细（%d 笔）：|r", ex.count or #ex.sub)
     for _, it in ipairs(ex.sub) do
-      local cnt = (it.count or 1) > 1 and string.format(" ×%d笔", it.count) or ""
-      lines[#lines + 1] = string.format("  · %s%s   -%s", DS.ResolveItemText(it.text or label), cnt, DS.Money(it.amount or 0))
+      local cnt = (it.count or 1) > 1 and string.format(" ×%d", it.count) or ""
+      lines[#lines + 1] = string.format("  · %s%s   %s-%s|r", DS.ResolveItemText(it.text or label), cnt, C.red, DS.Money(it.amount or 0))
     end
   else
-    lines[#lines + 1] = string.format("明细：%s", DS.ResolveItemText(ex.detail or label))
+    lines[#lines + 1] = DS.ResolveItemText(ex.detail or label)
   end
-  lines[#lines + 1] = string.format("合计花费：%s", DS.Money(ex.amount or 0))
+  lines[#lines + 1] = string.format("花费：%s-%s|r", C.red, DS.Money(ex.amount or 0))
   if ex.grouped then
-    lines[#lines + 1] = C.dim .. "已按天合并小额花费（点击顶部「今日收支」卡片可逐笔删除）|r"
+    lines[#lines + 1] = C.dim .. "按日小额汇总 · 点击顶部「今日收支」可逐笔查看或删除|r"
   elseif ex.char then
-    lines[#lines + 1] = C.dim .. "切换至「当前角色」后可 Shift + 右键删除|r"
+    lines[#lines + 1] = C.dim .. "切回「当前角色」后可 Shift+右键 删除|r"
   else
-    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条花费（同步修正台账）|r"
+    lines[#lines + 1] = C.dim .. "左键物品看属性  ·  Shift+右键：删除并修正台账|r"
   end
   return lines
 end
 
 local function FillExpense(row, ex, maxAmt)
   local label = DS.EXPENSE_LABEL[ex.kind] or "其他花费"
-  row.cells[1]:SetText(date("%m-%d %H:%M", ex.at))
-  SetText(row.cells[2], label)
-  local text = DS.ResolveItemText(ex.detail or label)
-  if ex.char then
-    text = "[" .. ex.char .. "] " .. text
+  row.cells[1]:SetText(C.grey .. date("%m-%d %H:%M", ex.at) .. "|r")
+  SetText(row.cells[2], KindBadge(ex.kind, false))
+  local rawDetail = DS.ResolveItemText(ex.detail or label)
+  local text = CleanCashDetail(rawDetail, ex.kind, false, ex.zone)
+  if ex.grouped then
+    text = C.header .. "[汇总]|r " .. text
   end
-  row.cells[3]:SetText(text) -- 可能带物品链接，不截断以免破坏链接
+  if ex.char then
+    text = C.dim .. "[" .. ex.char .. "]|r " .. text
+  end
+  row.cells[3]:SetText(text)
   SetText(row.cells[4], CoinText(-(ex.amount or 0)))
   row.tip = ExpenseTip(ex)
-  if not ex.char then
-    row.record, row.recordKind = ex, "expense"
-  else
-    row.record, row.recordKind = ex, "expense"
-  end
+  row.record, row.recordKind = ex, "expense"
   if maxAmt and maxAmt > 0 and (ex.amount or 0) > 0 then
-    SetRowBar(row, COLS.expenses[4], ex.amount / maxAmt, 0.85, 0.25, 0.25, 0.16)
+    SetRowBar(row, COLS.expenses[4], ex.amount / maxAmt, 0.90, 0.30, 0.32, 0.16)
   else
     SetRowBar(row, nil)
   end
@@ -1814,27 +1913,26 @@ end
 -- 收入明细的一行和它的提示
 local function IncomeTip(inc)
   local label = DS.INCOME_LABEL[inc.kind] or "其他收入"
-  local lines = { date("%Y-%m-%d %H:%M:%S", inc.at) .. (inc.char and ("   " .. inc.char) or "") .. (inc.zone and ("   " .. inc.zone) or "") }
-  lines[#lines + 1] = string.format("类别：%s", label)
+  local lines = { KindBadge(inc.kind, true) .. "  " .. C.dim .. date("%Y-%m-%d %H:%M:%S", inc.at) .. (inc.char and (" · " .. inc.char) or "") .. (inc.zone and (" · " .. inc.zone) or "") .. "|r" }
   if type(inc.sub) == "table" and #inc.sub > 0 then
-    lines[#lines + 1] = string.format("合并明细（共 %d 笔）：", inc.count or #inc.sub)
+    lines[#lines + 1] = C.header .. string.format("合并明细（%d 笔）：|r", inc.count or #inc.sub)
     for _, it in ipairs(inc.sub) do
-      local cnt = (it.count or 1) > 1 and string.format(" ×%d笔", it.count) or ""
-      lines[#lines + 1] = string.format("  · %s%s   +%s", DS.ResolveItemText(it.text or label), cnt, DS.Money(it.amount or 0))
+      local cnt = (it.count or 1) > 1 and string.format(" ×%d", it.count) or ""
+      lines[#lines + 1] = string.format("  · %s%s   %s+%s|r", DS.ResolveItemText(it.text or label), cnt, C.green, DS.Money(it.amount or 0))
     end
   else
-    lines[#lines + 1] = string.format("明细：%s", DS.ResolveItemText(inc.detail or label))
+    lines[#lines + 1] = DS.ResolveItemText(inc.detail or label)
   end
-  lines[#lines + 1] = string.format("收入：%s", DS.Money(inc.amount or 0, true))
+  lines[#lines + 1] = string.format("收入：%s%s|r", C.green, DS.Money(inc.amount or 0, true))
   if inc.crafted or inc.resale then
     local cost = tonumber(inc.cost) or 0
     local profit = tonumber(inc.profit) or ((inc.amount or 0) - cost)
-    local rate = cost > 0 and string.format("（盈亏率 %.1f%%）", profit * 100 / cost) or ""
+    local rate = cost > 0 and string.format(" (%+.1f%%)", profit * 100 / cost) or ""
     local costTitle = inc.costSource == "resale" and "买入成本" or (inc.costSource == "mixed" and "综合成本" or "制造成本")
-    lines[#lines + 1] = string.format("%s：%s", costTitle, DS.Money(cost))
-    lines[#lines + 1] = string.format("%s：%s%s", profit >= 0 and "赚取差价" or "本次亏损", DS.Money(profit, true), rate)
+    lines[#lines + 1] = string.format("%s：%s  ·  净利：%s%s%s|r",
+      costTitle, DS.Money(cost), profit >= 0 and C.green or C.red, DS.Money(profit, true), rate)
     if type(inc.mats) == "table" and #inc.mats > 0 then
-      lines[#lines + 1] = "单件材料参考："
+      lines[#lines + 1] = C.dim .. "材料构成：|r"
       for _, m in ipairs(inc.mats) do
         local srcStr = m.src and (" [" .. m.src .. "]") or ""
         lines[#lines + 1] = string.format("  · %s ×%d  %s%s", DS.ResolveItemText(m.name or "材料"), m.count or 1, DS.Money((m.unit or 0) * (m.count or 1)), srcStr)
@@ -1842,35 +1940,38 @@ local function IncomeTip(inc)
     end
   end
   if inc.grouped then
-    lines[#lines + 1] = C.dim .. "已按天合并小额收入（点击顶部「今日收支」卡片可逐笔删除）|r"
+    lines[#lines + 1] = C.dim .. "按日小额汇总 · 点击顶部「今日收支」可逐笔查看或删除|r"
   elseif inc.char then
-    lines[#lines + 1] = C.dim .. "切换至「当前角色」后可 Shift + 右键删除|r"
+    lines[#lines + 1] = C.dim .. "切回「当前角色」后可 Shift+右键 删除|r"
   else
-    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条收入（同步修正台账）|r"
+    lines[#lines + 1] = C.dim .. "左键物品看属性  ·  Shift+右键：删除并修正台账|r"
   end
   return lines
 end
 
 local function FillIncome(row, inc, maxAmt)
   local label = DS.INCOME_LABEL[inc.kind] or "其他收入"
-  row.cells[1]:SetText(date("%m-%d %H:%M", inc.at))
-  SetText(row.cells[2], label)
-  local text = DS.ResolveItemText(inc.detail or label)
+  row.cells[1]:SetText(C.grey .. date("%m-%d %H:%M", inc.at) .. "|r")
+  SetText(row.cells[2], KindBadge(inc.kind, true))
+  local rawDetail = DS.ResolveItemText(inc.detail or label)
+  local text = CleanCashDetail(rawDetail, inc.kind, true, inc.zone)
+  if inc.grouped then
+    text = C.header .. "[汇总]|r " .. text
+  end
   if inc.crafted or inc.resale then
     local p = tonumber(inc.profit) or ((inc.amount or 0) - (inc.cost or 0))
     local pColor = p >= 0 and C.green or C.red
-    local pWord = p >= 0 and "赚 " or "亏 "
-    text = text .. string.format("  %s(成本 %s | %s%s%s|r)", C.dim, DS.Money(inc.cost or 0), pColor, pWord, DS.Money(math.abs(p)))
+    text = text .. string.format("  %s(成本 %s · %s%s|r%s)|r", C.dim, DS.Money(inc.cost or 0), pColor, DS.Money(p, true), C.dim)
   end
   if inc.char then
-    text = "[" .. inc.char .. "] " .. text
+    text = C.dim .. "[" .. inc.char .. "]|r " .. text
   end
   row.cells[3]:SetText(text)
   SetText(row.cells[4], CoinText(inc.amount or 0))
   row.tip = IncomeTip(inc)
   row.record, row.recordKind = inc, "income"
   if maxAmt and maxAmt > 0 and (inc.amount or 0) > 0 then
-    SetRowBar(row, COLS.incomes[4], inc.amount / maxAmt, 0.25, 0.80, 0.35, 0.16)
+    SetRowBar(row, COLS.incomes[4], inc.amount / maxAmt, 0.24, 0.82, 0.40, 0.16)
   else
     SetRowBar(row, nil)
   end
@@ -1881,33 +1982,24 @@ end
 local function TradeItemsText(tr)
   local parts = {}
   if tr.takeItems and #tr.takeItems > 0 then
-    parts[#parts + 1] = C.green .. "收|r " .. table.concat(tr.takeItems, " ")
+    parts[#parts + 1] = C.green .. "◀ 收|r " .. table.concat(tr.takeItems, " ")
   end
   if tr.giveItems and #tr.giveItems > 0 then
-    parts[#parts + 1] = C.orange .. "出|r " .. table.concat(tr.giveItems, " ")
+    parts[#parts + 1] = C.orange .. "▶ 出|r " .. table.concat(tr.giveItems, " ")
   end
   if #parts == 0 then
-    return C.grey .. "仅金币交易|r"
+    return C.dim .. "纯金币当面交易|r"
   end
-  return table.concat(parts, "  ")
+  return table.concat(parts, "   ")
 end
 
 local function TradeTip(tr)
-  local lines = { date("%Y-%m-%d %H:%M:%S", tr.at) .. (tr.char and ("   " .. tr.char) or "") .. (tr.zone and ("   " .. tr.zone) or "") }
-  lines[#lines + 1] = string.format("交易对象：%s", tr.target or "未知玩家")
+  local lines = { UI.IconTag("Interface\\Icons\\INV_Misc_Coin_05", 13) .. C.gold .. (tr.target or "未知玩家") .. "|r  " .. C.dim .. date("%Y-%m-%d %H:%M", tr.at) .. (tr.zone and (" · " .. tr.zone) or "") .. "|r" }
   local gm, tm = tr.giveMoney or 0, tr.takeMoney or 0
-  if tm > 0 then
-    lines[#lines + 1] = C.green .. "收到金币：" .. DS.Money(tm) .. "|r"
-  end
-  if gm > 0 then
-    lines[#lines + 1] = C.red .. "给出金币：" .. DS.Money(gm) .. "|r"
-  end
-  if tr.takeItems and #tr.takeItems > 0 then
-    lines[#lines + 1] = "收到物品：" .. table.concat(tr.takeItems, "、")
-  end
-  if tr.giveItems and #tr.giveItems > 0 then
-    lines[#lines + 1] = "给出物品：" .. table.concat(tr.giveItems, "、")
-  end
+  if tm > 0 then lines[#lines + 1] = C.green .. "◀ 收到金币：+" .. DS.Money(tm) .. "|r" end
+  if gm > 0 then lines[#lines + 1] = C.red .. "▶ 给出金币：-" .. DS.Money(gm) .. "|r" end
+  if tr.takeItems and #tr.takeItems > 0 then lines[#lines + 1] = "◀ 收到物品：" .. table.concat(tr.takeItems, "、") end
+  if tr.giveItems and #tr.giveItems > 0 then lines[#lines + 1] = "▶ 给出物品：" .. table.concat(tr.giveItems, "、") end
   if not tr.char then
     lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条交易|r"
   end
@@ -1915,18 +2007,18 @@ local function TradeTip(tr)
 end
 
 local function FillTrade(row, tr, maxAmt)
-  row.cells[1]:SetText(date("%m-%d %H:%M", tr.at))
-  local who = tr.target or "未知玩家"
+  row.cells[1]:SetText(C.grey .. date("%m-%d %H:%M", tr.at) .. "|r")
+  local who = UI.IconTag("Interface\\Icons\\INV_Misc_Coin_05", 12) .. (tr.target or "未知玩家")
   if tr.char then
-    who = "[" .. tr.char .. "] " .. who
+    who = C.dim .. "[" .. tr.char .. "]|r " .. who
   end
   SetText(row.cells[2], who)
-  row.cells[3]:SetText(TradeItemsText(tr)) -- 可能带物品链接，不截断以免破坏链接
+  row.cells[3]:SetText(TradeItemsText(tr))
   local net = (tr.takeMoney or 0) - (tr.giveMoney or 0)
   if net ~= 0 then
     SetText(row.cells[4], CoinText(net))
   else
-    SetText(row.cells[4], C.grey .. "物品交换|r")
+    SetText(row.cells[4], C.dim .. "物品互换|r")
   end
   row.tip = TradeTip(tr)
   if not tr.char then
@@ -1947,73 +2039,76 @@ local function FillTrade(row, tr, maxAmt)
   row:Show()
 end
 
--- 高价值掉落的一行和它的提示。估价用的是拍卖行的最低一口价（扣过手续费），和“等价物”用的保守价不一样
+-- 高价值掉落的一行和它的提示
 local function ValuableTip(v)
-  local lines = { date("%Y-%m-%d %H:%M", v.at) .. (v.char and ("   " .. v.char) or "") }
+  local lines = { DS.ItemIconTag(v.item, 15) .. DS.ItemName(v.item) .. "  " .. C.dim .. date("%Y-%m-%d %H:%M", v.at) .. (v.char and (" · " .. v.char) or "") .. "|r" }
   if (tonumber(v.paid) or 0) > 0 then
-    lines[#lines + 1] = string.format("在%s通过团本交易获得 %d 件%s",
-      v.name or "团队副本", v.n or 1,
-      (type(v.partner) == "string" and v.partner ~= "") and ("（交易对象：" .. v.partner .. "）") or "")
-    lines[#lines + 1] = string.format("实际支出：%s-%s|r（按交易付出金额记录，不计入物品参考价）",
-      C.red, DS.Money(tonumber(v.paid)))
+    local pt = (type(v.partner) == "string" and v.partner ~= "") and (" · 交易对象 " .. v.partner) or ""
+    lines[#lines + 1] = string.format("来源：%s（团本交易 ×%d%s）", v.name or "团队副本", v.n or 1, pt)
+    lines[#lines + 1] = string.format("实际支出：%s-%s|r", C.red, DS.Money(tonumber(v.paid)))
   else
-    lines[#lines + 1] = string.format("在%s拾到 %d 件", v.name or "副本", v.n or 1)
-    if v.from == "epic" then
-      lines[#lines + 1] = string.format("紫色品质默认收录（参考保底价 %s，可在设置中关闭）", DS.Money(v.price or 0))
-    elseif v.from == "sold" then
-      lines[#lines + 1] = string.format("按真实成交价计算：%s（一共 %s）", DS.Money(v.price or 0), DS.Money(v.v or 0))
-    elseif v.from == "posted" then
-      lines[#lines + 1] = string.format("按自己拍卖行挂单价计算：%s（一共 %s）", DS.Money(v.price or 0), DS.Money(v.v or 0))
-    elseif v.from == "manual" then
-      lines[#lines + 1] = string.format("按手动指定价计算：%s（一共 %s）", DS.Money(v.price or 0), DS.Money(v.v or 0))
+    local srcLabel = DS.PRICE_LABEL[v.from] or "估价"
+    lines[#lines + 1] = string.format("来源：%s  ·  数量 ×%d", v.name or "副本", v.n or 1)
+    if v.from == "sold" then
+      lines[#lines + 1] = string.format("实际成交：%s%s|r（合计 %s）", C.green, DS.Money(v.price or 0), DS.Money(v.v or 0))
+    elseif v.from == "posted" or v.from == "manual" then
+      lines[#lines + 1] = string.format("%s：%s%s|r（合计 %s）", srcLabel, C.gold, DS.Money(v.price or 0), DS.Money(v.v or 0))
     else
-      lines[#lines + 1] = string.format("一件估价 %s（%s），一共 %s", DS.Money(v.price or 0), DS.PRICE_LABEL[v.from] or "估价", DS.Money(v.v or 0))
-      lines[#lines + 1] = "估价顺序：成交价 > 挂单价 > 拍卖行当前价 > 商人价（仅供参考）"
+      lines[#lines + 1] = string.format("参考估价：%s%s|r [%s]", C.gold, DS.Money(v.v or 0), srcLabel)
     end
   end
-  lines[#lines + 1] = C.dim .. "左键点击：查看物品详情  ·  Shift + 右键：删除此条记录|r"
+  lines[#lines + 1] = C.dim .. "左键：查看物品属性  ·  Shift+右键：删除|r"
   return lines
 end
 
-local function FillValuables(row, v)
-  row.cells[1]:SetText(date("%m-%d %H:%M", v.at))
-  SetText(row.cells[2], v.name or "")
-  row.cells[3]:SetText(DS.ItemIconTag(v.item, 16) .. DS.ItemName(v.item)) -- 物品图标 + 链接
+local function FillValuables(row, v, maxVal)
+  row.cells[1]:SetText(C.grey .. date("%m-%d %H:%M", v.at) .. "|r")
+  SetText(row.cells[2], UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 12) .. (v.name or ""))
+  row.cells[3]:SetText(DS.ItemIconTag(v.item, 16) .. DS.ItemName(v.item))
   row.cells[4]:SetText(tostring(v.n or 1))
   local paid = tonumber(v.paid) or 0
+  local amt = paid > 0 and paid or (v.v or 0)
   if paid > 0 then
     SetText(row.cells[5], CoinText(-paid))
   else
-    SetText(row.cells[5], CoinText(v.v or 0))
+    local badge = v.from == "sold" and (C.green .. "✓ |r") or (v.from == "posted" and (C.gold .. "• |r") or "")
+    SetText(row.cells[5], badge .. CoinText(v.v or 0))
   end
   row.tip = ValuableTip(v)
   row.record, row.recordKind = v, "valuable"
-  SetRowBar(row, nil)
+  if maxVal and maxVal > 0 and amt > 0 then
+    if paid > 0 then
+      SetRowBar(row, COLS.valuables[5], amt / maxVal, 0.90, 0.30, 0.32, 0.16)
+    else
+      SetRowBar(row, COLS.valuables[5], amt / maxVal, 0.76, 0.52, 0.98, 0.16)
+    end
+  else
+    SetRowBar(row, nil)
+  end
   row:Show()
 end
 
 local function AuctionItemTip(item)
   local lines = { C.gold .. (item.name or "拍卖行物品") .. "|r" }
   if (item.lastAt or 0) > 0 then
-    lines[#lines + 1] = C.dim .. "最近时间：" .. date("%Y-%m-%d %H:%M", item.lastAt) .. "|r"
+    lines[#lines + 1] = C.dim .. "最近更新：" .. date("%Y-%m-%d %H:%M", item.lastAt) .. "|r"
   end
   if item.soldCount > 0 then
-    lines[#lines + 1] = string.format("已卖出：%d 件   拍卖实收：%s", item.soldCount, DS.Money(item.soldAmount, true))
+    lines[#lines + 1] = string.format("已售 %d 件  ·  实收 %s%s|r", item.soldCount, C.green, DS.Money(item.soldAmount, true))
     if item.craftedCount > 0 then
       local avgCost = math.floor(item.craftCost / item.craftedCount + 0.5)
-      local avgSold = math.floor(item.soldAmount / item.soldCount + 0.5)
       local avgProfit = math.floor(item.profit / item.craftedCount + 0.5)
-      local rate = item.craftCost > 0 and string.format("（%.1f%%）", item.profit * 100 / item.craftCost) or ""
-      lines[#lines + 1] = string.format("投入成本：%s（均价 %s/件）", DS.Money(item.craftCost), DS.Money(avgCost))
-      lines[#lines + 1] = string.format("%s：%s%s（件均 %s/件）", item.profit >= 0 and "赚取差价" or "累计亏损", DS.Money(item.profit, true), rate, DS.Money(avgProfit, true))
-      lines[#lines + 1] = string.format("平均实收：%s/件", DS.Money(avgSold))
+      local rate = item.craftCost > 0 and string.format(" (%+.1f%%)", item.profit * 100 / item.craftCost) or ""
+      lines[#lines + 1] = string.format("成本 %s (%s/件)  ·  净利 %s%s%s|r (%s/件)",
+        DS.Money(item.craftCost), DS.Money(avgCost),
+        item.profit >= 0 and C.green or C.red, DS.Money(item.profit, true), rate, DS.Money(avgProfit, true))
     end
   end
   if item.pendingCount > 0 then
-    lines[#lines + 1] = string.format("待售库存：%d 件（冻结成本 %s）", item.pendingCount, DS.Money(item.pendingCost))
-    lines[#lines + 1] = C.dim .. (item.itemID and "左键点击：查看物品详情  ·  Shift + 右键：清空待售库存|r" or "Shift + 右键：清空该物品待售库存记录|r")
+    lines[#lines + 1] = string.format("待售库存：%d 件（成本 %s）", item.pendingCount, DS.Money(item.pendingCost))
+    lines[#lines + 1] = C.dim .. (item.itemID and "左键：看物品属性  ·  Shift+右键：清空待售|r" or "Shift+右键：清空待售记录|r")
   elseif item.itemID then
-    lines[#lines + 1] = C.dim .. "左键点击：查看物品详情|r"
+    lines[#lines + 1] = C.dim .. "左键：查看物品属性|r"
   end
   return lines
 end
@@ -2024,7 +2119,7 @@ local function FillAuctionItem(row, item, maxProfit)
     disp = C.dim .. date("%m-%d", item.lastAt) .. "|r " .. disp
   end
   row.cells[1]:SetText(disp)
-  row.cells[2]:SetText(item.soldCount > 0 and (item.soldCount .. " 件") or "-")
+  row.cells[2]:SetText(item.soldCount > 0 and (item.soldCount .. " 件") or (C.dim .. "-|r"))
   SetText(row.cells[3], item.craftCost > 0 and DS.MoneyIcon(item.craftCost, false, 10) or (C.dim .. "—|r"))
   SetText(row.cells[4], item.soldAmount > 0 and CoinText(item.soldAmount) or (C.dim .. "-|r"))
   if item.craftedCount > 0 then
@@ -2033,7 +2128,7 @@ local function FillAuctionItem(row, item, maxProfit)
     SetText(row.cells[5], C.dim .. "-|r")
   end
   if item.pendingCount > 0 then
-    SetText(row.cells[6], string.format("%d件 %s", item.pendingCount, DS.Money(item.pendingCost)))
+    SetText(row.cells[6], C.orange .. string.format("%d件|r %s", item.pendingCount, DS.Money(item.pendingCost)))
   else
     SetText(row.cells[6], C.dim .. "0|r")
   end
@@ -2053,11 +2148,13 @@ local function FillAuctionItem(row, item, maxProfit)
 end
 
 local function FarmTip(rec)
-  local lines = { date("%Y-%m-%d %H:%M", rec.at or 0) .. (rec.char and ("   " .. rec.char) or "") .. "   " .. (rec.name or "野外区域") }
-  lines[#lines + 1] = string.format("用时 %s，拾取 %d 件物品", DS.Clock(rec.secs or 0), rec.itemCount or DS.ItemCount(rec))
-  lines[#lines + 1] = string.format("直接金币 %s   拾取参考 %s", DS.Money(rec.coin or 0, true), DS.Money(rec.loot or 0))
-  for _, item in ipairs(rec.items or {}) do
-    lines[#lines + 1] = string.format("  %s%s  %s", DS.ItemName(item[1]), item[2] > 1 and (" ×" .. item[2]) or "", DS.Money(item[3]))
+  local lines = { UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 13) .. C.gold .. (rec.name or "野外区域") .. "|r  " .. C.dim .. date("%Y-%m-%d %H:%M", rec.at or 0) .. (rec.char and (" · " .. rec.char) or "") .. "|r" }
+  lines[#lines + 1] = string.format("用时 %s  ·  拾取 %d 件", DS.Clock(rec.secs or 0), rec.itemCount or DS.ItemCount(rec))
+  lines[#lines + 1] = string.format("直接金币 %s%s|r  ·  物品参考 %s%s|r", C.green, DS.Money(rec.coin or 0, true), C.gold, DS.Money(rec.loot or 0))
+  local maxShow = math.min(#(rec.items or {}), 10)
+  for idx = 1, maxShow do
+    local item = rec.items[idx]
+    lines[#lines + 1] = string.format("  %s%s%s  %s%s|r", DS.ItemIconTag(item[1], 13), DS.ItemName(item[1]), item[2] > 1 and (" ×" .. item[2]) or "", C.grey, DS.Money(item[3]))
   end
   lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条野外记录|r"
   return lines
@@ -2065,12 +2162,12 @@ end
 
 local function FillFarm(row, rec, maxAmt)
   local perHour = (not DS.IsShort(rec.secs) and (rec.secs or 0) > 0) and (((rec.coin or 0) + (rec.loot or 0)) * 3600 / rec.secs) or 0
-  row.cells[1]:SetText(date("%m-%d %H:%M", rec.at or 0))
-  SetText(row.cells[2], rec.name or "野外区域")
+  row.cells[1]:SetText(C.grey .. date("%m-%d %H:%M", rec.at or 0) .. "|r")
+  SetText(row.cells[2], UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 13) .. (rec.name or "野外区域"))
   row.cells[3]:SetText(DS.Clock(rec.secs or 0))
   SetText(row.cells[4], CoinText(rec.coin or 0))
   SetText(row.cells[5], RefCoinText(rec.loot or 0))
-  SetText(row.cells[6], perHour > 0 and DS.Gold(perHour) or "-")
+  SetText(row.cells[6], perHour > 0 and (C.gold .. DS.Gold(perHour) .. C.dim .. "/h|r") or (C.dim .. "-|r"))
   row.tip = FarmTip(rec)
   row.record, row.recordKind = rec, "farm"
   if maxAmt and maxAmt > 0 and ((rec.coin or 0) + (rec.loot or 0)) > 0 then
@@ -2586,14 +2683,101 @@ local function GroupCashEntries(list, isIncome)
   return out
 end
 
+-- 更新工具栏中央的「分类占比迷你示意图条」（直观呈现收入/花费/副本/周期构成，悬停展示完整比例明细）
+local function UpdateBreakdownBar(title, items, isCountVal)
+  local box = main and main.breakdownBox
+  if not box then return end
+  local sum = 0
+  local valid = {}
+  for _, it in ipairs(items or {}) do
+    local v = tonumber(it.val) or 0
+    if v > 0 then
+      sum = sum + v
+      valid[#valid + 1] = it
+    end
+  end
+  if sum <= 0 or #valid == 0 then
+    box.tip = nil
+    box:Hide()
+    return
+  end
+  table.sort(valid, function(a, b) return (a.val or 0) > (b.val or 0) end)
+  local barW = 104
+  local xOff = 0
+  local maxSegs = math.min(6, #valid)
+  for idx = 1, 6 do
+    local seg = box.segs[idx]
+    if idx <= maxSegs then
+      local it = valid[idx]
+      local rgb = it.rgb or PALETTE_RGB[((idx - 1) % #PALETTE_RGB) + 1]
+      local w = (idx == maxSegs and #valid == maxSegs) and (barW - xOff) or math.floor(barW * (it.val / sum) + 0.5)
+      if w < 3 then w = 3 end
+      if xOff + w > barW then w = math.max(0, barW - xOff) end
+      seg:ClearAllPoints()
+      seg:SetPoint("LEFT", box.track, "LEFT", xOff, 0)
+      seg:SetWidth(math.max(1, (w > 2 and idx < maxSegs) and (w - 1) or w))
+      seg:SetColorTexture(rgb[1], rgb[2], rgb[3], 0.95)
+      seg:SetShown(w > 0)
+      xOff = xOff + w
+    else
+      seg:Hide()
+    end
+  end
+  local top = valid[1]
+  local topPct = math.floor(top.val * 100 / sum + 0.5)
+  local topCol = top.col or C.gold
+  SetText(box.label, string.format("%s■|r %s %s%d%%|r", topCol, top.short or top.name or "", C.white, topPct))
+  local tips = { C.gold .. (title or "构成占比") .. "|r" }
+  for idx = 1, math.min(8, #valid) do
+    local it = valid[idx]
+    local pct = it.val * 100 / sum
+    local col = it.col or C.gold
+    local ico = it.icon and UI.IconTag(it.icon, 12) or ""
+    local valTxt = isCountVal and (tostring(it.val) .. " 次") or DS.Money(it.val)
+    tips[#tips + 1] = string.format("  %s■|r %s%s：%s%s|r %s(%.1f%%)|r", col, ico, it.name or it.short or "项目", C.white, valTxt, C.dim, pct)
+  end
+  box.tip = tips
+  box:Show()
+end
+
+local EMPTY_HINTS = {
+  history   = "暂无副本记录 · 进本打怪后自动统计",
+  summary   = "暂无副本汇总 · 完成至少一趟副本后生成",
+  day       = "暂无每日记录",
+  week      = "暂无每周记录",
+  month     = "暂无每月记录",
+  incomes   = "暂无匹配收入明细",
+  expenses  = "暂无匹配花费明细",
+  trades    = "暂无玩家当面交易记录",
+  valuables = "暂无高价值或紫装掉落记录",
+  auction   = "暂无制造 / 倒卖拍卖记录",
+  farms     = "暂无野外 Farm 记录 · 野外打怪拾取自动计时",
+  raid      = "暂无首领击杀与掉落记录",
+}
+
 local function RefreshList()
   local data = DS.data
   local total
   if tab == "history" then
     local rawRuns = DS.AllRuns and DS.AllRuns(allChars) or (data.runs or {})
     local isFiltered = (UI.historyFilter ~= "all") or (DS.Trim(UI.mainQuery or "") ~= "")
+    local srcForBar = isFiltered and FilterMainList("history", rawRuns) or rawRuns
+    do
+      local byDung = {}
+      for _, r in ipairs(srcForBar) do
+        local rl = math.max(0, (r.coin or 0) + (r.quest or 0) + (r.vendor or 0) - (r.repair or 0))
+        if rl > 0 and r.name then
+          byDung[r.name] = (byDung[r.name] or 0) + rl
+        end
+      end
+      local barItems = {}
+      for nm, val in pairs(byDung) do
+        barItems[#barItems + 1] = { name = nm, short = DS.Cut(nm, 5), val = val }
+      end
+      UpdateBreakdownBar("各副本真实收入占比", barItems)
+    end
     if isFiltered then
-      local filtered = FilterMainList("history", rawRuns)
+      local filtered = srcForBar
       total = #filtered
       page = math.max(1, math.min(page, math.ceil(total / ROWS)))
       local list = ApplyMainListSort("history", filtered, true)
@@ -2611,7 +2795,7 @@ local function RefreshList()
           rows[i]:Hide()
         end
       end
-      main.count:SetText(string.format("%d 次  ·  用时 %s  ·  %s", total, DS.Clock(sumSecs), DS.Money(sumReal, true)))
+      main.count:SetText(string.format("%d 次 · %s · %s", total, DS.Clock(sumSecs), DS.Money(sumReal, true)))
     else
       total = #rawRuns
       page = math.max(1, math.min(page, math.ceil(total / ROWS)))
@@ -2625,18 +2809,28 @@ local function RefreshList()
           rows[i]:Hide()
         end
       end
-      local t = DS.Totals("all", time(), allChars) -- 随「当前角色 / 全部角色」视角联动
+      local t = DS.Totals("all", time(), allChars)
       main.count:SetText(string.format("%d 次  ·  %s", total, DS.Money(t.real, true)))
     end
   elseif tab == "summary" then
     local list = ApplyMainListSort("summary", FilterMainList("summary", DS.Summary(allChars)), false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
+    local maxReal = 0
+    local barItems = {}
+    for idx, s in ipairs(list) do
+      if (s.real or 0) > maxReal then maxReal = s.real end
+      if (s.real or 0) > 0 then
+        local pal = PALETTE_RGB[((idx - 1) % #PALETTE_RGB) + 1]
+        barItems[#barItems + 1] = { name = s.name, short = DS.Cut(s.name, 5), val = s.real, rgb = pal }
+      end
+    end
+    UpdateBreakdownBar("各副本累计收入占比", barItems)
     for i = 1, ROWS do
       local item = list[(page - 1) * ROWS + i]
       rows[i].tip = nil
       if item then
-        FillSummary(rows[i], item)
+        FillSummary(rows[i], item, maxReal)
       else
         rows[i]:Hide()
       end
@@ -2644,7 +2838,21 @@ local function RefreshList()
     local t = DS.Totals("all", time(), allChars)
     main.count:SetText(string.format("%d 个副本  ·  %s", total, DS.Money(t.real, true)))
   elseif tab == "incomes" then
-    local rawList = GroupCashEntries(FilterMainList("incomes", DS.AllIncomes(allChars, incomeFilter)), true)
+    local filteredRaw = FilterMainList("incomes", DS.AllIncomes(allChars, incomeFilter))
+    do
+      local byK = {}
+      for _, inc in ipairs(filteredRaw) do
+        local k = inc.kind or "other"
+        byK[k] = (byK[k] or 0) + math.max(0, inc.amount or 0)
+      end
+      local barItems = {}
+      for k, val in pairs(byK) do
+        local st = INCOME_STYLE[k] or INCOME_STYLE.other
+        barItems[#barItems + 1] = { name = DS.INCOME_LABEL[k] or st.short, short = st.short, val = val, rgb = st.rgb, col = st.col, icon = st.icon }
+      end
+      UpdateBreakdownBar("收入来源构成占比", barItems)
+    end
+    local rawList = GroupCashEntries(filteredRaw, true)
     local sum, maxAmt = 0, 0
     for _, inc in ipairs(rawList) do
       local amt = inc.amount or 0
@@ -2663,9 +2871,23 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%d 项  收入 %s", total, DS.Money(sum, true)))
+    main.count:SetText(string.format("%d 项  ·  %s+%s|r", total, C.green, DS.Money(sum)))
   elseif tab == "expenses" then
-    local rawList = GroupCashEntries(FilterMainList("expenses", DS.AllExpenses(allChars, expenseFilter)), false)
+    local filteredRaw = FilterMainList("expenses", DS.AllExpenses(allChars, expenseFilter))
+    do
+      local byK = {}
+      for _, ex in ipairs(filteredRaw) do
+        local k = ex.kind or "other"
+        byK[k] = (byK[k] or 0) + math.max(0, ex.amount or 0)
+      end
+      local barItems = {}
+      for k, val in pairs(byK) do
+        local st = EXPENSE_STYLE[k] or EXPENSE_STYLE.other
+        barItems[#barItems + 1] = { name = DS.EXPENSE_LABEL[k] or st.short, short = st.short, val = val, rgb = st.rgb, col = st.col, icon = st.icon }
+      end
+      UpdateBreakdownBar("花费去向构成占比", barItems)
+    end
+    local rawList = GroupCashEntries(filteredRaw, false)
     local sum, maxAmt = 0, 0
     for _, ex in ipairs(rawList) do
       local amt = ex.amount or 0
@@ -2684,16 +2906,22 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%d 项  花费 %s", total, DS.Money(sum)))
+    main.count:SetText(string.format("%d 项  ·  %s-%s|r", total, C.red, DS.Money(sum)))
   elseif tab == "trades" then
     local rawList = FilterMainList("trades", DS.AllTrades(allChars))
-    local sumNet, maxAmt = 0, 0
+    local sumNet, maxAmt, sumIn, sumOut = 0, 0, 0, 0
     for _, tr in ipairs(rawList) do
+      sumIn = sumIn + (tr.takeMoney or 0)
+      sumOut = sumOut + (tr.giveMoney or 0)
       local net = (tr.takeMoney or 0) - (tr.giveMoney or 0)
       sumNet = sumNet + net
       local a = math.abs(net)
       if a > maxAmt then maxAmt = a end
     end
+    UpdateBreakdownBar("玩家交易收支结构", {
+      { name = "收到金币", short = "收到", val = sumIn, rgb = { 0.24, 0.84, 0.44 }, col = C.green },
+      { name = "给出金币", short = "付出", val = sumOut, rgb = { 0.92, 0.34, 0.36 }, col = C.red },
+    })
     local list = ApplyMainListSort("trades", rawList, false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
@@ -2706,18 +2934,29 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%d 笔  ·  净收支 %s", total, DS.Money(sumNet, true)))
+    main.count:SetText(string.format("%d 笔  ·  净 %s", total, DS.Money(sumNet, true)))
   elseif tab == "valuables" then
     local rawList = FilterMainList("valuables", DS.AllValuables and DS.AllValuables(allChars) or (data.valuables or {}))
-    local sum, paidSum = 0, 0
+    local sum, paidSum, maxVal = 0, 0, 0
+    local bySrc = {}
     for _, v in ipairs(rawList) do
       local paid = tonumber(v.paid) or 0
       if paid > 0 then
         paidSum = paidSum + paid
+        if paid > maxVal then maxVal = paid end
       else
-        sum = sum + (v.v or 0)
+        local vv = v.v or 0
+        sum = sum + vv
+        if vv > maxVal then maxVal = vv end
+        local src = v.name or "其他"
+        bySrc[src] = (bySrc[src] or 0) + vv
       end
     end
+    local barItems = {}
+    for nm, val in pairs(bySrc) do
+      barItems[#barItems + 1] = { name = nm, short = DS.Cut(nm, 5), val = val }
+    end
+    UpdateBreakdownBar("高价值掉落来源占比", barItems)
     local list = ApplyMainListSort("valuables", rawList, true)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
@@ -2725,13 +2964,13 @@ local function RefreshList()
       local item = list[(page - 1) * ROWS + i]
       rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
       if item then
-        FillValuables(rows[i], item)
+        FillValuables(rows[i], item, maxVal)
       else
         rows[i]:Hide()
       end
     end
     if paidSum > 0 then
-      main.count:SetText(string.format("%d 件  ·  参考 %s  ·  交易支出 %s-%s|r", total, DS.Money(sum), C.red, DS.Money(paidSum)))
+      main.count:SetText(string.format("%d件 · 参考 %s · 支出 %s-%s|r", total, DS.Money(sum), C.red, DS.Money(paidSum)))
     else
       main.count:SetText(string.format("%d 件  ·  参考 %s", total, DS.Money(sum)))
     end
@@ -2741,11 +2980,17 @@ local function RefreshList()
     local list = ApplyMainListSort("auction", FilterMainList("auction", st.byItem or {}), false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
-    local maxProfit = 0
+    local maxProfit, sumCost, sumPosProfit = 0, 0, 0
     for _, it in ipairs(list) do
       local ap = math.abs(it.profit or 0)
       if ap > maxProfit then maxProfit = ap end
+      sumCost = sumCost + math.max(0, it.craftCost or 0)
+      if (it.profit or 0) > 0 then sumPosProfit = sumPosProfit + it.profit end
     end
+    UpdateBreakdownBar("制造与倒卖收益结构", {
+      { name = "净赚利润", short = "净利", val = sumPosProfit, rgb = { 0.24, 0.84, 0.44 }, col = C.green },
+      { name = "投入成本", short = "成本", val = sumCost, rgb = { 0.36, 0.72, 0.96 }, col = C.blue },
+    })
     for i = 1, ROWS do
       local item = list[(page - 1) * ROWS + i]
       rows[i].tip, rows[i].record, rows[i].recordKind = nil, nil, nil
@@ -2755,15 +3000,21 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%s %s  待售 %d件", st.craftProfit >= 0 and "盈" or "亏", DS.Money(math.abs(st.craftProfit)), st.pendingCount))
+    main.count:SetText(string.format("%s %s · 待售 %d件", st.craftProfit >= 0 and "净盈" or "净亏", DS.Money(math.abs(st.craftProfit)), st.pendingCount))
   elseif tab == "farms" then
     local rawList = FilterMainList("farms", DS.AllFarms and DS.AllFarms(allChars) or ((DS.data and DS.data.farms) or {}))
-    local sumVal, maxVal = 0, 0
+    local sumVal, maxVal, sumCoin, sumLoot = 0, 0, 0, 0
     for _, f in ipairs(rawList) do
+      sumCoin = sumCoin + (f.coin or 0)
+      sumLoot = sumLoot + (f.loot or 0)
       local v = (f.coin or 0) + (f.loot or 0)
       sumVal = sumVal + v
       if v > maxVal then maxVal = v end
     end
+    UpdateBreakdownBar("野外收益构成", {
+      { name = "直接金币", short = "金币", val = sumCoin, rgb = { 0.95, 0.78, 0.25 }, col = C.gold },
+      { name = "物品参考", short = "物品", val = sumLoot, rgb = { 0.24, 0.84, 0.44 }, col = C.green },
+    })
     local list = ApplyMainListSort("farms", rawList, true)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
@@ -2776,15 +3027,23 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%d 次  合计 %s", total, DS.Money(sumVal)))
+    main.count:SetText(string.format("%d 次  ·  合计 %s", total, DS.Money(sumVal)))
   elseif tab == "raid" then
     local rawList = DS.BossKillList(allChars)
     rawList = FilterMainList("raid", rawList)
     local maxSecs, dropSum = 0, 0
+    local byDung = {}
     for _, it in ipairs(rawList) do
       if (it.secs or 0) > maxSecs then maxSecs = it.secs end
       dropSum = dropSum + #(it.drops or {})
+      local dn = it.dungeon or "副本"
+      byDung[dn] = (byDung[dn] or 0) + 1
     end
+    local barItems = {}
+    for nm, cnt in pairs(byDung) do
+      barItems[#barItems + 1] = { name = nm, short = DS.Cut(nm, 5), val = cnt }
+    end
+    UpdateBreakdownBar("首领击杀副本分布", barItems, true)
     local list = ApplyMainListSort("raid", rawList, false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
@@ -2797,15 +3056,23 @@ local function RefreshList()
         rows[i]:Hide()
       end
     end
-    main.count:SetText(string.format("%d 次击杀  %d 件掉落", total, dropSum))
+    main.count:SetText(string.format("%d 次击杀 · %d 件掉落", total, dropSum))
   else
     local rawList = FilterMainList(tab, DS.Periods(tab, time(), allChars))
-    local sumReal, maxReal = 0, 0
+    local sumReal, maxReal, sumInc, sumExp = 0, 0, 0, 0
     for _, r in ipairs(rawList) do
-      local real = r.real or 0
-      sumReal = sumReal + real
-      if real > maxReal then maxReal = real end
+      local incV = r.hasLedger and (r.ledgerIncome or 0) or math.max(0, r.real or 0)
+      local expV = r.hasLedger and (r.ledgerExpense or 0) or 0
+      local netV = r.hasLedger and (r.ledgerNet or 0) or (r.real or 0)
+      sumInc = sumInc + incV
+      sumExp = sumExp + expV
+      sumReal = sumReal + netV
+      if incV > maxReal then maxReal = incV end
     end
+    UpdateBreakdownBar("周期总收支对比", {
+      { name = "累计收入", short = "收入", val = sumInc, rgb = { 0.24, 0.84, 0.44 }, col = C.green },
+      { name = "累计支出", short = "支出", val = sumExp, rgb = { 0.92, 0.34, 0.36 }, col = C.red },
+    })
     local list = ApplyMainListSort(tab, rawList, false)
     total = #list
     page = math.max(1, math.min(page, math.ceil(total / ROWS)))
@@ -2819,7 +3086,17 @@ local function RefreshList()
       end
     end
     local unit = tab == "day" and "天" or (tab == "week" and "周" or "月")
-    main.count:SetText(string.format("%d %s  ·  %s", total, unit, DS.Money(sumReal, true)))
+    main.count:SetText(string.format("%d %s  ·  净 %s", total, unit, DS.Money(sumReal, true)))
+  end
+  if main.emptyState then
+    if total == 0 then
+      local q = DS.Trim(UI.mainQuery or "")
+      local msg = (q ~= "") and string.format("未找到包含「%s」的记录", DS.Cut(q, 12)) or (EMPTY_HINTS[tab] or "暂无记录")
+      main.emptyState:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 14) .. C.dim .. L(msg) .. "|r")
+      main.emptyState:Show()
+    else
+      main.emptyState:Hide()
+    end
   end
   local totalPages = math.max(1, math.ceil(total / ROWS))
   main.pageText:SetText(string.format("%d / %d", page, totalPages))
@@ -2839,34 +3116,43 @@ end
 local function RefreshTop(run)
   local now = time()
   local s = DS.db.settings
-  -- 右边的大字是真实收入（拾取 + 任务 + 卖店 + 修理），下面一行写真实明细和拾取参考
+  -- 右边的大字是真实收入（拾取 + 任务 + 卖店 + 修理），下面一行直显每小时效率、拾取参考与首领数
   local function Info(f, bosses)
     local parts = {}
+    if (f.secs or 0) >= 60 and (f.perHour or 0) > 0 then
+      parts[#parts + 1] = C.gold .. DS.Gold(f.perHour) .. "/h|r"
+    end
     if (f.loot or 0) > 0 then
       parts[#parts + 1] = C.grey .. "参考 " .. DS.MoneyIcon(f.loot, false, 10) .. "|r"
-    else
+    elseif (f.coin or 0) > 0 then
       parts[#parts + 1] = C.grey .. "拾取 " .. DS.MoneyIcon(f.coin or 0, false, 10) .. "|r"
     end
     parts[#parts + 1] = string.format("|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:12:12:0:0|t %s%d|r", C.gold, bosses or 0)
-    return table.concat(parts, "   ")
+    return table.concat(parts, "  ")
   end
   if run then
     local f = DS.Figures(run, DS.Elapsed(run))
-    main.topName:SetText(DS.Cut(DS.RunTitle(run) .. (run.entries > 1 and string.format("  ·  第 %d 次进本", run.entries) or ""), FitChars(main.topName:GetWidth(), FS_SECTION)))
+    main.topName:SetText(DS.Cut(UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 13) .. DS.RunTitle(run) .. (run.entries > 1 and string.format(" · #%d", run.entries) or ""), FitChars(main.topName:GetWidth(), FS_SECTION)))
     local waiting = (not run.inside) and run.outsideSince and math.max(0, s.finalize - (now - run.outsideSince)) or nil
-    -- 出本以后等的那 20 秒写在右上角的状态里（跑尸时缓冲延长到 10 分钟，显示“跑尸中 · 回本继续计时”）
     if run.inside then
-      main.topState:SetText(C.green .. "计时中|r")
+      main.topState:SetText(C.green .. "● 计时中 ›|r")
     elseif run.corpseRun then
-      main.topState:SetText(C.orange .. "跑尸中 · 回本继续计时|r")
+      main.topState:SetText(C.orange .. "● 跑尸中 ›|r")
     else
-      main.topState:SetText(C.orange .. string.format("已出本 · %d 秒后记录|r", waiting or 0))
+      main.topState:SetText(C.orange .. string.format("● %ds结算 ›|r", waiting or 0))
     end
     if main.topAccent then
       if run.inside then
-        main.topAccent:SetColorTexture(0.20, 0.85, 0.30, 0.95)
+        main.topAccent:SetColorTexture(0.22, 0.86, 0.42, 0.95)
       else
-        main.topAccent:SetColorTexture(1.00, 0.60, 0.10, 0.95)
+        main.topAccent:SetColorTexture(1.00, 0.62, 0.14, 0.95)
+      end
+    end
+    if main.topTopBar then
+      if run.inside then
+        main.topTopBar:SetColorTexture(0.22, 0.86, 0.42, 0.85)
+      else
+        main.topTopBar:SetColorTexture(1.00, 0.62, 0.14, 0.85)
       end
     end
     main.topTime:SetText(C.gold .. DS.Clock(f.secs) .. "|r")
@@ -2875,9 +3161,9 @@ local function RefreshTop(run)
     if main.topCard then
       main.topCard.tip = {
         C.gold .. DS.RunTitle(run) .. "|r " .. C.green .. "（进行中）|r",
-        string.format("用时：%s   收入：%s+%s|r   参考：%s+%s|r", DS.Clock(f.secs), C.green, DS.Money(f.real), C.gold, DS.Money(f.loot or 0)),
-        string.format("首领：%d", run.bosses or 0),
-        C.dim .. "左键点击查看本次副本收支、掉落与首领详情|r",
+        string.format("用时 %s  ·  收入 %s+%s|r  ·  参考 %s+%s|r", DS.Clock(f.secs), C.green, DS.Money(f.real), C.gold, DS.Money(f.loot or 0)),
+        string.format("效率 %s/h  ·  首领 %d", (f.secs or 0) >= 60 and DS.Gold(f.perHour) or "--", run.bosses or 0),
+        C.dim .. "点击查看本次副本收支、掉落与首领明细|r",
       }
     end
   else
@@ -2885,9 +3171,12 @@ local function RefreshTop(run)
     if rec then
       local f = DS.Figures(rec)
       main.topName:SetText(DS.Cut(UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 13) .. DS.RunTitle(rec) .. " " .. C.dim .. date("%H:%M", rec.at) .. "|r", FitChars(main.topName:GetWidth(), FS_BODY)))
-      main.topState:SetText(C.blue .. "已结束|r")
+      main.topState:SetText(C.blue .. "● 已结束 ›|r")
       if main.topAccent then
-        main.topAccent:SetColorTexture(0.45, 0.72, 0.98, 0.85)
+        main.topAccent:SetColorTexture(0.42, 0.72, 0.98, 0.85)
+      end
+      if main.topTopBar then
+        main.topTopBar:SetColorTexture(0.42, 0.72, 0.98, 0.75)
       end
       main.topTime:SetText(C.gold .. DS.Clock(rec.secs) .. "|r")
       main.topCoin:SetText(CoinText(f.real))
@@ -2895,22 +3184,25 @@ local function RefreshTop(run)
       if main.topCard then
         main.topCard.tip = {
           C.gold .. DS.RunTitle(rec) .. "|r " .. C.dim .. date("%m-%d %H:%M", rec.at) .. "|r",
-          string.format("用时：%s   收入：%s+%s|r   参考：%s+%s|r", DS.Clock(rec.secs), C.green, DS.Money(f.real), C.gold, DS.Money(f.loot or 0)),
-          string.format("首领：%d", rec.bosses or 0),
-          C.dim .. "左键点击查看本次副本收支、掉落与首领详情|r",
+          string.format("用时 %s  ·  收入 %s+%s|r  ·  参考 %s+%s|r", DS.Clock(rec.secs), C.green, DS.Money(f.real), C.gold, DS.Money(f.loot or 0)),
+          string.format("效率 %s/h  ·  首领 %d", (rec.secs or 0) >= 60 and DS.Gold(f.perHour) or "--", rec.bosses or 0),
+          C.dim .. "点击查看该趟收支、掉落与首领明细|r",
         }
       end
     else
-      main.topName:SetText(C.grey .. "还没有打过副本|r")
-      main.topState:SetText("")
+      main.topName:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 13) .. C.grey .. "暂无副本记录|r")
+      main.topState:SetText(C.dim .. "待机|r")
       if main.topAccent then
         main.topAccent:SetColorTexture(0.40, 0.44, 0.52, 0.55)
       end
+      if main.topTopBar then
+        main.topTopBar:SetColorTexture(0.36, 0.42, 0.54, 0.50)
+      end
       main.topTime:SetText(C.dim .. "--:--|r")
       main.topCoin:SetText("")
-      main.topInfo:SetText("进本后自动开始计时")
+      main.topInfo:SetText(C.dim .. "进本自动开始计时|r")
       if main.topCard then
-        main.topCard.tip = { "进本后自动开始计时，完成后可点击查看收支明细" }
+        main.topCard.tip = { "进本自动开始计时，完成后可点击查看收支与掉落" }
       end
     end
   end
@@ -2937,43 +3229,83 @@ local function RefreshLock()
       main.lockHead[3]:SetText(C.header .. "几点能进|r")
     end
   end
-  -- 名额条
+  -- 名额可视化冷却胶囊槽（每个名额独立底槽 + 实时冷却进度填充）
   local sb = main.slotBar
   if sb then
     if gAll then
-      local limit = math.min(5, gAll.limit or 2)
+      local limit = math.min(5, math.max(1, gAll.limit or 2))
       local slots = gAll.activeSlots or {}
+      local pillW = limit <= 2 and 44 or (limit == 3 and 32 or 24)
+      local pillGap = 5
+      local winSec = math.max(60, (tonumber(s.window) or 60) * 60)
       for i = 1, 5 do
+        local trk = sb.tracks and sb.tracks[i]
+        local trkBg = sb.trackBgs and sb.trackBgs[i]
         local p = sb.pips[i]
+        local cap = sb.caps and sb.caps[i]
         if i <= limit then
+          local xOff = (i - 1) * (pillW + pillGap)
+          if trk then
+            trk:ClearAllPoints()
+            trk:SetPoint("LEFT", sb, "LEFT", xOff, 0)
+            trk:SetSize(pillW, 12)
+            trk:Show()
+          end
+          local innerW = pillW - 2
           local slot = slots[i]
           if not slot then
-            p:SetColorTexture(0.25, 0.80, 0.35, 0.95)
+            if trkBg then trkBg:SetColorTexture(0.10, 0.24, 0.16, 0.85) end
+            p:SetSize(innerW, 8)
+            p:SetColorTexture(0.24, 0.84, 0.44, 0.95)
+            if cap then cap:Hide() end
           elseif slot.inside then
-            p:SetColorTexture(0.95, 0.75, 0.20, 0.95)
+            if trkBg then trkBg:SetColorTexture(0.28, 0.22, 0.08, 0.85) end
+            p:SetSize(innerW, 8)
+            p:SetColorTexture(0.96, 0.76, 0.20, 0.95)
+            if cap then cap:Hide() end
           else
-            p:SetColorTexture(0.90, 0.30, 0.30, 0.95)
+            if trkBg then trkBg:SetColorTexture(0.26, 0.12, 0.14, 0.88) end
+            local rem = math.max(0, (slot.expiresAt or now) - now)
+            local ratio = math.max(0.08, math.min(1, rem / winSec))
+            local fw = math.max(4, math.floor(innerW * ratio + 0.5))
+            if fw >= innerW - 2 then fw = innerW end
+            p:SetSize(fw, 8)
+            p:SetColorTexture(0.92, 0.34, 0.34, 0.95)
+            if cap then
+              if fw < innerW then
+                cap:ClearAllPoints()
+                cap:SetPoint("LEFT", p, "RIGHT", 0, 0)
+                cap:SetSize(2, 8)
+                cap:SetColorTexture(1.0, 0.68, 0.68, 0.95)
+                cap:Show()
+              else
+                cap:Hide()
+              end
+            end
           end
           p:Show()
         else
+          if trk then trk:Hide() end
+          if cap then cap:Hide() end
           p:Hide()
         end
       end
+      local barTotalW = limit * pillW + (limit - 1) * pillGap
       sb.text:ClearAllPoints()
-      sb.text:SetPoint("LEFT", sb, "LEFT", limit * 30 + 6, 0)
-      sb.text:SetWidth(412 - limit * 30 - 6)
+      sb.text:SetPoint("LEFT", sb, "LEFT", barTotalW + 8, 0)
+      sb.text:SetWidth(math.max(120, 412 - barTotalW - 8))
       local remain = math.max(0, (gAll.limit or 2) - (gAll.used or 0))
       local msg
       if gAll.serverBlocked and gAll.nextAt then
-        msg = string.format("%s服务器受限|r %s· %s 后可进 (%s)|r", C.red, C.grey, DS.Clock(math.max(0, gAll.nextAt - now)), date("%H:%M", gAll.nextAt))
+        msg = string.format("%s● 受限|r %s· %s (%s)|r", C.red, C.grey, DS.Clock(math.max(0, gAll.nextAt - now)), date("%H:%M", gAll.nextAt))
       elseif gAll.blocked and gAll.nextAt then
-        msg = string.format("%s已爆本|r %s· %s 后可进 (%s)|r", C.red, C.grey, DS.Clock(math.max(0, gAll.nextAt - now)), date("%H:%M", gAll.nextAt))
+        msg = string.format("%s● 已爆本|r %s· %s (%s)|r", C.red, C.grey, DS.Clock(math.max(0, gAll.nextAt - now)), date("%H:%M", gAll.nextAt))
       elseif gAll.blocked then
-        msg = string.format("%s名额已满|r %s· %s后 %d分释放|r", C.red, C.grey, s.lockByLeave and "出本" or "进本", s.window)
+        msg = string.format("%s● 已满|r %s· %s后%d分释放|r", C.red, C.grey, s.lockByLeave and "出本" or "进本", s.window)
       elseif remain == 1 and (gAll.limit or 2) > 1 then
-        msg = string.format("%s可进 1 次|r", C.orange)
+        msg = string.format("%s● 可进 1 次|r", C.orange)
       else
-        msg = string.format("%s可进 %d 次|r", C.green, remain)
+        msg = string.format("%s● 可进 %d 次|r", C.green, remain)
       end
       sb.text:SetText(msg)
       sb.tip = EntryTips(gAll, s)
@@ -2991,6 +3323,11 @@ local function RefreshLock()
       slotGroupCount[gk] = (slotGroupCount[gk] or 0) + 1
     end
   end
+  local function LeftMinsStr(targetAt)
+    if not targetAt then return "" end
+    local mins = math.max(1, math.ceil(math.max(0, targetAt - now) / 60))
+    return string.format("%s (%d分)", date("%H:%M", targetAt), mins)
+  end
   for i = 1, LOCK_ROWS do
     local line = main.lock[i]
     line.tip = nil
@@ -3001,59 +3338,63 @@ local function RefreshLock()
     if line.delBtn then line.delBtn:Hide() end
     local status = list[i]
     if i == LOCK_ROWS and #list > LOCK_ROWS then
-      line.name:SetText(C.grey .. string.format("还有 %d 个副本在冷却", #list - LOCK_ROWS + 1))
+      line.name:SetText(C.grey .. string.format("… 另有 %d 个冷却记录", #list - LOCK_ROWS + 1))
       line.left:SetText("")
       line.at:SetText("")
-      line.tip = { "输入 /chgs cd 在聊天栏看全部" }
+      line.tip = { "输入 /chgs cd 查看完整列表" }
     elseif status then
       line.status = status
       line.tip = EntryTips(status, s)
       if status.globalMode then
-        line.accent:SetColorTexture(status.blocked and 0.9 or 0.25, status.blocked and 0.3 or 0.8, status.blocked and 0.3 or 0.35, 0.95)
+        line.accent:SetColorTexture(status.blocked and 0.92 or 0.24, status.blocked and 0.32 or 0.84, status.blocked and 0.34 or 0.44, 0.95)
         line.accent:Show()
         if line.progBar then
           local lim = math.max(1, status.limit or 2)
-          local ratio = math.max(0.04, math.min(1, (status.used or 0) / lim))
+          local ratio = (status.used or 0) > 0 and math.max(0.04, math.min(1, (status.used or 0) / lim)) or 1
           line.progBar:SetWidth(math.max(6, math.floor(638 * ratio)))
           if status.blocked then
             line.progBar:SetColorTexture(0.90, 0.28, 0.28, 0.16)
+          elseif (status.used or 0) > 0 then
+            line.progBar:SetColorTexture(0.95, 0.75, 0.20, 0.12)
           else
-            line.progBar:SetColorTexture(0.22, 0.78, 0.38, 0.14)
+            line.progBar:SetColorTexture(0.22, 0.78, 0.38, 0.10)
           end
           line.progBar:Show()
         end
-        SetText(line.name, string.format("全本共享 (%d/%d)", status.used or 0, status.limit or 2))
-        if status.blocked and status.nextAt then
-          line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. " 后可进|r")
-          line.at:SetText(C.grey .. date("%H:%M", status.nextAt) .. " 释放|r")
+        if (status.used or 0) == 0 and not status.blocked then
+          SetText(line.name, C.green .. "●|r 全本共享 (0/" .. tostring(status.limit or 2) .. ")")
+          line.left:SetText(C.green .. string.format("空闲 · 可进 %d 次|r", status.limit or 2))
+          line.at:SetText(C.dim .. "随时可进|r")
         else
-          local remain = math.max(0, (status.limit or 2) - (status.used or 0))
-          line.left:SetText(C.green .. string.format("可进 %d 次|r", remain))
-          if status.nextAt then
-            line.at:SetText(C.grey .. date("%H:%M", status.nextAt) .. " 释放|r")
-          elseif (status.used or 0) > 0 then
-            line.at:SetText(C.grey .. "本内进行中|r")
+          local dot = status.blocked and (C.red .. "●|r ") or (C.orange .. "●|r ")
+          SetText(line.name, dot .. string.format("全本共享 (%d/%d)", status.used or 0, status.limit or 2))
+          if status.blocked and status.nextAt then
+            line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. "|r")
+            line.at:SetText(C.grey .. LeftMinsStr(status.nextAt) .. "|r")
           else
-            line.at:SetText("")
+            local remain = math.max(0, (status.limit or 2) - (status.used or 0))
+            line.left:SetText(C.green .. string.format("可进 %d 次|r", remain))
+            if status.nextAt then
+              line.at:SetText(C.grey .. LeftMinsStr(status.nextAt) .. "|r")
+            else
+              line.at:SetText(C.gold .. "进行中|r")
+            end
           end
         end
       elseif status.slotRow then
         local charTag = (status.char and status.char ~= "") and (" · " .. status.char) or ""
-        SetText(line.name, C.grey .. "  " .. UI.IconTag("Interface\\Icons\\INV_Misc_Key_14", 12) .. (status.group or "?") .. charTag .. "|r")
+        local ico = status.inside and UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 12) or UI.IconTag("Interface\\Icons\\INV_Misc_Key_14", 12)
+        SetText(line.name, "  " .. ico .. C.white .. (status.group or "?") .. "|r" .. C.dim .. charTag .. "|r")
         local gk = tostring(status.charKey or "") .. "::" .. tostring(status.group or "")
         if line.mergeBtn then
-          if (slotGroupCount[gk] or 0) >= 2 then
-            line.mergeBtn:Show()
-          else
-            line.mergeBtn:Hide()
-          end
+          line.mergeBtn:SetShown((slotGroupCount[gk] or 0) >= 2)
         end
         if line.delBtn then
           line.delBtn:Show()
         end
         if status.inside and s.lockByLeave then
           line.left:SetText(C.gold .. date("%H:%M", status.at) .. " 进本|r")
-          line.at:SetText(C.grey .. "本内进行中|r")
+          line.at:SetText(C.gold .. "本内进行中|r")
           if line.progBar then
             line.progBar:SetWidth(528)
             line.progBar:SetColorTexture(0.95, 0.75, 0.20, 0.14)
@@ -3063,33 +3404,33 @@ local function RefreshLock()
           local rem = math.max(0, (status.expiresAt or now) - now)
           local winSec = math.max(60, (tonumber(s.window) or 60) * 60)
           if status.leftAt then
-            line.left:SetText(C.grey .. string.format("%s进 / %s出|r", date("%H:%M", status.at), date("%H:%M", status.leftAt)))
+            line.left:SetText(C.grey .. string.format("%s→%s|r", date("%H:%M", status.at), date("%H:%M", status.leftAt)))
           else
             line.left:SetText(C.gold .. date("%H:%M", status.at) .. " 进本|r")
           end
-          line.at:SetText(C.red .. string.format("%s 释放|r", date("%H:%M", status.expiresAt)))
+          line.at:SetText(C.orange .. LeftMinsStr(status.expiresAt) .. "|r")
           if line.progBar then
             local ratio = math.max(0.03, math.min(1, rem / winSec))
             line.progBar:SetWidth(math.max(6, math.floor(528 * ratio)))
-            line.progBar:SetColorTexture(0.90, 0.30, 0.30, 0.14)
+            line.progBar:SetColorTexture(0.90, 0.32, 0.32, 0.15)
             line.progBar:Show()
           end
         end
       else
-        SetText(line.name, status.group)
+        SetText(line.name, UI.IconTag("Interface\\Icons\\INV_Misc_Key_14", 12) .. (status.group or ""))
         if status.blocked and status.nextAt then
           line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. "|r")
-          line.at:SetText(C.grey .. date("%H:%M", status.nextAt) .. "|r")
+          line.at:SetText(C.grey .. LeftMinsStr(status.nextAt) .. "|r")
         elseif status.nextAt then
-          line.left:SetText(C.green .. "可进|r")
-          line.at:SetText(C.grey .. string.format("%s 后空出1次", DS.Clock(math.max(0, status.nextAt - now))) .. "|r")
+          line.left:SetText(C.green .. "● 可进|r")
+          line.at:SetText(C.grey .. LeftMinsStr(status.nextAt) .. "|r")
         else
-          line.left:SetText(C.green .. "可进|r")
+          line.left:SetText(C.green .. "● 可进|r")
           line.at:SetText("")
         end
       end
     elseif i == 1 and #list == 0 then
-      line.name:SetText(C.dim .. "还没有进过副本|r")
+      line.name:SetText(C.green .. "●|r " .. C.grey .. "暂无占用名额，随时可进|r")
       line.left:SetText("")
       line.at:SetText("")
     else
@@ -3245,7 +3586,7 @@ local function RefreshSettingsUI()
   c.hudMode:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   c.hudLock:SetText("位置：" .. (s.hudLocked and (C.green .. "已锁定|r") or (C.grey .. "可拖动|r")))
   c.minimap:SetText("小地图按钮：" .. OnOff(s.minimapBtn ~= false))
-  c.itemTip:SetText("物品提示：" .. OnOff(s.itemTooltip ~= false) .. "  （悬停看库存/制造/均价）")
+  c.itemTip:SetText("物品提示：" .. OnOff(s.itemTooltip ~= false))
   if c.ahBtn then
     c.ahBtn:SetText("AH 扫描按钮：" .. OnOff(s.ahHelperBtn ~= false))
   end
@@ -3347,28 +3688,36 @@ local function AttachModalNav(frame, activeKey)
   end
 end
 
--- 轻量实时搜索框（带占位符提示与右侧清空按钮，完全兼容离线沙盒与正式客户端）
+-- 轻量实时搜索框（带放大镜图标、占位符、右侧清空按钮及右键一键秒清）
 local function CreateSearchBox(parent, x, y, width, placeholder, onChange)
   local box = CreateFrame("EditBox", nil, parent)
   box:SetSize(width, 22)
   box:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
-  ShadeInset(box, 1, 0.04, 0.05, 0.08, 0.92)
-  ThinBorder(box, C.border[1], C.border[2], C.border[3], 0.55)
+  ShadeInset(box, 1, 0.04, 0.05, 0.08, 0.94)
+  local edges = ThinBorder(box, C.border[1], C.border[2], C.border[3], 0.55)
+  local mag = box:CreateTexture(nil, "ARTWORK")
+  mag:SetSize(12, 12)
+  mag:SetPoint("LEFT", box, "LEFT", 6, 0)
+  pcall(mag.SetTexture, mag, "Interface\\Common\\UI-Searchbox-Icon")
+  if mag.SetVertexColor then
+    pcall(mag.SetVertexColor, mag, 0.68, 0.76, 0.90, 0.85)
+  end
   if box.SetAutoFocus then box:SetAutoFocus(false) end
   if box.SetMaxLetters then box:SetMaxLetters(40) end
-  if box.SetTextInsets then box:SetTextInsets(8, 22, 0, 0) end
+  if box.SetTextInsets then box:SetTextInsets(21, 22, 0, 0) end
   if box.SetFontObject and _G.GameFontHighlightSmall then
     pcall(box.SetFontObject, box, _G.GameFontHighlightSmall)
   elseif box.SetFont then
     pcall(box.SetFont, box, STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "")
   end
-  local ph = AddText(box, C.dim .. (placeholder or "搜索物品...") .. "|r", 8, 2, width - 28, 18, FS_SMALL)
-  local clr = Button(box, "×", 18, 18, function()
+  local ph = AddText(box, C.dim .. (placeholder or "搜索...") .. "|r", 21, 2, width - 42, 18, FS_SMALL)
+  local function clearNow()
     box:SetText("")
     if box.ClearFocus then box:ClearFocus() end
     ph:Show()
     if onChange then onChange("") end
-  end)
+  end
+  local clr = Button(box, "×", 18, 18, clearNow)
   clr:SetPoint("RIGHT", box, "RIGHT", -2, 0)
   clr:Hide()
   local function syncText()
@@ -3377,6 +3726,17 @@ local function CreateSearchBox(parent, x, y, width, placeholder, onChange)
     clr:SetShown(val ~= "")
     if onChange then onChange(val) end
   end
+  box:SetScript("OnEditFocusGained", function()
+    SetBorderColor(edges, C.accent[1], C.accent[2], C.accent[3], 0.90)
+  end)
+  box:SetScript("OnEditFocusLost", function()
+    SetBorderColor(edges, C.border[1], C.border[2], C.border[3], 0.55)
+  end)
+  box:SetScript("OnMouseUp", function(_, button)
+    if button == "RightButton" then
+      clearNow()
+    end
+  end)
   box:SetScript("OnTextChanged", DS.Try("搜索输入", function()
     syncText()
   end))
@@ -3444,7 +3804,7 @@ function UI.ShowSettings()
 
     -- 左栏：爆本规则 + 提醒
     local LX, LW = 18, 300
-    Section("爆本规则（点一下切换）", LX, 50, LW)
+    Section(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 13) .. "爆本规则", LX, 50, LW)
     local short = {
       infinite = "无限服 全本共享2次/时(进本算)",
       classic = "怀旧服 同副本5次/60分",
@@ -3489,7 +3849,7 @@ function UI.ShowSettings()
       end)
     end
 
-    Section("爆本提醒", LX, 290, LW)
+    Section(UI.IconTag("Interface\\Icons\\INV_Misc_Bell_01", 13) .. "爆本提醒", LX, 290, LW)
     PutBtn("lockWarn", "", LX, 316, 172, function()
       s().lockWarn = s().lockWarn == false and true or false
     end, { C.gold .. "屏幕中央醒目提醒|r", "名额用完、即将释放、已释放时在屏幕中央弹出团队警告文字" })
@@ -3505,7 +3865,7 @@ function UI.ShowSettings()
 
     -- 右栏：统计 + 面板外观
     local RX, RW = 342, 300
-    Section("统计", RX, 50, RW)
+    Section(UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 13) .. "统计偏好", RX, 50, RW)
     PutBtn("raids", "", RX, 76, 148, function()
       s().countRaids = not s().countRaids
     end, { C.gold .. "团队副本是否计入爆本|r" })
@@ -3547,7 +3907,7 @@ function UI.ShowSettings()
       end)
     end
 
-    Section("面板外观与位置", RX, 198, RW)
+    Section(UI.IconTag("Interface\\Buttons\\UI-OptionsButton", 13) .. "面板与界面", RX, 198, RW)
     PutBtn("hudMode", "", RX, 224, 148, function()
       DS.Slash("hud")
     end, { C.gold .. "常驻面板显示方式|r", "依次切换：常驻 → 副本内 → 不显示" })
@@ -3582,10 +3942,10 @@ function UI.ShowSettings()
         ApplyHudAlpha()
       end)
     end
-    PutBtn("itemTip", "", RX, 368, 198, function()
+    PutBtn("itemTip", "", RX, 368, 148, function()
       s().itemTooltip = s().itemTooltip == false and true or false
     end, { C.gold .. "物品鼠标提示信息|r", "关闭后不再在物品提示框底部追加「CH账本 库存 / 制造 / 均价 / 附魔」" })
-    PutBtn("ahBtn", "", RX + 202, 368, RW - 202, function()
+    PutBtn("ahBtn", "", RX + 152, 368, 148, function()
       s().ahHelperBtn = s().ahHelperBtn == false and true or false
       if s().ahHelperBtn == false and UI.HideAuctionHelper then
         UI.HideAuctionHelper()
@@ -3637,13 +3997,20 @@ function UI.RefreshMain()
     local tag = allChars and "全号今日" or "今日收支"
     local ah = DS.AuctionDataStatus and DS.AuctionDataStatus(now)
     if main.todayBar then
-      main.todayBar:SetText((ah and ah.stale) and L(string.format("|cffffaa33AH 物价 %d 天未更新|r", ah.days or 3)) or "")
+      main.todayBar:SetText((ah and ah.stale) and L(string.format("%s|cffffaa33AH 物价 %d 天未更新|r", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_17", 12), ah.days or 3)) or "")
     end
     if main.todayCardTitle then
       main.todayCardTitle:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 13) .. C.header .. L(tag) .. "|r")
     end
     if main.todayCardNet then
-      main.todayCardNet:SetText(C.grey .. "净 " .. CoinText(bag.net or 0))
+      main.todayCardNet:SetText(CoinText(bag.net or 0) .. C.dim .. " ›|r")
+    end
+    if main.todayTopBar then
+      if (bag.net or 0) < 0 then
+        main.todayTopBar:SetColorTexture(0.92, 0.34, 0.36, 0.85)
+      else
+        main.todayTopBar:SetColorTexture(0.24, 0.84, 0.44, 0.85)
+      end
     end
     local incV = math.max(0, bag.income or 0)
     local expV = math.max(0, bag.expense or 0)
@@ -3662,7 +4029,7 @@ function UI.RefreshMain()
       main.todayOutBar:SetWidth(expV > 0 and math.max(4, math.floor(barMaxW * (expV / maxV))) or 2)
     end
     if main.todayExpVal then
-      main.todayExpVal:SetText(string.format("%s预计收益|r %s", C.dim, CoinText(expTotal)))
+      main.todayExpVal:SetText(string.format("%s含待售预估|r %s", C.dim, CoinText(expTotal)))
     end
   end
   RefreshTop(DS.data.current)
@@ -3672,10 +4039,11 @@ function UI.RefreshMain()
     if main.kpiAssetTrend and DS.AssetTrend then
       local t7 = DS.AssetTrend(7)
       if t7 and t7.hasHistory and t7.deltaPct then
-        local tc = t7.delta >= 0 and C.green or C.red
-        main.kpiAssetTrend:SetText(string.format("%s7日 %+.1f%%|r", tc, t7.deltaPct))
+        local up = t7.delta >= 0
+        local tc = up and C.green or C.red
+        main.kpiAssetTrend:SetText(string.format("%s%s %+.1f%%|r%s ›|r", tc, up and "▲" or "▼", t7.deltaPct, C.dim))
       else
-        main.kpiAssetTrend:SetText(C.dim .. "点击详情|r")
+        main.kpiAssetTrend:SetText(C.dim .. "详情 ›|r")
       end
     end
     if DS.BankSummary then
@@ -3692,11 +4060,11 @@ function UI.RefreshMain()
         for idx = 1, 4 do
           local seg = main.assetBarSegs[idx]
           local w = math.floor(trackW * (vals[idx] / sum))
-          if vals[idx] > 0 and w < 3 then w = 3 end
+          if vals[idx] > 0 and w < 4 then w = 4 end
           if xOff + w > trackW then w = math.max(0, trackW - xOff) end
           seg:ClearAllPoints()
           seg:SetPoint("LEFT", main.assetBarTrack, "LEFT", xOff, 0)
-          seg:SetWidth(math.max(1, w))
+          seg:SetWidth(math.max(1, w > 2 and (w - 1) or w))
           seg:SetShown(w > 0)
           xOff = xOff + w
         end
@@ -3709,8 +4077,8 @@ function UI.RefreshMain()
           end
           return DS.Gold(v)
         end
-        main.totalAssetLabel:SetText(string.format("%s现金 %s|r · %s银行 %s|r · %s包/邮 %s|r",
-          C.gold, ShortG(cash), C.blue, ShortG(bankV), C.green, ShortG(bagV + mailV)))
+        main.totalAssetLabel:SetText(string.format("%s■|r %s现 %s|r  %s■|r %s银 %s|r  %s■|r %s包/邮 %s|r",
+          C.gold, C.white, ShortG(cash), C.blue, C.white, ShortG(bankV), C.green, C.white, ShortG(bagV + mailV)))
       end
     end
   end
@@ -3723,13 +4091,13 @@ function UI.RefreshMain()
     B.hud:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   end
   if s.lockGlobal and s.limit == 2 and not s.lockByLeave then
-    B.rule:SetText("无限 2次/时")
+    B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. "无限 2次/时")
   elseif s.lockByLeave then
-    B.rule:SetText(string.format("出本 %d分%d次", s.window, s.limit))
+    B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. string.format("出本 %d分%d次", s.window, s.limit))
   elseif s.lockByReset then
-    B.rule:SetText(string.format("重置 %d分%d次", s.window, s.limit))
+    B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. string.format("重置 %d分%d次", s.window, s.limit))
   else
-    B.rule:SetText(string.format("同本 %d分%d次", s.window, s.limit))
+    B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. string.format("同本 %d分%d次", s.window, s.limit))
   end
   if settingsFrame and settingsFrame:IsShown() then
     RefreshSettingsUI()
@@ -3745,10 +4113,11 @@ function UI.RefreshMain()
   end
   if B.bank and DS.BankSummary then
     local bs = DS.BankSummary(allChars)
+    local ico = UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13)
     if (bs.alertCount or 0) > 0 then
-      B.bank:SetText(string.format("资产·%s%d波动|r", C.red, bs.alertCount))
+      B.bank:SetText(ico .. string.format("资产·%s%d|r", C.red, bs.alertCount))
     else
-      B.bank:SetText("资产监控")
+      B.bank:SetText(ico .. L("资产监控"))
     end
   end
   if UI.craftFrame and UI.craftFrame:IsShown() and UI.craftFrame.Refresh then
@@ -3758,7 +4127,8 @@ function UI.RefreshMain()
     UI.gphFrame.Refresh()
   end
   if B.charScope then
-    B.charScope.plain = allChars and "全部角色" or "当前角色"
+    local scopeIco = allChars and UI.IconTag("Interface\\Icons\\INV_Misc_GroupLooking", 13) or UI.IconTag("Interface\\Icons\\INV_Helmet_03", 13)
+    B.charScope.plain = scopeIco .. L(allChars and "全部角色" or "当前角色")
     SetTabButton(B.charScope, allChars)
   end
   if B.filter then
@@ -3998,13 +4368,44 @@ RefreshUnsoldUI = function()
       C.gold, #dayRuns))
   end
   if unsoldFrame.kindIn then
-    unsoldFrame.kindIn:SetText(C.green .. "收入分类：|r" .. BuildTodayKindLine(incByKind, bag, true))
+    unsoldFrame.kindIn:SetText(C.green .. "▲ |r" .. BuildTodayKindLine(incByKind, bag, true))
   end
   if unsoldFrame.kindOut then
-    unsoldFrame.kindOut:SetText(
-      C.red .. "支出分类：|r" .. BuildTodayKindLine(expByKind, bag, false)
-      .. string.format("   %s｜Farm +%s · 拾取估价 +%s · 交易付出 -%s|r",
-        C.dim, DS.Money(farmCoin), DS.Money(dayLootVal), DS.Money(tradeOut)))
+    local extra = {}
+    if farmCoin > 0 then extra[#extra + 1] = "Farm +" .. DS.Money(farmCoin) end
+    if dayLootVal > 0 then extra[#extra + 1] = "拾取参考 +" .. DS.Money(dayLootVal) end
+    if tradeOut > 0 then extra[#extra + 1] = "交易 -" .. DS.Money(tradeOut) end
+    local tail = #extra > 0 and ("   " .. C.dim .. "｜" .. table.concat(extra, " · ") .. "|r") or ""
+    unsoldFrame.kindOut:SetText(C.red .. "▼ |r" .. BuildTodayKindLine(expByKind, bag, false) .. tail)
+  end
+  if unsoldFrame.catSegs and unsoldFrame.catTrack then
+    local arr, sum = {}, 0
+    for k, amt in pairs(incByKind or {}) do
+      if amt > 0 then
+        local st = INCOME_STYLE[k] or INCOME_STYLE.other
+        arr[#arr + 1] = { val = amt, rgb = st.rgb }
+        sum = sum + amt
+      end
+    end
+    table.sort(arr, function(a, b) return a.val > b.val end)
+    local xOff, maxW = 0, 604
+    for idx = 1, 6 do
+      local seg = unsoldFrame.catSegs[idx]
+      local it = arr[idx]
+      if it and sum > 0 then
+        local w = (idx == #arr) and (maxW - xOff) or math.floor(maxW * (it.val / sum) + 0.5)
+        if w < 4 then w = 4 end
+        if xOff + w > maxW then w = math.max(0, maxW - xOff) end
+        seg:ClearAllPoints()
+        seg:SetPoint("LEFT", unsoldFrame.catTrack, "LEFT", xOff, 0)
+        seg:SetWidth(math.max(1, (w > 2 and idx < #arr) and (w - 1) or w))
+        seg:SetColorTexture(it.rgb[1], it.rgb[2], it.rgb[3], 0.95)
+        seg:SetShown(w > 0)
+        xOff = xOff + w
+      else
+        seg:Hide()
+      end
+    end
   end
 
   if unsoldFrame.tabs then
@@ -4038,8 +4439,8 @@ RefreshUnsoldUI = function()
     list = isToday and unsoldItems or dayRuns
     if unsoldFrame.tipLine then
       unsoldFrame.tipLine:SetText(isToday
-        and (C.dim .. "左键物品看属性 ·「核销」标记已卖/自用 ·「忽略」不计入预估|r")
-        or (C.dim .. "点击任意副本可查看该趟收支与掉落详情|r"))
+        and (C.dim .. "左键看装备 ·「核销」已卖/自用 ·「忽略」不计预估|r")
+        or (C.dim .. "左键点击副本查看该趟收支与掉落|r"))
     end
   else
     if unsoldTab == "all" or unsoldTab == "income" then
@@ -4056,7 +4457,7 @@ RefreshUnsoldUI = function()
       return (a.at or 0) > (b.at or 0)
     end)
     if unsoldFrame.tipLine then
-      unsoldFrame.tipLine:SetText(C.dim .. "按时间倒序显示当日逐笔明细 · 悬停看详情 · Shift+右键删单条 · 左键物品看属性|r")
+      unsoldFrame.tipLine:SetText(C.dim .. "左键看物品 · 悬停看合并详情 · Shift+右键删单条|r")
     end
   end
 
@@ -4080,7 +4481,7 @@ RefreshUnsoldUI = function()
           row.name:SetPoint("LEFT", row, "LEFT", 0, 0)
           row.name:SetWidth(292)
           local qtyStr = (entry.count or 1) > 1 and (" ×" .. entry.count) or ""
-          SetText(row.name, DS.ItemName(entry.id) .. qtyStr)
+          SetText(row.name, DS.ItemIconTag(entry.id, 15) .. DS.ItemName(entry.id) .. qtyStr)
           row.price:ClearAllPoints()
           row.price:SetPoint("RIGHT", row, "RIGHT", -114, 0)
           row.price:SetWidth(186)
@@ -4113,15 +4514,14 @@ RefreshUnsoldUI = function()
         local rec = entry.rec
         local isInc = entry.isIncome
         local label = isInc and (DS.INCOME_LABEL[rec.kind] or "其他收入") or (DS.EXPENSE_LABEL[rec.kind] or "其他花费")
-        local col = isInc and C.green or C.red
         row.item = nil
         row.cashEntry = entry
         row.time:SetText(C.dim .. date("%H:%M", rec.at or now) .. "|r")
-        row.cat:SetText(col .. label .. "|r")
+        row.cat:SetText(KindBadge(rec.kind, isInc, true))
         row.name:ClearAllPoints()
         row.name:SetPoint("LEFT", row, "LEFT", 128, 0)
         row.name:SetWidth(332)
-        local detail = DS.ResolveItemText(rec.detail or label)
+        local detail = CleanCashDetail(DS.ResolveItemText(rec.detail or label), rec.kind, isInc, rec.zone)
         if rec.char then
           detail = C.dim .. "[" .. rec.char .. "]|r " .. detail
         end
@@ -4185,10 +4585,23 @@ function UI.ShowUnsold(initialTab, keepDayKey)
     UI.dayDetailKey = nil
   end
   if not unsoldFrame then
-    unsoldFrame = ModalPanel("CHGoldStatsUnsoldFrame", 640, 476, C.gold .. "今日收支明细|r", "unsoldPos")
+    unsoldFrame = ModalPanel("CHGoldStatsUnsoldFrame", 640, 484, C.gold .. "今日收支明细|r", "unsoldPos")
     unsoldFrame.summary = AddText(unsoldFrame, "", 18, 44, 604, 20, FS_SMALL)
-    unsoldFrame.kindIn = AddText(unsoldFrame, "", 18, 66, 604, 18, FS_SMALL)
-    unsoldFrame.kindOut = AddText(unsoldFrame, "", 18, 86, 604, 18, FS_SMALL)
+    local catTrack = CreateFrame("Frame", nil, unsoldFrame)
+    catTrack:SetPoint("TOPLEFT", unsoldFrame, "TOPLEFT", 18, -65)
+    catTrack:SetSize(604, 5)
+    Shade(catTrack, 0.13, 0.15, 0.21, 0.95)
+    unsoldFrame.catTrack = catTrack
+    unsoldFrame.catSegs = {}
+    for sIdx = 1, 6 do
+      local seg = catTrack:CreateTexture(nil, "ARTWORK")
+      seg:SetHeight(5)
+      seg:SetWidth(1)
+      seg:Hide()
+      unsoldFrame.catSegs[sIdx] = seg
+    end
+    unsoldFrame.kindIn = AddText(unsoldFrame, "", 18, 73, 604, 18, FS_SMALL)
+    unsoldFrame.kindOut = AddText(unsoldFrame, "", 18, 92, 604, 18, FS_SMALL)
     unsoldFrame.tabs = {}
     local tabDefs = {
       { key = "all", text = "全部收支", x = 18 },
@@ -4202,7 +4615,7 @@ function UI.ShowUnsold(initialTab, keepDayKey)
         unsoldPage = 1
         RefreshUnsoldUI()
       end)
-      tb:SetPoint("TOPLEFT", unsoldFrame, "TOPLEFT", td.x, -110)
+      tb:SetPoint("TOPLEFT", unsoldFrame, "TOPLEFT", td.x, -116)
       tb.key = td.key
       local ul = tb:CreateTexture(nil, "OVERLAY")
       ul:SetPoint("BOTTOMLEFT", tb, "BOTTOMLEFT", 6, 1)
@@ -4213,11 +4626,11 @@ function UI.ShowUnsold(initialTab, keepDayKey)
       tb.underline = ul
       unsoldFrame.tabs[#unsoldFrame.tabs + 1] = tb
     end
-    unsoldFrame.tipLine = AddText(unsoldFrame, "", 18, 140, 604, 18, FS_SMALL)
-    Rule(unsoldFrame, 18, 160, 604, C.border[1], C.border[2], C.border[3], 0.35)
+    unsoldFrame.tipLine = AddText(unsoldFrame, "", 18, 146, 604, 18, FS_SMALL)
+    Rule(unsoldFrame, 18, 166, 604, C.border[1], C.border[2], C.border[3], 0.35)
     unsoldFrame.rows = {}
     for i = 1, UNSOLD_ROWS do
-      local y = 166 + (i - 1) * 26
+      local y = 172 + (i - 1) * 26
       local row = CreateFrame("Frame", nil, unsoldFrame)
       row:SetPoint("TOPLEFT", unsoldFrame, "TOPLEFT", 18, -y)
       row:SetSize(604, 24)
@@ -4280,7 +4693,7 @@ function UI.ShowUnsold(initialTab, keepDayKey)
       RefreshUnsoldUI()
     end)
     unsoldFrame.prevBtn:SetPoint("BOTTOMLEFT", unsoldFrame, "BOTTOMLEFT", 18, 14)
-    unsoldFrame.pageTxt = AddText(unsoldFrame, "1/1", 88, 438, 56, 20, FS_SMALL, "CENTER")
+    unsoldFrame.pageTxt = AddText(unsoldFrame, "1/1", 88, 446, 56, 20, FS_SMALL, "CENTER")
     unsoldFrame.nextBtn = Button(unsoldFrame, "下一页", 64, 24, function()
       unsoldPage = unsoldPage + 1
       RefreshUnsoldUI()
@@ -4480,7 +4893,7 @@ UI.RefreshRunDetail = function()
   if st.tab == "loot" then
     for _, b in ipairs(bossRows) do list[#list + 1] = b end
     for _, it in ipairs(lootItems) do list[#list + 1] = it end
-    f.tipLine:SetText(C.dim .. "上方显示首领击杀耗时 · 下方按估价降序显示掉落，左键物品看属性|r")
+    f.tipLine:SetText(C.dim .. "首领耗时与拾取估价 · 左键点击物品查看属性|r")
   else
     if st.tab == "all" or st.tab == "income" then
       for _, rec in ipairs(incs) do
@@ -4493,7 +4906,7 @@ UI.RefreshRunDetail = function()
       end
     end
     table.sort(list, function(a, b) return (a.at or 0) > (b.at or 0) end)
-    f.tipLine:SetText(C.dim .. "汇总本趟起止时段内（含出本后同图卖店/修装）的真实逐笔收支 · 悬停看详情|r")
+    f.tipLine:SetText(C.dim .. "含出本后同轮卖店/修装 · 左键看物品 · Shift+右键删单条|r")
   end
 
   local pages = math.max(1, math.ceil(#list / UNSOLD_ROWS))
@@ -4507,18 +4920,18 @@ UI.RefreshRunDetail = function()
       row.tip, row.itemID, row.cashEntry = nil, nil, nil
       if st.tab == "loot" then
         if entry.kind == "boss" then
-          row.time:SetText(C.orange .. "首领|r")
+          row.time:SetText("|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:12:12:0:0|t " .. C.orange .. "首领|r")
           row.cat:SetText(entry.isRecord and (C.gold .. "★新纪录|r") or (C.dim .. "击杀|r"))
           row.name:SetText(C.white .. entry.name .. "|r")
           row.price:SetText((entry.secs or 0) > 0 and (C.gold .. DS.Clock(entry.secs) .. "|r") or (C.dim .. "--:--|r"))
         else
           row.itemID = entry.id
-          row.time:SetText(C.blue .. "掉落|r")
+          row.time:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 12) .. C.blue .. "掉落|r")
           row.cat:SetText(C.dim .. ("×" .. tostring(entry.count or 1)) .. "|r")
-          row.name:SetText(DS.ItemName(entry.id))
+          row.name:SetText(DS.ItemIconTag(entry.id, 15) .. DS.ItemName(entry.id))
           row.price:SetText((entry.total or 0) > 0 and (C.gold .. DS.Money(entry.total) .. "|r") or (C.dim .. "无估价|r"))
           row.tip = {
-            DS.ItemName(entry.id) .. string.format(" ×%d", entry.count or 1),
+            DS.ItemIconTag(entry.id, 14) .. DS.ItemName(entry.id) .. string.format(" ×%d", entry.count or 1),
             (entry.unit or 0) > 0 and ("参考单价：" .. DS.Money(entry.unit)) or "暂无估价",
             (entry.total or 0) > 0 and ("合计参考：" .. DS.Money(entry.total)) or "",
             C.dim .. "左键点击查看物品属性|r",
@@ -4528,12 +4941,11 @@ UI.RefreshRunDetail = function()
         local rec = entry.rec
         local isInc = entry.isIncome
         local label = isInc and (DS.INCOME_LABEL[rec.kind] or "其他收入") or (DS.EXPENSE_LABEL[rec.kind] or "其他花费")
-        local col = isInc and C.green or C.red
         row.cashEntry = entry
         row.itemID = ExtractCashItemID(rec)
         row.time:SetText(C.dim .. date("%H:%M", rec.at or now) .. "|r")
-        row.cat:SetText(col .. label .. "|r")
-        row.name:SetText(DS.ResolveItemText(rec.detail or label))
+        row.cat:SetText(KindBadge(rec.kind, isInc, true))
+        row.name:SetText(CleanCashDetail(DS.ResolveItemText(rec.detail or label), rec.kind, isInc, rec.zone))
         row.price:SetText(CoinText(isInc and (rec.amount or 0) or -(rec.amount or 0)))
         row.tip = isInc and IncomeTip(rec) or ExpenseTip(rec)
       end
@@ -5211,7 +5623,8 @@ function UI.ShowCraftProfit()
           if (not dispName or dispName:find("^物品") or dispName:find("^Item")) and it.name and it.name ~= "" then
             dispName = it.name
           end
-          SetText(row.name, dispName or it.name or "")
+          local ico = it.itemID and DS.ItemIconTag(it.itemID, 15) or ""
+          SetText(row.name, RankPrefix(startIdx + i) .. ico .. (dispName or it.name or ""))
           row.cost:SetText(DS.Money(it.cost))
           row.sell:SetText(C.gold .. DS.Money(it.sellPrice) .. "|r")
           local pc = it.profit >= 0 and C.green or C.red
@@ -5290,6 +5703,10 @@ function UI.ShowBossRecords()
       row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
       row:EnableMouse(true)
       Shade(row, 1, 1, 1, i % 2 == 0 and 0.04 or 0.015)
+      row.bar = row:CreateTexture(nil, "BORDER")
+      row.bar:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -2)
+      row.bar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 2)
+      row.bar:Hide()
       row.dungeon = AddText(row, "", 4, 4, 160, 20, FS_SMALL)
       row.boss = AddText(row, "", 170, 4, 200, 20, FS_BODY)
       row.best = AddText(row, "", 376, 4, 96, 20, FS_BODY, "RIGHT")
@@ -5348,21 +5765,32 @@ function UI.ShowBossRecords()
       local pages = math.max(1, math.ceil(#list / BOSS_ROWS))
       if f.page > pages then f.page = pages end
       if f.page < 1 then f.page = 1 end
-      f.summary:SetText(string.format("已收录 %s%d|r 个首领最快纪录", C.gold, #list))
+      f.summary:SetText(string.format("已收录 %s%d|r 个首领纪录", C.gold, #list))
+      local maxBest = 1
+      for _, it in ipairs(list) do
+        if (it.best or 0) > maxBest then maxBest = it.best end
+      end
       local startIdx = (f.page - 1) * BOSS_ROWS
       for i = 1, BOSS_ROWS do
         local row = f.rows[i]
         local r = list[startIdx + i]
         if r then
           row.item = r
-          SetText(row.dungeon, C.grey .. r.dungeon .. "|r")
-          SetText(row.boss, r.boss)
-          row.best:SetText(C.gold .. DS.Clock(r.best) .. "|r")
+          SetText(row.dungeon, RankPrefix(startIdx + i) .. C.grey .. r.dungeon .. "|r")
+          SetText(row.boss, "|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:12:12:0:0|t " .. r.boss)
+          row.best:SetText(C.gold .. "★ " .. DS.Clock(r.best) .. "|r")
           row.last:SetText(C.white .. DS.Clock(r.last) .. "|r")
           row.kills:SetText(C.grey .. tostring(r.kills) .. " 次|r")
+          if row.bar then
+            local speedRatio = math.max(0.08, 1 - ((r.best or 0) / math.max(1, maxBest * 1.15)))
+            row.bar:SetWidth(math.max(8, math.floor(684 * speedRatio)))
+            row.bar:SetColorTexture(0.95, 0.78, 0.25, 0.10)
+            row.bar:Show()
+          end
           row:Show()
         else
           row.item = nil
+          if row.bar then row.bar:Hide() end
           row:Hide()
         end
       end
@@ -5395,7 +5823,7 @@ function UI.ShowRaidCDs()
     refreshBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
     Rule(f, 18, 74, 684, C.border[1], C.border[2], C.border[3], 0.35)
     AddText(f, C.header .. "角色|r", 22, 80, 110, 18, FS_SMALL)
-    AddText(f, C.header .. "已锁定团本进度（进度 / 剩余重置时间）|r", 138, 80, 560, 18, FS_SMALL)
+    AddText(f, C.header .. "团本锁定进度|r", 138, 80, 560, 18, FS_SMALL)
     Rule(f, 18, 101, 684, C.border[1], C.border[2], C.border[3], 0.30)
 
     local CD_ROWS = 10
@@ -5456,16 +5884,16 @@ function UI.ShowRaidCDs()
       local pages = math.max(1, math.ceil(#list / CD_ROWS))
       if f.page > pages then f.page = pages end
       if f.page < 1 then f.page = 1 end
-      f.summary:SetText(string.format("已记录 %s%d|r 个满级角色（悬停查看各团本精确重置时间）", C.gold, #list))
+      f.summary:SetText(string.format("满级角色 %s%d|r 个", C.gold, #list))
       local startIdx = (f.page - 1) * CD_ROWS
       for i = 1, CD_ROWS do
         local row = f.rows[i]
         local c = list[startIdx + i]
         if c then
           row.item = c
-          SetText(row.char, (c.isCur and C.gold or C.white) .. c.name .. "|r")
+          SetText(row.char, UI.IconTag("Interface\\Icons\\INV_Helmet_03", 12) .. (c.isCur and C.gold or C.white) .. c.name .. "|r")
           if #c.cds == 0 then
-            row.cds:SetText(C.green .. "全部可用（当前无锁定）|r")
+            row.cds:SetText(C.green .. "● 全部可打|r")
           else
             local parts = {}
             for _, r in ipairs(c.cds) do
@@ -5473,9 +5901,11 @@ function UI.ShowRaidCDs()
               local d = math.floor(left / 86400)
               local h = math.floor((left % 86400) / 3600)
               local tStr = d > 0 and string.format("%dd%dh", d, h) or string.format("%dh", h)
-              parts[#parts + 1] = string.format("%s(%d/%d·%s)", r.name, r.progress or 0, r.total or 0, tStr)
+              local full = (tonumber(r.total) or 0) > 0 and (tonumber(r.progress) or 0) >= tonumber(r.total)
+              local col = full and C.grey or C.orange
+              parts[#parts + 1] = string.format("%s[%s %d/%d·%s]|r", col, r.name, r.progress or 0, r.total or 0, tStr)
             end
-            SetText(row.cds, C.orange .. table.concat(parts, "  ") .. "|r")
+            SetText(row.cds, table.concat(parts, "  "))
           end
           row:Show()
         else
@@ -5635,8 +6065,9 @@ function UI.ShowGphRanking()
         local r = list[startIdx + i]
         if r then
           row.item = r
-          row.kind:SetText((r.kind == "farm" and C.green or C.blue) .. "[" .. r.kindLabel .. "]|r")
-          SetText(row.name, r.name or "")
+          local kIco = (r.kind == "farm") and UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 12) or UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 12)
+          row.kind:SetText(kIco .. (r.kind == "farm" and C.green or C.blue) .. r.kindLabel .. "|r")
+          SetText(row.name, RankPrefix(startIdx + i) .. (r.name or ""))
           row.cnt:SetText(tostring(r.count))
           row.secs:SetText(DS.Clock(r.secs))
           row.gph:SetText(DS.Gold(r.gph) .. "/h")
@@ -5940,38 +6371,50 @@ local function BuildMain()
     ThinBorder(logoBox, C.accent[1], C.accent[2], C.accent[3], 0.75)
   end
   AddText(main, C.gold .. "CH 收支账本", 50, 15, 130, 24, FS_TITLE)
-  main.todayBar = AddText(main, "", 186, 17, 290, 20, FS_SMALL, "LEFT")
+  main.todayBar = AddText(main, "", 186, 17, 210, 20, FS_SMALL, "LEFT")
 
-  -- 顶部全局控制区：角色视角 / 团本CD / 战报 / 设置 / 关闭
-  B.charScope = Button(main, "当前角色", 86, 26, function()
+  -- 顶部全局控制区：角色视角 / 团本CD / 战报 / 设置 / 关闭（统一高清图标 + 激活态高光）
+  B.charScope = Button(main, UI.IconTag("Interface\\Icons\\INV_Helmet_03", 13) .. L("当前角色"), 98, 26, function()
     allChars = not allChars
     page = 1
     UI.RefreshMain()
   end)
-  B.charScope:SetPoint("TOPRIGHT", main, "TOPRIGHT", -274, -14)
-  AttachTip(B.charScope, { C.gold .. "切换统计视角|r", "在「当前角色」与「全部角色」之间切换" })
+  B.charScope:SetPoint("TOPRIGHT", main, "TOPRIGHT", -310, -14)
+  AttachTip(B.charScope, { C.gold .. "切换统计视角|r", "当前角色 ↔ 全部角色汇总" })
 
-  B.raidCD = Button(main, "团本CD", 74, 26, function()
+  B.raidCD = Button(main, UI.IconTag("Interface\\Icons\\INV_Helmet_06", 13) .. L("团本CD"), 84, 26, function()
     UI.ShowRaidCDs()
   end)
-  B.raidCD:SetPoint("TOPRIGHT", main, "TOPRIGHT", -194, -14)
-  AttachTip(B.raidCD, { C.gold .. "满级角色团本 CD|r", "查看全账号所有满级角色的团本锁定与重置时间" })
+  B.raidCD:SetPoint("TOPRIGHT", main, "TOPRIGHT", -220, -14)
+  AttachTip(B.raidCD, { C.gold .. "满级团本 CD|r", "查看全账号满级角色团本锁定与重置倒计时" })
 
-  B.export = Button(main, "战报", 64, 26, function()
+  B.export = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_Note_02", 13) .. L("战报"), 70, 26, function()
     UI.ShowExport()
   end)
-  B.export:SetPoint("TOPRIGHT", main, "TOPRIGHT", -124, -14)
-  AttachTip(B.export, { C.gold .. "导出收支战报|r", "一键复制今日 / 本周 / 本月纯文本战报" })
+  B.export:SetPoint("TOPRIGHT", main, "TOPRIGHT", -144, -14)
+  AttachTip(B.export, { C.gold .. "导出收支战报|r", "一键复制今日 / 本周 / 本月战报" })
 
-  local btnSet = Button(main, "|TInterface\\Buttons\\UI-OptionsButton:13:13:0:0|t " .. L("设置"), 64, 26, function()
+  local btnSet = Button(main, "|TInterface\\Buttons\\UI-OptionsButton:13:13:0:0|t " .. L("设置"), 70, 26, function()
     UI.ShowSettings()
   end)
-  btnSet:SetPoint("TOPRIGHT", main, "TOPRIGHT", -54, -14)
-  AttachTip(btnSet, { C.gold .. "插件设置|r", "调整爆本规则、高价值阈值、提醒与面板外观" })
+  btnSet:SetPoint("TOPRIGHT", main, "TOPRIGHT", -68, -14)
+  AttachTip(btnSet, { C.gold .. "插件设置|r", "爆本规则、高价值阈值、提醒与悬浮面板外观" })
   local close = Button(main, "X", 32, 26, function()
     main:Hide()
   end)
   close:SetPoint("TOPRIGHT", main, "TOPRIGHT", -16, -14)
+
+  -- 卡片通用悬停流光辅助
+  local function BindCardHover(card, baseR, baseG, baseB, baseA)
+    card:HookScript("OnEnter", function()
+      if card.bg then card.bg:SetColorTexture(0.13, 0.16, 0.23, 0.98) end
+      if card.edges then SetBorderColor(card.edges, 0.95, 0.80, 0.28, 0.92) end
+    end)
+    card:HookScript("OnLeave", function()
+      if card.bg then card.bg:SetColorTexture(C.box[1], C.box[2], C.box[3], C.box[4]) end
+      if card.edges then SetBorderColor(card.edges, baseR, baseG, baseB, baseA) end
+    end)
+  end
 
   -- 顶部三张可视化 KPI 卡片（总资产 + 今日收支 + 当前/最近副本）
   -- 卡片 1：总资产（x=20..304, w=284, h=100）
@@ -5980,19 +6423,26 @@ local function BuildMain()
   main.totalAssetBtn:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -Y.TOP)
   main.totalAssetBtn.bg = Shade(main.totalAssetBtn, C.box[1], C.box[2], C.box[3], C.box[4])
   main.totalAssetBtn.edges = ThinBorder(main.totalAssetBtn, C.accent[1], C.accent[2], C.accent[3], 0.45)
-  AddText(main.totalAssetBtn, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. C.header .. "全号总资产|r", 12, 9, 150, 18, FS_SMALL)
-  main.kpiAssetTrend = AddText(main.totalAssetBtn, "", 164, 9, 108, 18, FS_SMALL, "RIGHT")
+  do
+    local tb = main.totalAssetBtn:CreateTexture(nil, "OVERLAY")
+    tb:SetPoint("TOPLEFT", main.totalAssetBtn, "TOPLEFT", 1, -1)
+    tb:SetPoint("TOPRIGHT", main.totalAssetBtn, "TOPRIGHT", -1, -1)
+    tb:SetHeight(2)
+    tb:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.85)
+  end
+  AddText(main.totalAssetBtn, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. C.header .. "全号总资产|r", 12, 9, 144, 18, FS_SMALL)
+  main.kpiAssetTrend = AddText(main.totalAssetBtn, "", 158, 9, 114, 18, FS_SMALL, "RIGHT")
   main.totalAssetVal = AddText(main.totalAssetBtn, "", 12, 31, 260, 28, FS_BIG, "LEFT")
   main.assetBarTrack = CreateFrame("Frame", nil, main.totalAssetBtn)
-  main.assetBarTrack:SetPoint("TOPLEFT", main.totalAssetBtn, "TOPLEFT", 12, -65)
-  main.assetBarTrack:SetSize(258, 7)
-  Shade(main.assetBarTrack, 0.14, 0.16, 0.22, 0.95)
+  main.assetBarTrack:SetPoint("TOPLEFT", main.totalAssetBtn, "TOPLEFT", 12, -64)
+  main.assetBarTrack:SetSize(258, 8)
+  Shade(main.assetBarTrack, 0.13, 0.15, 0.21, 0.96)
   main.assetBarSegs = {}
   do
-    local segCols = { { 0.95, 0.78, 0.25 }, { 0.30, 0.72, 0.96 }, { 0.22, 0.82, 0.45 }, { 0.72, 0.45, 0.96 } }
+    local segCols = { { 0.95, 0.78, 0.25 }, { 0.30, 0.74, 0.96 }, { 0.24, 0.84, 0.46 }, { 0.74, 0.48, 0.96 } }
     for sIdx = 1, 4 do
       local seg = main.assetBarTrack:CreateTexture(nil, "ARTWORK")
-      seg:SetHeight(7)
+      seg:SetHeight(8)
       seg:SetWidth(1)
       seg:SetColorTexture(segCols[sIdx][1], segCols[sIdx][2], segCols[sIdx][3], 0.95)
       seg:Hide()
@@ -6009,11 +6459,10 @@ local function BuildMain()
     if not DS.BankSummary then return { C.gold .. "全账号总资产|r" } end
     local bs = DS.BankSummary(true)
     local lines = {
-      C.gold .. "全账号所有物品与金币总价值|r",
-      string.format("各角色现金：%s%s|r", C.gold, DS.Money(bs.cashGold or 0)),
-      string.format("银行物品：%s%s|r   背包物品：%s%s|r", C.gold, DS.Money(bs.bankAllTotal or 0), C.gold, DS.Money(bs.bagAllTotal or 0)),
-      string.format("邮箱物品及金币：%s%s|r", C.gold, DS.Money(bs.mailAllTotal or 0)),
-      string.format("材料合计：%s%s|r", C.green, DS.Money(bs.totalMatValue or 0)),
+      C.gold .. "全账号资产构成|r",
+      string.format("%s■|r 现金 %s%s|r   %s■|r 银行 %s%s|r", C.gold, C.gold, DS.Money(bs.cashGold or 0), C.blue, C.gold, DS.Money(bs.bankAllTotal or 0)),
+      string.format("%s■|r 背包 %s%s|r   %s■|r 邮箱 %s%s|r", C.green, C.gold, DS.Money(bs.bagAllTotal or 0), C.purple, C.gold, DS.Money(bs.mailAllTotal or 0)),
+      string.format("其中材料总值：%s%s|r", C.green, DS.Money(bs.totalMatValue or 0)),
     }
     if DS.AssetTrend then
       local t7 = DS.AssetTrend(7)
@@ -6021,51 +6470,58 @@ local function BuildMain()
       if t7 and t7.hasHistory then
         local c7 = (t7.delta >= 0) and C.green or C.red
         local p7 = t7.deltaPct and string.format(" (%+.1f%%)", t7.deltaPct) or ""
-        lines[#lines + 1] = string.format("近7天净值：%s%s%s|r", c7, DS.Money(t7.delta, true), p7)
+        lines[#lines + 1] = string.format("近7天：%s%s%s|r", c7, DS.Money(t7.delta, true), p7)
       end
       if t30 and t30.hasHistory then
         local c30 = (t30.delta >= 0) and C.green or C.red
         local p30 = t30.deltaPct and string.format(" (%+.1f%%)", t30.deltaPct) or ""
-        lines[#lines + 1] = string.format("近30天净值：%s%s%s|r", c30, DS.Money(t30.delta, true), p30)
+        lines[#lines + 1] = string.format("近30天：%s%s%s|r", c30, DS.Money(t30.delta, true), p30)
       end
     end
     AppendTop5AssetsLines(lines, bs)
-    lines[#lines + 1] = C.dim .. "点击查看详细物品清单与物价波动|r"
+    lines[#lines + 1] = C.dim .. "点击打开资产监控与物价波动清单|r"
     return lines
   end)
+  BindCardHover(main.totalAssetBtn, C.accent[1], C.accent[2], C.accent[3], 0.45)
 
   -- 卡片 2：今日收支双向对比条（x=314..598, w=284, h=100）
   do
     local tc = CreateFrame("Button", nil, main)
     tc:SetSize(284, Y.H_TOP)
     tc:SetPoint("TOPLEFT", main, "TOPLEFT", 314, -Y.TOP)
-    Shade(tc, C.box[1], C.box[2], C.box[3], C.box[4])
-    ThinBorder(tc, C.border[1], C.border[2], C.border[3], 0.45)
+    tc.bg = Shade(tc, C.box[1], C.box[2], C.box[3], C.box[4])
+    tc.edges = ThinBorder(tc, C.border[1], C.border[2], C.border[3], 0.45)
+    main.todayTopBar = tc:CreateTexture(nil, "OVERLAY")
+    main.todayTopBar:SetPoint("TOPLEFT", tc, "TOPLEFT", 1, -1)
+    main.todayTopBar:SetPoint("TOPRIGHT", tc, "TOPRIGHT", -1, -1)
+    main.todayTopBar:SetHeight(2)
+    main.todayTopBar:SetColorTexture(0.24, 0.84, 0.44, 0.85)
     main.todayCardTitle = AddText(tc, C.header .. "今日收支|r", 12, 9, 118, 18, FS_SMALL)
     main.todayCardNet = AddText(tc, "", 138, 9, 134, 18, FS_SMALL, "RIGHT")
-    AddText(tc, C.green .. "收入|r", 12, 31, 46, 16, FS_SMALL)
-    main.todayInVal = AddText(tc, "", 60, 31, 212, 16, FS_SMALL, "RIGHT")
+    AddText(tc, C.green .. "▲ 收入|r", 12, 31, 52, 16, FS_SMALL)
+    main.todayInVal = AddText(tc, "", 66, 31, 206, 16, FS_SMALL, "RIGHT")
     local inTrk = CreateFrame("Frame", nil, tc)
     inTrk:SetPoint("TOPLEFT", tc, "TOPLEFT", 12, -48)
     inTrk:SetSize(258, 6)
-    Shade(inTrk, 0.14, 0.16, 0.22, 0.95)
+    Shade(inTrk, 0.13, 0.15, 0.21, 0.96)
     main.todayInBar = inTrk:CreateTexture(nil, "ARTWORK")
     main.todayInBar:SetPoint("LEFT", inTrk, "LEFT", 0, 0)
     main.todayInBar:SetSize(4, 6)
-    main.todayInBar:SetColorTexture(0.22, 0.82, 0.42, 0.95)
-    AddText(tc, C.red .. "花费|r", 12, 58, 46, 16, FS_SMALL)
-    main.todayOutVal = AddText(tc, "", 60, 58, 212, 16, FS_SMALL, "RIGHT")
+    main.todayInBar:SetColorTexture(0.24, 0.84, 0.44, 0.95)
+    AddText(tc, C.red .. "▼ 花费|r", 12, 58, 52, 16, FS_SMALL)
+    main.todayOutVal = AddText(tc, "", 66, 58, 206, 16, FS_SMALL, "RIGHT")
     local outTrk = CreateFrame("Frame", nil, tc)
     outTrk:SetPoint("TOPLEFT", tc, "TOPLEFT", 12, -75)
     outTrk:SetSize(258, 6)
-    Shade(outTrk, 0.14, 0.16, 0.22, 0.95)
+    Shade(outTrk, 0.13, 0.15, 0.21, 0.96)
     main.todayOutBar = outTrk:CreateTexture(nil, "ARTWORK")
     main.todayOutBar:SetPoint("LEFT", outTrk, "LEFT", 0, 0)
     main.todayOutBar:SetSize(4, 6)
-    main.todayOutBar:SetColorTexture(0.92, 0.30, 0.34, 0.95)
+    main.todayOutBar:SetColorTexture(0.92, 0.32, 0.36, 0.95)
     main.todayExpVal = AddText(tc, "", 12, 83, 260, 15, FS_SMALL, "RIGHT")
     tc:SetScript("OnClick", DS.Try("今日收支明细", function() UI.ShowDayDetail(nil, "all") end))
     AttachTip(tc, TodayBarHoverLines)
+    BindCardHover(tc, C.border[1], C.border[2], C.border[3], 0.45)
   end
 
   -- 卡片 3：当前/上一次刷本状态卡片（x=608..890, w=282, h=100，点击弹出本次副本收支明细）
@@ -6073,8 +6529,13 @@ local function BuildMain()
   main.topCard = top
   top:SetSize(282, Y.H_TOP)
   top:SetPoint("TOPLEFT", main, "TOPLEFT", 608, -Y.TOP)
-  Shade(top, C.box[1], C.box[2], C.box[3], C.box[4])
-  ThinBorder(top, C.border[1], C.border[2], C.border[3], 0.45)
+  top.bg = Shade(top, C.box[1], C.box[2], C.box[3], C.box[4])
+  top.edges = ThinBorder(top, C.border[1], C.border[2], C.border[3], 0.45)
+  main.topTopBar = top:CreateTexture(nil, "OVERLAY")
+  main.topTopBar:SetPoint("TOPLEFT", top, "TOPLEFT", 1, -1)
+  main.topTopBar:SetPoint("TOPRIGHT", top, "TOPRIGHT", -1, -1)
+  main.topTopBar:SetHeight(2)
+  main.topTopBar:SetColorTexture(0.42, 0.72, 0.98, 0.75)
   top:SetScript("OnClick", DS.Try("本次副本收支", function()
     if DS.data and (DS.data.current or DS.last or (DS.data.runs and #DS.data.runs > 0)) then
       UI.ShowRunDetail()
@@ -6090,20 +6551,21 @@ local function BuildMain()
   top:SetScript("OnLeave", DS.Try("副本卡片提示", function()
     HideTip()
   end))
+  BindCardHover(top, C.border[1], C.border[2], C.border[3], 0.45)
   main.topAccent = top:CreateTexture(nil, "OVERLAY")
   main.topAccent:SetPoint("TOPLEFT", top, "TOPLEFT", 0, 0)
   main.topAccent:SetPoint("BOTTOMLEFT", top, "BOTTOMLEFT", 0, 0)
   main.topAccent:SetWidth(3)
   main.topAccent:SetColorTexture(0.45, 0.72, 0.98, 0.85)
-  main.topName = AddText(top, "", 12, 9, 186, 18, FS_BODY)
-  main.topState = AddText(top, "", 198, 9, 74, 18, FS_SMALL, "RIGHT")
+  main.topName = AddText(top, "", 12, 9, 178, 18, FS_BODY)
+  main.topState = AddText(top, "", 192, 9, 80, 18, FS_SMALL, "RIGHT")
   main.topTime = AddText(top, "", 12, 34, 112, 34, 28)
   main.topCoin = AddText(top, "", 128, 38, 144, 26, FS_TITLE, "RIGHT")
   main.topInfo = AddText(top, "", 12, 76, 260, 18, FS_SMALL, "RIGHT")
 
   -- 爆本计时（左半区 x=20..662，右上角直接归位爆本规则切换按钮）
   AddText(main, UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 14) .. C.gold .. "爆本计时", 20, Y.LOCK_TITLE, 96, 22, FS_SECTION)
-  B.rule = Button(main, "", 124, 22, function()
+  B.rule = Button(main, "", 130, 22, function()
     local curLimit, curWin, curReset, curLeave = DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset == true, DS.db.settings.lockByLeave == true
     local nextPreset = RULE_PRESETS[1]
     for i, p in ipairs(RULE_PRESETS) do
@@ -6116,27 +6578,41 @@ local function BuildMain()
     local suffix = nextPreset[5] and "lg" or (nextPreset[4] and "rg" or (nextPreset[3] and "r" or ""))
     DS.Slash(string.format("rule %d%s %d", nextPreset[1], suffix, nextPreset[2]))
   end)
-  B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 538, -(Y.LOCK_TITLE - 2))
+  B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 532, -(Y.LOCK_TITLE - 2))
   AttachTip(B.rule, {
     C.gold .. "爆本规则预设|r",
     "默认「无限服」：全账号五人本共享 2次/60分（进本起算）",
     "玩怀旧服(5次/时)或正式服(10次/时)可点此切换或进「设置」修改",
   })
 
-  -- 全本共享名额条：每个名额一格（绿=空闲，金=本内进行中，红=冷却中）
+  -- 全本共享名额条：每个名额为带边框底槽 + 实时冷却进度填充的可视化胶囊
   do
     local sb = CreateFrame("Frame", nil, main)
-    sb:SetSize(412, 20)
+    sb:SetSize(408, 20)
     sb:SetPoint("TOPLEFT", main, "TOPLEFT", 118, -(Y.LOCK_TITLE + 1))
     sb:EnableMouse(true)
+    sb.tracks = {}
+    sb.trackBgs = {}
     sb.pips = {}
+    sb.caps = {}
     for i = 1, 5 do
-      local p = sb:CreateTexture(nil, "ARTWORK")
-      p:SetSize(26, 10)
-      p:SetPoint("LEFT", sb, "LEFT", (i - 1) * 30, 0)
+      local trk = CreateFrame("Frame", nil, sb)
+      trk:SetSize(26, 12)
+      trk:SetPoint("LEFT", sb, "LEFT", (i - 1) * 30, 0)
+      local trkBg = Shade(trk, 0.14, 0.17, 0.24, 0.85)
+      trk:Hide()
+      sb.tracks[i] = trk
+      sb.trackBgs[i] = trkBg
+      local p = trk:CreateTexture(nil, "ARTWORK")
+      p:SetSize(24, 8)
+      p:SetPoint("LEFT", trk, "LEFT", 1, 0)
       p:SetColorTexture(0.3, 0.3, 0.3, 0.6)
       p:Hide()
       sb.pips[i] = p
+      local cap = trk:CreateTexture(nil, "OVERLAY")
+      cap:SetSize(2, 8)
+      cap:Hide()
+      sb.caps[i] = cap
     end
     sb.text = Text(sb, FS_SMALL)
     sb.text:SetPoint("LEFT", sb, "LEFT", 64, 0)
@@ -6211,16 +6687,16 @@ local function BuildMain()
   end
   main.blocked = AddText(main, "", 28, Y.BLOCKED, 498, 20, FS_SMALL)
 
-  -- 右侧净值趋势卡片（x=672..890, y=166..344，完全利用爆本计时右侧空白区）
+  -- 右侧净值趋势卡片（x=672..890, y=166..344，带网格参考线、柱顶高光与今日标记）
   do
     local tb = CreateFrame("Frame", nil, main)
     tb:SetSize(218, 178)
     tb:SetPoint("TOPLEFT", main, "TOPLEFT", 672, -Y.LOCK_TITLE)
-    tb.bg = ShadeInset(tb, 1, 0.08, 0.10, 0.14, 0.65)
+    tb.bg = ShadeInset(tb, 1, 0.08, 0.10, 0.15, 0.78)
     tb.edges = ThinBorder(tb, C.border[1], C.border[2], C.border[3], 0.45)
     tb.days = 7
-    tb.title = AddText(tb, C.gold .. "净值趋势|r", 10, 8, 120, 20, FS_SECTION)
-    tb.toggleBtn = Button(tb, "近7天", 68, 22, function()
+    tb.title = AddText(tb, UI.IconTag("Interface\\Icons\\INV_Misc_Coin_17", 13) .. C.gold .. "净值趋势|r", 10, 8, 124, 20, FS_SECTION)
+    tb.toggleBtn = Button(tb, "近7天", 64, 22, function()
       tb.days = (tb.days == 7) and 30 or 7
       tb.toggleBtn:SetText(tb.days == 7 and "近7天" or "近30天")
       if tb.Refresh then tb.Refresh() end
@@ -6229,8 +6705,21 @@ local function BuildMain()
     tb.toggleBtn:SetPoint("TOPRIGHT", tb, "TOPRIGHT", -8, -7)
     Rule(tb, 10, 32, 198, C.border[1], C.border[2], C.border[3], 0.30)
 
-    tb.bars = {}
     local chartW, chartH = 198, 102
+    -- 三条柔和横向网格参考线，增强图表空间坐标感
+    for g = 1, 3 do
+      local gy = 38 + math.floor(chartH * (g / 4))
+      local gl = tb:CreateTexture(nil, "BACKGROUND")
+      gl:SetPoint("TOPLEFT", tb, "TOPLEFT", 10, -gy)
+      gl:SetSize(chartW, 1)
+      gl:SetColorTexture(0.35, 0.42, 0.56, 0.16)
+    end
+    local baseLine = tb:CreateTexture(nil, "BORDER")
+    baseLine:SetPoint("TOPLEFT", tb, "TOPLEFT", 10, -(38 + chartH))
+    baseLine:SetSize(chartW, 1)
+    baseLine:SetColorTexture(0.42, 0.50, 0.66, 0.35)
+
+    tb.bars = {}
     for i = 1, 30 do
       local bar = CreateFrame("Button", nil, tb)
       bar:SetSize(6, chartH)
@@ -6240,23 +6729,26 @@ local function BuildMain()
       bar.fill:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 0)
       bar.fill:SetHeight(4)
       bar.fill:SetColorTexture(0.35, 0.72, 0.96, 0.85)
+      bar.cap = bar:CreateTexture(nil, "OVERLAY")
+      bar.cap:SetPoint("BOTTOMLEFT", bar.fill, "TOPLEFT", 0, -2)
+      bar.cap:SetPoint("BOTTOMRIGHT", bar.fill, "TOPRIGHT", 0, -2)
+      bar.cap:SetHeight(2)
+      bar.cap:Hide()
       AttachTip(bar, function()
         local p = bar.point
         if not p then return { C.dim .. "暂无数据|r" } end
         if not p.hasData then
-          return {
-            C.gold .. p.day .. "|r",
-            C.dim .. "当日未登录|r",
-          }
+          return { C.gold .. p.day .. "|r", C.dim .. "未登录|r" }
         end
         local lines = {
-          C.gold .. p.day .. "|r",
+          C.gold .. p.day .. (bar.isLatest and "（今日实时）" or "") .. "|r",
           string.format("总资产：%s%s|r", C.gold, DS.Money(p.total or 0)),
-          string.format("现金：%s%s|r  物品：%s%s|r", C.green, DS.Money(p.cash or 0), C.blue, DS.Money(p.items or 0)),
+          string.format("%s■|r 现金 %s%s|r   %s■|r 物品 %s%s|r", C.gold, C.green, DS.Money(p.cash or 0), C.blue, C.blue, DS.Money(p.items or 0)),
         }
         if p.deltaPrev ~= nil then
-          local c = p.deltaPrev >= 0 and C.green or C.red
-          lines[#lines + 1] = string.format("较上次：%s%s|r", c, DS.Money(p.deltaPrev, true))
+          local up = p.deltaPrev >= 0
+          local c = up and C.green or C.red
+          lines[#lines + 1] = string.format("较前日：%s%s %s|r", c, up and "▲" or "▼", DS.Money(p.deltaPrev, true))
         end
         return lines
       end)
@@ -6278,6 +6770,7 @@ local function BuildMain()
         local p = pts[i]
         if p and i <= n then
           bar.point = p
+          bar.isLatest = (i == n)
           local xOff = 10 + math.floor((i - 1) * step + (step - barW) * 0.5)
           bar:ClearAllPoints()
           bar:SetPoint("TOPLEFT", tb, "TOPLEFT", xOff, -38)
@@ -6287,28 +6780,39 @@ local function BuildMain()
             local h = math.max(8, math.floor(12 + ratio * (chartH - 14)))
             bar.fill:SetHeight(h)
             if p.deltaPrev and p.deltaPrev < 0 then
-              bar.fill:SetColorTexture(0.92, 0.36, 0.36, 0.90)
+              bar.fill:SetColorTexture(0.88, 0.32, 0.34, 0.85)
+              bar.cap:SetColorTexture(1.00, 0.60, 0.60, 0.98)
             elseif p.deltaPrev and p.deltaPrev > 0 then
-              bar.fill:SetColorTexture(0.32, 0.85, 0.45, 0.90)
+              bar.fill:SetColorTexture(0.24, 0.80, 0.44, 0.86)
+              bar.cap:SetColorTexture(0.55, 1.00, 0.70, 0.98)
             else
-              bar.fill:SetColorTexture(0.38, 0.72, 0.96, 0.85)
+              bar.fill:SetColorTexture(0.32, 0.68, 0.94, 0.84)
+              bar.cap:SetColorTexture(0.65, 0.88, 1.00, 0.98)
             end
+            if bar.isLatest then
+              bar.cap:SetColorTexture(1.00, 0.84, 0.28, 1.00)
+            end
+            bar.cap:Show()
           else
             bar.fill:SetHeight(3)
-            bar.fill:SetColorTexture(0.35, 0.38, 0.44, 0.35)
+            bar.fill:SetColorTexture(0.32, 0.36, 0.44, 0.30)
+            bar.cap:Hide()
           end
           bar:Show()
         else
           bar.point = nil
+          bar.isLatest = nil
+          bar.cap:Hide()
           bar:Hide()
         end
       end
       if tr.hasHistory then
-        local c = tr.delta >= 0 and C.green or C.red
+        local up = tr.delta >= 0
+        local c = up and C.green or C.red
         local pct = tr.deltaPct and string.format(" (%+.1f%%)", tr.deltaPct) or ""
-        SetText(tb.deltaText, string.format("近%d天 %s%s%s|r", tb.days, c, DS.Money(tr.delta, true), pct))
+        SetText(tb.deltaText, string.format("%s%s %s%s|r", c, up and "▲" or "▼", DS.Money(tr.delta, true), pct))
       else
-        SetText(tb.deltaText, C.grey .. string.format("近%d天 累计2天起显示对比|r", tb.days))
+        SetText(tb.deltaText, C.dim .. "累计 2 天起显示涨跌|r")
       end
     end
     main.trendBox = tb
@@ -6388,7 +6892,32 @@ local function BuildMain()
       RefreshList()
     end
   end)
-  main.count = AddText(main, "", 390, Y.COUNT, MAIN_W - 410, 20, FS_SMALL, "RIGHT")
+  -- 工具栏中央：自适应当前页签的可视化分类占比迷你示意图条（x=386..610）
+  do
+    local bb = CreateFrame("Frame", nil, main)
+    bb:SetSize(224, 20)
+    bb:SetPoint("TOPLEFT", main, "TOPLEFT", 386, -Y.COUNT)
+    bb:EnableMouse(true)
+    local trk = CreateFrame("Frame", nil, bb)
+    trk:SetPoint("LEFT", bb, "LEFT", 0, 0)
+    trk:SetSize(104, 8)
+    Shade(trk, 0.13, 0.15, 0.21, 0.95)
+    bb.track = trk
+    bb.segs = {}
+    for sIdx = 1, 6 do
+      local seg = trk:CreateTexture(nil, "ARTWORK")
+      seg:SetHeight(8)
+      seg:SetWidth(1)
+      seg:Hide()
+      bb.segs[sIdx] = seg
+    end
+    bb.label = AddText(bb, "", 110, 1, 114, 18, FS_SMALL, "LEFT")
+    bb:SetScript("OnEnter", DS.Try("构成提示", ShowTip))
+    bb:SetScript("OnLeave", DS.Try("构成提示", HideTip))
+    bb:Hide()
+    main.breakdownBox = bb
+  end
+  main.count = AddText(main, "", 618, Y.COUNT, MAIN_W - 638, 20, FS_SMALL, "RIGHT")
 
   -- 列表的表头和行（表头支持左键点击排序）。主窗口支持鼠标滚轮上下翻页
   BindWheelPaging(main, function(step)
@@ -6432,7 +6961,22 @@ local function BuildMain()
       if not self.record or not self.recordKind then
         return
       end
-      if button == "LeftButton" and self.recordKind == "periodDay" then
+      if button == "LeftButton" and self.recordKind == "run" then
+        UI.ShowRunDetail(self.record, false)
+        return
+      elseif button == "LeftButton" and self.recordKind == "summary" then
+        tab = "history"
+        UI.historyFilter = "all"
+        ApplyTab()
+        if main.searchBox and main.searchBox.SetQuery then
+          main.searchBox:SetQuery(self.record.name or "")
+        else
+          UI.mainQuery = self.record.name or ""
+        end
+        page = 1
+        UI.RefreshMain()
+        return
+      elseif button == "LeftButton" and self.recordKind == "periodDay" then
         UI.ShowDayDetail(self.record.key, "all")
         return
       elseif button == "LeftButton" and self.recordKind == "raidLoot" then
@@ -6547,12 +7091,25 @@ local function BuildMain()
     end))
     rows[i] = row
   end
+  main.emptyState = AddText(main, "", 20, Y.LIST + 130, MAIN_W - 40, 26, FS_BODY, "CENTER")
+  main.emptyState:Hide()
 
   -- 列表与底部操作栏之间的细分割线
   Rule(main, 20, Y.BOTTOM - 9, MAIN_W - 40, C.border[1], C.border[2], C.border[3], 0.35)
 
-  -- 筛选按钮归位至搜索框右侧（列表正上方），符合先筛选再看表的操作直觉
-  B.filter = Button(main, "筛选：全部", 116, 22, function()
+  -- 筛选按钮归位至搜索框右侧（列表正上方）：左键循环切换，右键一键回到「全部」
+  B.filter = Button(main, "筛选：全部", 116, 22, function(_, button)
+    if button == "RightButton" then
+      if tab == "history" then UI.historyFilter = "all"
+      elseif tab == "incomes" then incomeFilter = "all"
+      elseif tab == "raid" then UI.bossKillFilter = "all"
+      elseif tab == "auction" then
+        if DS.db and DS.db.settings then DS.db.settings.auctionSort = "amount" end
+      else expenseFilter = "all" end
+      page = 1
+      UI.RefreshMain()
+      return
+    end
     if tab == "history" then
       local nextIdx = 1
       for i, k in ipairs(UI.HISTORY_FILTERS) do
@@ -6597,11 +7154,14 @@ local function BuildMain()
     page = 1
     UI.RefreshMain()
   end)
+  if B.filter.RegisterForClicks then
+    B.filter:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  end
   B.filter:SetPoint("TOPLEFT", main, "TOPLEFT", 238, -(Y.COUNT - 1))
-  AttachTip(B.filter, { C.gold .. "快速筛选 / 排序|r", "点击循环切换当前栏目的类别、时段或排序方式" })
+  AttachTip(B.filter, { C.gold .. "快速筛选 / 排序|r", "左键：循环切换类别或时段", "右键：一键重置回「全部」" })
   B.filter:Hide()
 
-  -- 底部栏：左侧翻页 + 操作轻提示，右侧扁平直达四大分析工具（资产 / 配方 / 效率 / 首领纪录）
+  -- 底部栏：左侧翻页 + 精简手势指引，右侧带图标直达四大分析工具（资产 / 配方 / 效率 / 首领纪录）
   B.prev = Button(main, "上一页", 72, 28, function()
     page = page - 1
     UI.RefreshMain()
@@ -6613,31 +7173,31 @@ local function BuildMain()
     UI.RefreshMain()
   end)
   B.next:SetPoint("TOPLEFT", main, "TOPLEFT", 154, -Y.BOTTOM)
-  AddText(main, C.dim .. "滚轮翻页 · 左键物品看属性|r", 238, Y.BOTTOM + 5, 240, 20, FS_SMALL)
+  AddText(main, C.dim .. "滚轮翻页 · 左键看详情 · Shift+右键删|r", 234, Y.BOTTOM + 5, 252, 20, FS_SMALL)
 
-  B.bank = Button(main, "资产监控", 92, 28, function()
+  B.bank = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. L("资产监控"), 96, 28, function()
     UI.ShowBank()
   end)
-  B.bank:SetPoint("TOPLEFT", main, "TOPLEFT", 498, -Y.BOTTOM)
+  B.bank:SetPoint("TOPLEFT", main, "TOPLEFT", 494, -Y.BOTTOM)
   AttachTip(B.bank, BankHoverLines)
 
-  B.craftProfit = Button(main, "配方利润", 92, 28, function()
+  B.craftProfit = Button(main, UI.IconTag("Interface\\Icons\\Trade_Alchemy", 13) .. L("配方利润"), 96, 28, function()
     UI.ShowCraftProfit()
   end)
-  B.craftProfit:SetPoint("TOPLEFT", main, "TOPLEFT", 598, -Y.BOTTOM)
-  AttachTip(B.craftProfit, { C.gold .. "配方制造利润榜|r", "对比材料成本与 AH 最新一口价，计算扣 5% 净利" })
+  B.craftProfit:SetPoint("TOPLEFT", main, "TOPLEFT", 594, -Y.BOTTOM)
+  AttachTip(B.craftProfit, { C.gold .. "配方制造利润榜|r", "材料成本 vs 拍卖行一口价（扣 5% 手续费净利）" })
 
-  B.gphRank = Button(main, "效率排行", 92, 28, function()
+  B.gphRank = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 13) .. L("效率排行"), 96, 28, function()
     UI.ShowGphRanking()
   end)
-  B.gphRank:SetPoint("TOPLEFT", main, "TOPLEFT", 698, -Y.BOTTOM)
-  AttachTip(B.gphRank, { C.gold .. "刷金效率排行|r", "合并对比各副本与野外 Farm 每小时收益" })
+  B.gphRank:SetPoint("TOPLEFT", main, "TOPLEFT", 694, -Y.BOTTOM)
+  AttachTip(B.gphRank, { C.gold .. "刷金效率排行|r", "横向对比各副本与野外 Farm 每小时收益" })
 
-  B.bossRank = Button(main, "首领纪录", 92, 28, function()
+  B.bossRank = Button(main, "|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:13:13:0:0|t " .. L("首领纪录"), 96, 28, function()
     UI.ShowBossRecords()
   end)
-  B.bossRank:SetPoint("TOPLEFT", main, "TOPLEFT", 798, -Y.BOTTOM)
-  AttachTip(B.bossRank, { C.gold .. "首领最快纪录榜|r", "查看所有首领的最快击杀用时与累计击杀次数" })
+  B.bossRank:SetPoint("TOPLEFT", main, "TOPLEFT", 794, -Y.BOTTOM)
+  AttachTip(B.bossRank, { C.gold .. "首领最快纪录榜|r", "查看全首领最快击杀纪录与累计击杀数" })
 
   ApplyTab()
 end

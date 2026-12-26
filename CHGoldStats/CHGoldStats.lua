@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.22"
+  return "2.5.0"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -8697,6 +8697,26 @@ function DS.PriceSourceStatus()
     return string.format("估价来源：CH账本内置扫描（已缓存 %d 种背包/银行物品，更新于 %s，扣 5%% 手续费）", cnt, timeStr)
   end
   return "未检测到 Auctionator / TSM 等拍卖行插件，当前仅按 NPC 商人保底价估算（可在拍卖行点「统计总价值」）"
+end
+
+-- 精简版估价来源短标签（用于悬停提示紧凑展示，避免长句刷屏）
+function DS.PriceSourceBadge()
+  if DS.db and DS.db.settings and DS.db.settings.lootByAuction == false then
+    return "商人保底价"
+  end
+  local gph = rawget(_G, "GoldPerHour")
+  if type(gph) == "table" and type(gph.GetNetPrice) == "function" then
+    return "AH扫描价"
+  end
+  local auc = rawget(_G, "Auctionator")
+  local tsm = rawget(_G, "TSM_API")
+  if (type(auc) == "table" and type(auc.API) == "table") or (type(tsm) == "table" and type(tsm.GetCustomPriceValue) == "function") then
+    return "AH扫描价"
+  end
+  if DS.HasBuiltinAHPrices() then
+    return "内置扫价"
+  end
+  return "商人保底价"
 end
 
 -- 这一趟（或者记进历史的某一次）拾到的东西里最值钱的几样各值多少、按什么价算的。
