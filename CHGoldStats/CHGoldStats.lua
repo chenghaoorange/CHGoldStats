@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.13"
+  return "2.4.14"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -383,22 +383,25 @@ local function KnownLedgerMoney()
   return latestVal
 end
 
--- 安全更新 DS.lastMoney：绝不让读条/切图/进本瞬间的过渡态 0 覆盖已知正余额
+-- 安全更新 DS.lastMoney：切图/进本/冷登录瞬间 GetMoney() 临时返回 0 或不可用时，
+-- 沿用已有正余额或历史台账余额并标记等待恢复（zoneMoneyPending），避免下一笔拾取把整包本金算进去
+local zoneMoneyPending = false
 local function SyncLastMoney(allowZero)
   local m = GetMoneySafe()
-  if m == nil then
-    return DS.lastMoney
-  end
-  if m == 0 and not allowZero then
-    if DS.lastMoney and DS.lastMoney > 0 then
+  if m == nil or m == 0 then
+    if not allowZero then
+      local ref = (DS.lastMoney and DS.lastMoney > 0) and DS.lastMoney or KnownLedgerMoney()
+      if ref and ref > 0 then
+        DS.lastMoney = ref
+        zoneMoneyPending = true
+        return ref
+      end
+    end
+    if m == nil then
       return DS.lastMoney
     end
-    local known = KnownLedgerMoney()
-    if known and known > 0 then
-      DS.lastMoney = known
-      return known
-    end
   end
+  zoneMoneyPending = false
   DS.lastMoney = m
   return m
 end
@@ -1533,7 +1536,7 @@ local function IsSameActiveCD(info, now, isLogin)
 end
 
 -- 将已保存的历史记录（同 CD）重新还原为进行中的 run，避免同一 CD 被拆成多条记录
-local function ReopenRun(rec, info, sameCD, now)
+local function ReopenRun(rec, info, sameCD, now, curMoney)
   local items = {}
   local recorded = {}
   local vline = DS.ValuableLine()
@@ -1554,7 +1557,9 @@ local function ReopenRun(rec, info, sameCD, now)
   for _, bname in ipairs(bossNames) do
     bossDone[bname] = true
   end
-  local curMoney = GetMoneySafe()
+  if curMoney == nil then
+    curMoney = SyncLastMoney(false)
+  end
   return {
     name = info.name, type = info.type, diff = info.diff, id = info.id or rec.id,
     startedAt = rec.at or now, cdFirstAt = rec.cdFirstAt or sameCD.firstAt or rec.at,
@@ -1613,7 +1618,7 @@ local function Begin(info, first, noEntry)
       DS.ClearServerBlock()
       local prevRec = TakeSameCDRun(info, sameCD)
       if prevRec then
-        run = ReopenRun(prevRec, info, sameCD, now)
+        run = ReopenRun(prevRec, info, sameCD, now, curMoney)
         DS.data.current = run
         TouchEntryState(run, true, now)
         DS.Print(string.format("回到未重置的%s：合并入 %s 的记录继续统计（同一 CD 不拆开、不重复计入爆本）。", RunTitle(run), date("%H:%M", run.startedAt)))
@@ -5072,15 +5077,22 @@ end
 function DS.OnMoney()
   local now = GetMoneySafe()
   local last = DS.lastMoney
+  if zoneMoneyPending then
+    -- 读条/切图等待期间忽略重复的无来源 0 值；保留交易、买货等有明确来源的花光支出
+    if not now or (now == 0 and last and MoneyCategory(-last) == "loot") then
+      return
+    end
+    zoneMoneyPending = false
+  end
   if not now then
     return
   end
   local nowTime = time()
   local anyCashUI = FrameShown("MerchantFrame") or FrameShown("MailFrame")
     or FrameShown("AuctionFrame") or FrameShown("AuctionHouseFrame") or FrameShown("TradeFrame")
-  -- 防止客户端切图/读条/重载瞬间 GetMoney() 临时返回 0：
-  -- 1) 已知余额 >= 1金 且无任何花钱窗口打开却瞬变为 0 -> 视为过渡态假 0，直接忽略，不覆写 DS.lastMoney
-  if now == 0 and last and last >= 10000 and not anyCashUI then
+  -- 已知正余额且无明确来源/无花钱窗口打开却瞬变为 0 -> 视为过渡态假 0，不覆写 DS.lastMoney
+  if now == 0 and last and last > 0 and not anyCashUI and MoneyCategory(-last) == "loot" then
+    zoneMoneyPending = true
     return
   end
   local dayKey = DS.PeriodKey(nowTime, "day")
@@ -5088,6 +5100,8 @@ function DS.OnMoney()
   if not last then
     local known = KnownLedgerMoney()
     if now == 0 and known and known > 0 then
+      DS.lastMoney = known
+      zoneMoneyPending = true
       return
     end
     DS.lastMoney = now
@@ -5102,20 +5116,11 @@ function DS.OnMoney()
     return
   end
   local cat = MoneyCategory(delta)
-  -- 2) 上次基准为 0 且本次突然恢复大额余额（>= 1金），且处于切图过渡期或被归类为 loot 无交易/邮箱窗口：
-  --    本质是余额基准丢失/归零，只同步基准不记入拾取/收入
-  if last == 0 and now >= 10000 and (
+  -- 仅在基准确实丢失为 0 且历史上确有正余额（非 0 铜新号）时同步基准，不按金额大小过滤真实大额收入
+  if last == 0 and now > 0 and (KnownLedgerMoney() or 0) > 0 and (
       (DS.moneySettleUntil and nowTime <= DS.moneySettleUntil)
       or (cat == "loot" and not anyCashUI)
     ) then
-    DS.lastMoney = now
-    if l then
-      l.lastMoney = now
-    end
-    return
-  end
-  -- 3) 单笔所谓“地面拾取”>= 50金 且几乎等于当前全部现金余额（>= 90%），说明同样发生了余额基准归零，只同步基准
-  if cat == "loot" and delta >= 500000 and now > 0 and delta >= now * 0.90 then
     DS.lastMoney = now
     if l then
       l.lastMoney = now
@@ -8943,6 +8948,10 @@ end
 function DS.Tick()
   if not DS.ready then
     return
+  end
+  -- 余额恢复不一定触发 PLAYER_MONEY。这里只结束等待，不抢先覆盖基准，避免吞掉第一笔真实拾取
+  if zoneMoneyPending and (GetMoneySafe() or 0) > 0 then
+    zoneMoneyPending = false
   end
   local now = time()
   if craftReportBatch and (now - craftReportBatch.lastAt) >= 3 then
