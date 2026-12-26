@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.15"
+  return "2.4.16"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -58,6 +58,7 @@ local DEFAULT_SETTINGS = {
   farmIdle = 300, -- 野外 Farm 超过多少秒无拾取自动停止（默认 5 分钟）
   vendorWindow = 300, -- 出本后多少秒内在商人处卖店/修装备，自动归入刚打完的那一趟（默认 5 分钟）
   tradeSkillHelper = true, -- 打开专业技能窗口时自动显示 Top 5 盈利配方侧边小助手
+  ahHelperBtn = true, -- 打开拍卖行时是否显示「统计总价值」轻量物价扫描按钮
   itemTooltip = true, -- 是否在物品鼠标提示底部追加 CH账本 库存/制造/均价/附魔信息
   bigCashGold = 10, -- 收支明细中单笔 >= 此金币数单独列出，其余小额按「日期+类别」合并汇总
   lockWarn = true, -- 全本共享名额用尽 / 释放时在屏幕中央弹出醒目提示
@@ -5765,7 +5766,7 @@ local function IsBagItemAllBound(targetID)
 end
 
 -- 收集当前角色背包、已存银行及邮箱中待扫描的可交易物品列表（去重并排序）
-function DS.CollectOwnedScanItems(overrideBag, overrideBank, overrideMail)
+function DS.CollectOwnedScanItems(overrideBag, overrideBank, overrideMail, onlyMissing)
   local seen = {}
   local bagCounts = type(overrideBag) == "table" and overrideBag or ScanBagItemCounts()
   local data = DS.data
@@ -5788,12 +5789,18 @@ function DS.CollectOwnedScanItems(overrideBag, overrideBank, overrideMail)
     local info = DS.GetItemInfo(id)
     local skip = false
     if info then
-      if info.quality == 0 or info.bindType == 1 then
+      if info.quality == 0 or info.bindType == 1 or info.bindType == 4 then
         skip = true
       end
     end
     if not skip and not overrideBag and IsBagItemAllBound(id) then
       skip = true
+    end
+    if not skip and onlyMissing and DS.MarketPrice then
+      local mp = DS.MarketPrice(id)
+      if mp and mp > 0 then
+        skip = true
+      end
     end
     if not skip then
       queue[#queue + 1] = id
@@ -6211,6 +6218,16 @@ function DS.CheckBankPriceAlerts(silent)
   local pctThresh = math.max(5, tonumber(s.bankAlertPct) or 20)
   local now = time()
   local alerts = 0
+  -- 1. 已不在银行/邮箱的物品（卖掉或已消耗，如 5G 买的正义宝珠做了十字军），立即清理旧基准，
+  --    防止日后新掉落放回仓库时继续拿陈年买入价误报贬值
+  for sid in pairs(data.bankPriceSnap) do
+    local id = tonumber(sid)
+    if not id or not merged[id] then
+      data.bankPriceSnap[sid] = nil
+    end
+  end
+  -- 2. 基准超过 7 天未变动时自动滚动更新为当前市价，避免陈年旧价永久挂着提醒
+  local snapMaxAge = 7 * 86400
   for id, cnt in pairs(merged) do
     local curr = DS.CurrentAssetPrice(id)
     if curr and curr > 0 then
@@ -6219,12 +6236,15 @@ function DS.CheckBankPriceAlerts(silent)
         if curr >= minCopper then
           data.bankPriceSnap[id] = { price = curr, at = now }
         end
+      elseif snap.at and (now - snap.at) >= snapMaxAge then
+        data.bankPriceSnap[id] = { price = curr, at = now }
       elseif snap.price >= minCopper or curr >= minCopper then
         local base = snap.price
         local pct = ((curr - base) / base) * 100
         if math.abs(pct) >= pctThresh and math.abs(curr - base) >= 10000 then
           alerts = alerts + 1
-          if not silent and snap.alertedPrice ~= curr then
+          local recentlyAlerted = snap.alertedAt and (now - snap.alertedAt) < 86400
+          if not silent and snap.alertedPrice ~= curr and not recentlyAlerted then
             snap.alertedPrice = curr
             snap.alertedAt = now
             local isRise = pct > 0
@@ -6426,8 +6446,12 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
       for sid, q in pairs(b.items) do
         local id, cnt = tonumber(sid), tonumber(q) or 0
         if id and cnt > 0 then
-          bankItems[id] = (bankItems[id] or 0) + cnt
-          addOwner(id, who, "bank", cnt)
+          local info = DS.GetItemInfo(id)
+          local bind = info and info.bindType
+          if bind ~= 1 and bind ~= 4 then
+            bankItems[id] = (bankItems[id] or 0) + cnt
+            addOwner(id, who, "bank", cnt)
+          end
         end
       end
     end
@@ -6876,7 +6900,8 @@ function DS.Periods(kind, now, allChars)
       local startAt = PeriodStart(key, kind)
       r = { key = key, name = PeriodName(key, kind, startAt), start = startAt, count = 0, secs = 0, coin = 0, quest = 0,
         vendor = 0, repair = 0, vendorLoot = 0, loot = 0, bosses = 0, items = 0, partial = false, short = 0, rated = 0, rateSecs = 0,
-        ratedYield = 0, ratedReal = 0, ratedTotal = 0 }
+        ratedYield = 0, ratedReal = 0, ratedTotal = 0,
+        ledgerIncome = 0, ledgerExpense = 0, ledgerNet = 0, hasLedger = false }
       by[key] = r
       order[#order + 1] = r
     end
@@ -6922,6 +6947,14 @@ function DS.Periods(kind, now, allChars)
     local ts = time({ year = tonumber(y), month = tonumber(m), day = tonumber(dd), hour = 12 })
     return DS.PeriodKey(ts, kind)
   end
+  local function addLedger(r, l)
+    if type(l) ~= "table" then return end
+    NormalizeLedgerDay(l)
+    r.hasLedger = true
+    r.ledgerIncome = (r.ledgerIncome or 0) + (tonumber(l.income) or 0)
+    r.ledgerExpense = (r.ledgerExpense or 0) + (tonumber(l.expense) or 0)
+    r.ledgerNet = (r.ledgerNet or 0) + (tonumber(l.net) or ((tonumber(l.income) or 0) - (tonumber(l.expense) or 0)))
+  end
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for _, charData in pairs(DS.db.chars) do
       if type(charData) == "table" then
@@ -6933,6 +6966,11 @@ function DS.Periods(kind, now, allChars)
             addArchived(row(dayKeyToPeriod(dayKey)), d)
           end
         end
+        for dayKey, l in pairs(charData.ledger or {}) do
+          if type(l) == "table" and ((tonumber(l.income) or 0) > 0 or (tonumber(l.expense) or 0) > 0 or (tonumber(l.net) or 0) ~= 0) then
+            addLedger(row(dayKeyToPeriod(dayKey)), l)
+          end
+        end
       end
     end
   else
@@ -6942,6 +6980,11 @@ function DS.Periods(kind, now, allChars)
     for dayKey, d in pairs(data.archivedDays or {}) do
       if (d.count or 0) > 0 then
         addArchived(row(dayKeyToPeriod(dayKey)), d)
+      end
+    end
+    for dayKey, l in pairs(data.ledger or {}) do
+      if type(l) == "table" and ((tonumber(l.income) or 0) > 0 or (tonumber(l.expense) or 0) > 0 or (tonumber(l.net) or 0) ~= 0) then
+        addLedger(row(dayKeyToPeriod(dayKey)), l)
       end
     end
   end
@@ -9622,6 +9665,7 @@ function DS.Slash(input)
     DS.Print(s.countRaids and "团队副本的进本次数也记入爆本计时。" or "团队副本的进本次数不记入爆本计时。")
   elseif cmd == "reset" then
     if rest == "确认" then
+      local keepMoney = (DS.lastMoney and DS.lastMoney > 0) and DS.lastMoney or KnownLedgerMoney()
       DS.data.runs, DS.data.entries, DS.data.resetLog, DS.data.blocked, DS.data.resetAt, DS.data.activeCD = {}, {}, {}, {}, {}, {}
       DS.cdRoster, DS.leftGroupInside = {}, false
       DS.ClearServerBlock()
@@ -9644,9 +9688,24 @@ function DS.Slash(input)
       DS.data.bankPriceSnap = {}
       DS.last = nil
       DS.lastFarm = nil
-      DS.lastMoney = GetMoneySafe()
-      DS.SyncLedgerStart(time())
-      DS.Print("这个角色的副本历史记录、爆本计时、高价值掉落和背包台账已经清空。")
+      -- 清空记录后包里现有现金只作总资产与基准余额，绝不计为今日收入
+      local cur = GetMoneySafe()
+      if (cur == nil or cur == 0) and keepMoney and keepMoney > 0 then
+        DS.lastMoney = keepMoney
+        zoneMoneyPending = true
+      else
+        DS.lastMoney = cur
+        zoneMoneyPending = false
+      end
+      local nowReset = time()
+      local l = DS.LedgerDay(DS.PeriodKey(nowReset, "day"), true)
+      if l then
+        l.startMoney = DS.lastMoney
+        l.lastMoney = DS.lastMoney
+        l.income, l.expense, l.net = 0, 0, 0
+        l.loot, l.quest, l.vendor, l.repair, l.mail, l.trade = 0, 0, 0, 0, 0, 0
+      end
+      DS.Print("这个角色的副本历史记录、爆本计时、高价值掉落和背包台账已经清空（背包现有金币仅保留为资产基准，不计入收入）。")
       DS.Refresh()
     else
       DS.Print("这会清空这个角色的全部历史记录、爆本计时和高价值掉落。确定的话输入 /chgs reset 确认")

@@ -78,12 +78,12 @@ local tabButtons = {} -- 七个页签的按钮：[页签名] = 按钮
 -- 每一种页签的列：x 是左边缘（列表里的位置），w 是宽度，right 为真时靠右对齐
 -- 列表全宽 870（窗口 910 两边各留 20），所有页签右边缘统一对齐 870
 local PERIOD_COLS = {
-  { x = 0, w = 180, title = "时段" },
-  { x = 188, w = 70, title = "次数", right = true },
-  { x = 266, w = 120, title = "用时", right = true },
-  { x = 394, w = 166, title = "收入", right = true },
-  { x = 568, w = 136, title = "每小时", right = true },
-  { x = 712, w = 158, title = "拾取参考", right = true },
+  { x = 0, w = 176, title = "时段" },
+  { x = 184, w = 56, title = "次数", right = true },
+  { x = 248, w = 154, title = "收入", right = true },
+  { x = 410, w = 154, title = "支出", right = true },
+  { x = 572, w = 154, title = "净余", right = true },
+  { x = 734, w = 136, title = "拾取参考", right = true },
 }
 local COLS = {
   history = {
@@ -1670,18 +1670,9 @@ local function PeriodTip(r, kind)
   lines[#lines + 1] = string.format("副本收入 %s，折合 %s/小时", DS.Money(r.real, true), r.rateSecs > 0 and DS.Gold(r.perHour) or "-")
   lines[#lines + 1] = "明细：" .. RealPartsLine(r.coin, r.quest, r.vendor, r.repair)
   if kind == "day" then
-    local bag = DS.BagLedger("today", now, allChars)
-    if r.key == DS.PeriodKey(time(), "day") and bag.hasData then
-      lines[#lines + 1] = string.format("当天收入 %s，花费 %s（净变化 %s）",
-        DS.Money(bag.income, true), DS.Money(bag.expense), DS.Money(bag.net, true))
-    elseif not allChars then
-      local l = DS.LedgerDay(r.key, false)
-      if l then
-        local inc = l.income ~= nil and l.income or math.max(0, l.net or 0)
-        local exp = l.expense ~= nil and l.expense or math.max(0, -(l.net or 0))
-        lines[#lines + 1] = string.format("当天收入 %s，花费 %s（净变化 %s）",
-          DS.Money(inc, true), DS.Money(exp), DS.Money(l.net or 0, true))
-      end
+    if r.hasLedger then
+      lines[#lines + 1] = string.format("当日总账：收入 %s+%s|r，支出 %s-%s|r（净余 %s）",
+        C.green, DS.Money(r.ledgerIncome or 0), C.red, DS.Money(r.ledgerExpense or 0), CoinText(r.ledgerNet or 0))
     end
   end
   if (r.loot or 0) > 0 then
@@ -1691,6 +1682,9 @@ local function PeriodTip(r, kind)
   lines[#lines + 1] = string.format("首领 %d，拾到 %d 件东西", r.bosses, r.items)
   if r.partial then
     lines[#lines + 1] = "这里面有还没打完的一趟"
+  end
+  if kind == "day" then
+    lines[#lines + 1] = C.dim .. "左键点击查看当日完整收入、支出、交易、Farm与副本明细|r"
   end
   return lines
 end
@@ -1745,16 +1739,23 @@ local function FillSummary(row, s)
 end
 
 local function FillPeriod(row, r, kind, maxReal)
+  local incV = r.hasLedger and (r.ledgerIncome or 0) or (r.real or 0)
+  local expV = r.hasLedger and (r.ledgerExpense or 0) or 0
+  local netV = r.hasLedger and (r.ledgerNet or 0) or (r.real or 0)
   SetText(row.cells[1], r.name .. (r.partial and (C.grey .. "  进行中|r") or ""))
-  row.cells[2]:SetText(r.count)
-  row.cells[3]:SetText(DS.Clock(r.secs))
-  SetText(row.cells[4], CoinText(r.real))
-  row.cells[5]:SetText(r.rateSecs > 0 and DS.Gold(r.perHour) or "-") -- 真实每小时：不算太短的趟
+  row.cells[2]:SetText(r.count or 0)
+  SetText(row.cells[3], CoinText(incV))
+  SetText(row.cells[4], expV > 0 and CoinText(-expV) or (C.dim .. "0银|r"))
+  SetText(row.cells[5], CoinText(netV))
   SetText(row.cells[6], RefCoinText(r.loot))
   row.tip = PeriodTip(r, kind)
-  row.record, row.recordKind = nil, nil
-  if maxReal and maxReal > 0 and (r.real or 0) > 0 then
-    SetRowBar(row, PERIOD_COLS[4], r.real / maxReal, 0.18, 0.72, 0.28, 0.16)
+  if kind == "day" then
+    row.record, row.recordKind = r, "periodDay"
+  else
+    row.record, row.recordKind = nil, nil
+  end
+  if maxReal and maxReal > 0 and incV > 0 then
+    SetRowBar(row, PERIOD_COLS[3], incV / maxReal, 0.18, 0.72, 0.28, 0.16)
   else
     SetRowBar(row, nil)
   end
@@ -3216,7 +3217,10 @@ local function RefreshSettingsUI()
   c.hudMode:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   c.hudLock:SetText("位置：" .. (s.hudLocked and (C.green .. "已锁定|r") or (C.grey .. "可拖动|r")))
   c.minimap:SetText("小地图按钮：" .. OnOff(s.minimapBtn ~= false))
-  c.itemTip:SetText("物品提示（库存/制造/均价/附魔）：" .. OnOff(s.itemTooltip ~= false))
+  c.itemTip:SetText("物品提示：" .. OnOff(s.itemTooltip ~= false) .. "  （悬停看库存/制造/均价）")
+  if c.ahBtn then
+    c.ahBtn:SetText("AH 扫描按钮：" .. OnOff(s.ahHelperBtn ~= false))
+  end
   local sc = tonumber(s.hudScale) or 1
   for _, v in ipairs({ 80, 90, 100, 110, 125 }) do
     Pick(c["scale" .. v], math.abs(sc * 100 - v) < 1, v .. "%")
@@ -3550,9 +3554,17 @@ function UI.ShowSettings()
         ApplyHudAlpha()
       end)
     end
-    PutBtn("itemTip", "", RX, 368, RW, function()
+    PutBtn("itemTip", "", RX, 368, 198, function()
       s().itemTooltip = s().itemTooltip == false and true or false
     end, { C.gold .. "物品鼠标提示信息|r", "关闭后不再在物品提示框底部追加「CH账本 库存 / 制造 / 均价 / 附魔」" })
+    PutBtn("ahBtn", "", RX + 202, 368, RW - 202, function()
+      s().ahHelperBtn = s().ahHelperBtn == false and true or false
+      if s().ahHelperBtn == false and UI.HideAuctionHelper then
+        UI.HideAuctionHelper()
+      elseif UI.UpdateAuctionHelper then
+        UI.UpdateAuctionHelper()
+      end
+    end, { C.gold .. "拍卖行「统计总价值」扫描按钮|r", "若平时只用 Auctionator 扫描，可关闭此按钮或拖动它避开其他插件" })
 
     -- 底部：数据维护
     Rule(settingsFrame, 18, 414, W - 36, C.border[1], C.border[2], C.border[3], 0.35)
@@ -3778,25 +3790,96 @@ local function ExtractCashItemID(rec)
   return id and tonumber(id) or nil
 end
 
-local function CollectTodayCash(now)
-  local todayKey = DS.PeriodKey(now, "day")
+local function CollectDayCash(dayKey)
   local incs, exps = {}, {}
   local incByKind, expByKind = {}, {}
   for _, rec in ipairs(DS.AllIncomes(allChars) or {}) do
-    if rec.at and DS.PeriodKey(rec.at, "day") == todayKey then
+    if rec.at and DS.PeriodKey(rec.at, "day") == dayKey then
       incs[#incs + 1] = rec
       local k = rec.kind or "other"
       incByKind[k] = (incByKind[k] or 0) + (tonumber(rec.amount) or 0)
     end
   end
   for _, rec in ipairs(DS.AllExpenses(allChars) or {}) do
-    if rec.at and DS.PeriodKey(rec.at, "day") == todayKey then
+    if rec.at and DS.PeriodKey(rec.at, "day") == dayKey then
       exps[#exps + 1] = rec
       local k = rec.kind or "other"
       expByKind[k] = (expByKind[k] or 0) + (tonumber(rec.amount) or 0)
     end
   end
   return incs, exps, incByKind, expByKind
+end
+
+local function CollectTodayCash(now)
+  return CollectDayCash(DS.PeriodKey(now, "day"))
+end
+
+local function CollectDaySummaryExtra(dayKey)
+  local farmCoin, lootVal, tradeIn, tradeOut = 0, 0, 0, 0
+  local dayRuns = {}
+  local function addRun(r, charName)
+    if r.at and DS.PeriodKey(r.at, "day") == dayKey then
+      lootVal = lootVal + (tonumber(r.loot) or 0)
+      dayRuns[#dayRuns + 1] = { run = r, char = charName, at = r.at or 0 }
+    end
+  end
+  local function addFarm(f)
+    if f.at and DS.PeriodKey(f.at, "day") == dayKey then
+      farmCoin = farmCoin + (tonumber(f.coin) or 0)
+      lootVal = lootVal + (tonumber(f.loot) or 0)
+    end
+  end
+  local function addTrade(tr)
+    if tr.at and DS.PeriodKey(tr.at, "day") == dayKey then
+      tradeIn = tradeIn + (tonumber(tr.takeMoney) or 0)
+      tradeOut = tradeOut + (tonumber(tr.giveMoney) or 0)
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for ck, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" then
+        local short = ck:match("^([^%-]+)") or ck
+        for _, r in ipairs(cd.runs or {}) do addRun(r, short) end
+        for _, f in ipairs(cd.farms or {}) do addFarm(f) end
+        for _, tr in ipairs(cd.trades or {}) do addTrade(tr) end
+      end
+    end
+  elseif DS.data then
+    for _, r in ipairs(DS.data.runs or {}) do addRun(r, nil) end
+    for _, f in ipairs(DS.data.farms or {}) do addFarm(f) end
+    for _, tr in ipairs(DS.data.trades or {}) do addTrade(tr) end
+  end
+  table.sort(dayRuns, function(a, b) return a.at > b.at end)
+  return farmCoin, lootVal, tradeIn, tradeOut, dayRuns
+end
+
+local function CollectDayLedgerTotals(dayKey)
+  local inc, exp, net, loot, quest, vendor, repair, mail, trade = 0, 0, 0, 0, 0, 0, 0, 0, 0
+  local has = false
+  local function add(cd)
+    local l = cd and cd.ledger and cd.ledger[dayKey]
+    if type(l) == "table" then
+      has = true
+      inc = inc + (tonumber(l.income) or 0)
+      exp = exp + (tonumber(l.expense) or 0)
+      net = net + (tonumber(l.net) or ((tonumber(l.income) or 0) - (tonumber(l.expense) or 0)))
+      loot = loot + (tonumber(l.loot) or 0)
+      quest = quest + (tonumber(l.quest) or 0)
+      vendor = vendor + (tonumber(l.vendor) or 0)
+      repair = repair + (tonumber(l.repair) or 0)
+      mail = mail + (tonumber(l.mail) or 0)
+      trade = trade + (tonumber(l.trade) or 0)
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do add(cd) end
+  else
+    add(DS.data)
+  end
+  return {
+    hasData = has, income = inc, expense = exp, net = net,
+    loot = loot, quest = quest, vendor = vendor, repair = repair, mail = mail, trade = trade,
+  }
 end
 
 local function FormatKindSummary(byKind, labels, prefixSign, color)
@@ -3846,29 +3929,54 @@ RefreshUnsoldUI = function()
     return
   end
   local now = time()
-  local bag = DS.BagLedger("today", now, allChars)
-  local incTotal = bag.income or 0
-  local expTotal = bag.expense or 0
-  local netTotal = bag.net or (incTotal - expTotal)
-  local unsoldTotal, unsoldItems = DS.UnsoldLootDetails("today", now, allChars)
-  unsoldItems = unsoldItems or {}
-  local incs, exps, incByKind, expByKind = CollectTodayCash(now)
+  local todayKey = DS.PeriodKey(now, "day")
+  local dayKey = UI.dayDetailKey or todayKey
+  local isToday = (dayKey == todayKey)
+  local bag = isToday and DS.BagLedger("today", now, allChars) or CollectDayLedgerTotals(dayKey)
+  local incs, exps, incByKind, expByKind = CollectDayCash(dayKey)
+  local farmCoin, dayLootVal, tradeIn, tradeOut, dayRuns = CollectDaySummaryExtra(dayKey)
+  local incTotal = bag.hasData and (bag.income or 0) or 0
+  local expTotal = bag.hasData and (bag.expense or 0) or 0
+  if not bag.hasData then
+    for _, r in ipairs(incs) do incTotal = incTotal + (tonumber(r.amount) or 0) end
+    for _, r in ipairs(exps) do expTotal = expTotal + (tonumber(r.amount) or 0) end
+  end
+  local netTotal = incTotal - expTotal
+  local unsoldTotal, unsoldItems = 0, {}
+  if isToday then
+    unsoldTotal, unsoldItems = DS.UnsoldLootDetails("today", now, allChars)
+    unsoldItems = unsoldItems or {}
+  end
 
-  local titleTag = allChars and "今日全号收支明细" or "今日收支明细"
+  local titleTag = isToday
+    and (allChars and "今日全号收支明细" or "今日收支明细")
+    or (dayKey .. (allChars and " 全号收支明细" or " 收支明细"))
   if unsoldFrame.title then
     unsoldFrame.title:SetText(C.gold .. titleTag .. "|r")
   end
-  unsoldFrame.summary:SetText(string.format(
-    "收入 %s+%s|r   支出 %s-%s|r   净余 %s   待售预估 %s+%s|r",
-    C.green, DS.Money(incTotal),
-    C.red, DS.Money(expTotal),
-    CoinText(netTotal),
-    C.gold, DS.Money(unsoldTotal or 0)))
+  if isToday then
+    unsoldFrame.summary:SetText(string.format(
+      "收入 %s+%s|r   支出 %s-%s|r   净余 %s   待售预估 %s+%s|r",
+      C.green, DS.Money(incTotal),
+      C.red, DS.Money(expTotal),
+      CoinText(netTotal),
+      C.gold, DS.Money(unsoldTotal or 0)))
+  else
+    unsoldFrame.summary:SetText(string.format(
+      "收入 %s+%s|r   支出 %s-%s|r   净余 %s   当日副本 %s%d|r 次",
+      C.green, DS.Money(incTotal),
+      C.red, DS.Money(expTotal),
+      CoinText(netTotal),
+      C.gold, #dayRuns))
+  end
   if unsoldFrame.kindIn then
     unsoldFrame.kindIn:SetText(C.green .. "收入分类：|r" .. BuildTodayKindLine(incByKind, bag, true))
   end
   if unsoldFrame.kindOut then
-    unsoldFrame.kindOut:SetText(C.red .. "支出分类：|r" .. BuildTodayKindLine(expByKind, bag, false))
+    unsoldFrame.kindOut:SetText(
+      C.red .. "支出分类：|r" .. BuildTodayKindLine(expByKind, bag, false)
+      .. string.format("   %s｜Farm +%s · 拾取估价 +%s · 交易付出 -%s|r",
+        C.dim, DS.Money(farmCoin), DS.Money(dayLootVal), DS.Money(tradeOut)))
   end
 
   if unsoldFrame.tabs then
@@ -3876,13 +3984,13 @@ RefreshUnsoldUI = function()
       all = #incs + #exps,
       income = #incs,
       expense = #exps,
-      unsold = #unsoldItems,
+      unsold = isToday and #unsoldItems or #dayRuns,
     }
     local tabNames = {
       all = "全部收支",
       income = "收入明细",
       expense = "支出明细",
-      unsold = "待售物品",
+      unsold = isToday and "待售物品" or "当日副本",
     }
     for _, td in ipairs(unsoldFrame.tabs) do
       local active = (td.key == unsoldTab)
@@ -3899,9 +4007,11 @@ RefreshUnsoldUI = function()
 
   local list = {}
   if unsoldTab == "unsold" then
-    list = unsoldItems
+    list = isToday and unsoldItems or dayRuns
     if unsoldFrame.tipLine then
-      unsoldFrame.tipLine:SetText(C.dim .. "左键物品看属性 ·「核销」标记已卖/自用 ·「忽略」不计入预估|r")
+      unsoldFrame.tipLine:SetText(isToday
+        and (C.dim .. "左键物品看属性 ·「核销」标记已卖/自用 ·「忽略」不计入预估|r")
+        or (C.dim .. "点击任意副本可查看该趟收支与掉落详情|r"))
     end
   else
     if unsoldTab == "all" or unsoldTab == "income" then
@@ -3918,7 +4028,7 @@ RefreshUnsoldUI = function()
       return (a.at or 0) > (b.at or 0)
     end)
     if unsoldFrame.tipLine then
-      unsoldFrame.tipLine:SetText(C.dim .. "按时间倒序显示今日逐笔明细 · 悬停看完整详情 · 左键物品可查看属性|r")
+      unsoldFrame.tipLine:SetText(C.dim .. "按时间倒序显示当日逐笔明细 · 悬停看详情 · Shift+右键删单条 · 左键物品看属性|r")
     end
   end
 
@@ -3931,23 +4041,46 @@ RefreshUnsoldUI = function()
     local entry = list[startIdx + i]
     if entry then
       row.tip = nil
+      row.dayRun = nil
       if unsoldTab == "unsold" then
-        row.item = entry
-        row.cashEntry = nil
-        row.time:SetText("")
-        row.cat:SetText("")
-        row.name:ClearAllPoints()
-        row.name:SetPoint("LEFT", row, "LEFT", 0, 0)
-        row.name:SetWidth(292)
-        local qtyStr = (entry.count or 1) > 1 and (" ×" .. entry.count) or ""
-        SetText(row.name, DS.ItemName(entry.id) .. qtyStr)
-        row.price:ClearAllPoints()
-        row.price:SetPoint("RIGHT", row, "RIGHT", -114, 0)
-        row.price:SetWidth(186)
-        row.price:SetText(string.format("%s%s|r %s(%s)|r",
-          C.gold, DS.Money(entry.totalPrice or 0), C.dim, entry.sourceLabel or "估价"))
-        row.btnSold:SetShown(not allChars)
-        row.btnIgnore:SetShown(not allChars)
+        if isToday then
+          row.item = entry
+          row.cashEntry = nil
+          row.time:SetText("")
+          row.cat:SetText("")
+          row.name:ClearAllPoints()
+          row.name:SetPoint("LEFT", row, "LEFT", 0, 0)
+          row.name:SetWidth(292)
+          local qtyStr = (entry.count or 1) > 1 and (" ×" .. entry.count) or ""
+          SetText(row.name, DS.ItemName(entry.id) .. qtyStr)
+          row.price:ClearAllPoints()
+          row.price:SetPoint("RIGHT", row, "RIGHT", -114, 0)
+          row.price:SetWidth(186)
+          row.price:SetText(string.format("%s%s|r %s(%s)|r",
+            C.gold, DS.Money(entry.totalPrice or 0), C.dim, entry.sourceLabel or "估价"))
+          row.btnSold:SetShown(not allChars)
+          row.btnIgnore:SetShown(not allChars)
+        else
+          local r = entry.run
+          local f = DS.Figures(r)
+          row.item = nil
+          row.cashEntry = nil
+          row.dayRun = r
+          row.time:SetText(C.dim .. date("%H:%M", r.at or now) .. "|r")
+          row.cat:SetText(C.blue .. DS.Clock(r.secs or 0) .. "|r")
+          row.name:ClearAllPoints()
+          row.name:SetPoint("LEFT", row, "LEFT", 128, 0)
+          row.name:SetWidth(332)
+          local nm = DS.RunTitle(r)
+          if entry.char then nm = C.dim .. "[" .. entry.char .. "]|r " .. nm end
+          row.name:SetText(nm .. string.format("  %s参考 +%s|r", C.dim, DS.Money(f.loot or 0)))
+          row.price:ClearAllPoints()
+          row.price:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+          row.price:SetWidth(134)
+          row.price:SetText(CoinText(f.real or 0))
+          row.btnSold:Hide()
+          row.btnIgnore:Hide()
+        end
       else
         local rec = entry.rec
         local isInc = entry.isIncome
@@ -3977,6 +4110,7 @@ RefreshUnsoldUI = function()
     else
       row.item = nil
       row.cashEntry = nil
+      row.dayRun = nil
       row.tip = nil
       row:Hide()
     end
@@ -3984,13 +4118,13 @@ RefreshUnsoldUI = function()
 
   if #list == 0 then
     if unsoldTab == "unsold" then
-      unsoldFrame.empty:SetText(C.dim .. "暂无未卖出物品（全部已变现或已核销）|r")
+      unsoldFrame.empty:SetText(isToday and (C.dim .. "暂无未卖出物品（全部已变现或已核销）|r") or (C.dim .. "当日暂无副本记录|r"))
     elseif unsoldTab == "income" then
-      unsoldFrame.empty:SetText(C.dim .. "今日暂无收入明细记录|r")
+      unsoldFrame.empty:SetText(C.dim .. "当日暂无收入明细记录|r")
     elseif unsoldTab == "expense" then
-      unsoldFrame.empty:SetText(C.dim .. "今日暂无支出明细记录|r")
+      unsoldFrame.empty:SetText(C.dim .. "当日暂无支出明细记录|r")
     else
-      unsoldFrame.empty:SetText(C.dim .. "今日暂无收支明细记录|r")
+      unsoldFrame.empty:SetText(C.dim .. "当日暂无收支明细记录|r")
     end
     unsoldFrame.empty:Show()
   else
@@ -4003,16 +4137,24 @@ RefreshUnsoldUI = function()
   for _ in pairs(DS.data.ignoredUnsold or {}) do
     ignoredCount = ignoredCount + 1
   end
-  unsoldFrame.clearIgnore:SetShown(unsoldTab == "unsold" and ignoredCount > 0 and not allChars)
+  unsoldFrame.clearIgnore:SetShown(isToday and unsoldTab == "unsold" and ignoredCount > 0 and not allChars)
   if ignoredCount > 0 then
     unsoldFrame.clearIgnore:SetText(string.format("恢复已忽略(%d)", ignoredCount))
   end
 end
 
-function UI.ShowUnsold(initialTab)
+function UI.ShowDayDetail(dayKey, initialTab)
+  UI.dayDetailKey = dayKey
+  return UI.ShowUnsold(initialTab or "all", true)
+end
+
+function UI.ShowUnsold(initialTab, keepDayKey)
   if initialTab then
     unsoldTab = initialTab
     unsoldPage = 1
+  end
+  if not keepDayKey then
+    UI.dayDetailKey = nil
   end
   if not unsoldFrame then
     unsoldFrame = ModalPanel("CHGoldStatsUnsoldFrame", 640, 476, C.gold .. "今日收支明细|r", "unsoldPos")
@@ -4062,6 +4204,8 @@ function UI.ShowUnsold(initialTab)
         if btn == "LeftButton" then
           if row.item then
             OpenItemPopup(row.item.id)
+          elseif row.dayRun then
+            UI.ShowRunDetail(row.dayRun, false)
           elseif row.cashEntry and row.cashEntry.rec then
             local id = ExtractCashItemID(row.cashEntry.rec)
             if id then OpenItemPopup(id) end
@@ -5611,8 +5755,12 @@ function UI.HideTradeSkillHelper()
   end
 end
 
--- 打开拍卖行时在右上角角落弹出「统计总价值」小按钮：一键扫描背包与银行物品最低一口价
+-- 打开拍卖行时在左上/偏左区域弹出可拖动的「统计总价值」小按钮（避开右上角无限手册等插件按钮）
 function UI.ShowAuctionHelper()
+  if DS.db and DS.db.settings and DS.db.settings.ahHelperBtn == false then
+    if UI.ahHelperBtn then UI.ahHelperBtn:Hide() end
+    return nil
+  end
   local anchor = rawget(_G, "AuctionHouseFrame") or rawget(_G, "AuctionFrame")
   if not anchor or (type(anchor.IsShown) == "function" and not anchor:IsShown()) then
     return nil
@@ -5625,6 +5773,19 @@ function UI.ShowAuctionHelper()
       end
     end)
     btn:SetFrameStrata("HIGH")
+    btn:SetMovable(true)
+    btn:SetClampedToScreen(true)
+    if btn.RegisterForDrag then
+      btn:RegisterForDrag("LeftButton")
+      btn:SetScript("OnDragStart", function(self) self:StartMoving() end)
+      btn:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        local p, _, rp, x, y = self:GetPoint()
+        if DS.db and DS.db.settings then
+          DS.db.settings.ahBtnPos = { p or "CENTER", rp or "CENTER", math.floor((x or 0) + 0.5), math.floor((y or 0) + 0.5) }
+        end
+      end)
+    end
     btn:SetScript("OnEnter", function(self)
       local st = DS.AHScanState and DS.AHScanState() or {}
       local cnt, scanAt = 0, nil
@@ -5632,15 +5793,18 @@ function UI.ShowAuctionHelper()
         cnt, scanAt = DS.BuiltinAHStats()
       end
       local totalVal = DS.TotalAssetsValue and DS.TotalAssetsValue(false) or 0
-      local queue = DS.CollectOwnedScanItems and DS.CollectOwnedScanItems() or {}
+      local allOwned = DS.CollectOwnedScanItems and DS.CollectOwnedScanItems(nil, nil, nil, false) or {}
+      local missing = DS.CollectOwnedScanItems and DS.CollectOwnedScanItems(nil, nil, nil, true) or {}
+      local covered = math.max(0, #allOwned - #missing)
       local lines = {
         C.gold .. L("CH账本 · 轻量物价扫描") .. "|r",
-        "只扫描自己背包和已存银行中的可交易物品，",
-        "自动记录拍卖行最低一口价（无需第三方插件）。",
-        string.format("本次待扫：%s%d|r 种   已缓存：%s%d|r 种（更新于 %s）",
-          C.gold, #queue, C.green, cnt, scanAt and date("%m-%d %H:%M", scanAt) or "未扫描"),
+        "自动优先使用 Auctionator / TSM 价格（有价无需重复扫）。",
+        string.format("自有可交易：%d 种  ·  已有价：%s%d|r 种  ·  待补扫：%s%d|r 种",
+          #allOwned, C.green, covered, #missing > 0 and C.orange or C.green, #missing),
+        string.format("内置扫价缓存：%d 种（更新于 %s）", cnt, scanAt and date("%m-%d %H:%M", scanAt) or "未扫描"),
         string.format("当前角色总资产估价：%s%s|r", C.gold, DS.Money(totalVal)),
-        C.dim .. (st.active and "正在扫描中，点击可停止" or "点击开始扫描，扫完自动刷新总价值") .. "|r",
+        C.dim .. "可拖动避开其他插件 · 在「设置」可关闭此按钮|r",
+        C.dim .. (st.active and "正在扫描中，点击可停止" or (#missing == 0 and "已全部有价，点击仍可刷新内置扫价" or "点击开始扫描，扫完自动刷新总价值")) .. "|r",
       }
       self.tip = lines
       self.tipAnchor = "ANCHOR_BOTTOMLEFT"
@@ -5650,7 +5814,13 @@ function UI.ShowAuctionHelper()
     UI.ahHelperBtn = btn
   end
   btn:ClearAllPoints()
-  btn:SetPoint("TOPRIGHT", anchor, "TOPRIGHT", -36, -2)
+  local pos = DS.db and DS.db.settings and DS.db.settings.ahBtnPos
+  if type(pos) == "table" and pos[1] and pos[2] then
+    btn:SetPoint(pos[1], UIParent, pos[2], pos[3] or 0, pos[4] or 0)
+  else
+    -- 默认往左避开右上角无限手册/Auctionator 等常用插件按钮
+    btn:SetPoint("TOPRIGHT", anchor, "TOPRIGHT", -168, -2)
+  end
   local st = DS.AHScanState and DS.AHScanState()
   if st and st.active then
     btn:SetText(string.format(L("扫描 %d/%d"), st.index or 0, st.total or 0))
@@ -5866,7 +6036,7 @@ local function BuildMain()
     main.todayOutBar:SetSize(4, 6)
     main.todayOutBar:SetColorTexture(0.92, 0.30, 0.34, 0.95)
     main.todayExpVal = AddText(tc, "", 12, 83, 260, 15, FS_SMALL, "RIGHT")
-    tc:SetScript("OnClick", DS.Try("今日收支明细", function() UI.ShowUnsold("all") end))
+    tc:SetScript("OnClick", DS.Try("今日收支明细", function() UI.ShowDayDetail(nil, "all") end))
     AttachTip(tc, TodayBarHoverLines)
   end
 
@@ -6234,7 +6404,10 @@ local function BuildMain()
       if not self.record or not self.recordKind then
         return
       end
-      if button == "LeftButton" and self.recordKind == "raidLoot" then
+      if button == "LeftButton" and self.recordKind == "periodDay" then
+        UI.ShowDayDetail(self.record.key, "all")
+        return
+      elseif button == "LeftButton" and self.recordKind == "raidLoot" then
         UI.OpenRaidPricePopup(self.record)
         return
       elseif button == "LeftButton" and self.recordKind == "bossKill" then
