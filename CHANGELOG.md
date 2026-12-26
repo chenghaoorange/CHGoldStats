@@ -4,6 +4,15 @@
 
 ---
 
+## v2.4.19（2026-12-26）
+- **全面重构物品估价优先级：成交价 > 挂单价 > 拍卖行当前价 > 商人保底价**：
+  - 新增 `DS.LastSoldUnitPrice()`：优先读取最近 30 天内全账号该物品的**真实拍卖成交单价**（`成交价`）。
+  - 新增 `DS.RecordPostedPrice()`：在 `PostAuction` / `C_AuctionHouse.PostItem` / `C_AuctionHouse.PostCommodity` 上架时自动记录自己实际挂出的一口单价（`挂单价`，有效期 7 天）。
+  - `DS.MarketPrice()` 移除以往“取两者较高值”的虚高逻辑，TSM 改为优先 `DBMinBuyout`（当前最低一口价）而非历史均价 `DBMarket`；`DS.AllValuables()` 自动以最新成交价/挂单价/手动价刷新显示。
+  - 新增 `/chgs price 物品名或ID 金币` 命令（如 `/chgs price 骨火 354`）及 `/chgs price clear 物品名`，随时修正单件物品参考价。
+
+---
+
 ## v2.4.18（2026-12-26）
 - **彻底修复「净值趋势」快照漏算角色现金 & 悬停 `现金 + 物品 ≠ 总资产` 的 Bug**：
   - **修复 `latestLedgerMoney()`**：当当前角色在切图/下线瞬间 `GetMoneySafe()` 返回 `0` 时，不再清零该角色现金，改为回退 `DS.lastMoney` 或台账最新正余额。

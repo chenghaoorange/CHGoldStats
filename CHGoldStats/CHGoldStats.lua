@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.18"
+  return "2.4.19"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -473,6 +473,8 @@ function DS.OnLoaded()
   DS.db.assetSnapshots = DS.db.assetSnapshots or {}
   DS.db.craftCosts = DS.db.craftCosts or {}
   DS.db.ahPrices = DS.db.ahPrices or {}
+  DS.db.ahPosted = DS.db.ahPosted or {}
+  DS.db.manualPrices = DS.db.manualPrices or {}
   DS.db.bossRecords = DS.db.bossRecords or {}
   -- 清理历史低于 10 秒的无效首领纪录（如脱战/闪现误判）
   for bk, bv in pairs(DS.db.bossRecords) do
@@ -2964,12 +2966,24 @@ local function ItemLocName(loc)
   return nil
 end
 
-  -- 4b. 传统拍卖行上架
+  -- 4b. 传统拍卖行上架（同步记录自己实际挂出的一口单价，供后续估价优先采用）
   if type(PostAuction) == "function" then
-    pcall(hooksecurefunc, "PostAuction", function()
-      local n = type(GetAuctionSellItemInfo) == "function" and GetAuctionSellItemInfo() or nil
+    pcall(hooksecurefunc, "PostAuction", function(_, buyoutPrice, _, stackSize)
+      local n, _, count, _, _, _, _, _, _, link = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
+      if type(GetAuctionSellItemInfo) == "function" then
+        n, _, count = GetAuctionSellItemInfo()
+      end
+      if type(GetAuctionSellItemLink) == "function" then
+        link = GetAuctionSellItemLink()
+      end
       local detail = (Text(n) and n ~= "") and ("拍卖行上架 " .. n) or "拍卖行上架押金"
       DS.NoteSpendHint("auction", detail)
+      local bo = DS.Usable(buyoutPrice) and tonumber(buyoutPrice) or 0
+      local st = DS.Usable(stackSize) and tonumber(stackSize) or (DS.Usable(count) and tonumber(count) or 1)
+      local id = Text(link) and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
+      if bo > 0 and st > 0 and id and DS.RecordPostedPrice then
+        DS.RecordPostedPrice(id, math.floor(bo / st + 0.5))
+      end
     end)
   end
   -- 5b. 玩家交易确认快照
@@ -3123,19 +3137,37 @@ end
       end)
     end
     if type(C_AuctionHouse.PostItem) == "function" then
-      pcall(hooksecurefunc, C_AuctionHouse, "PostItem", function(item, _, quantity)
+      pcall(hooksecurefunc, C_AuctionHouse, "PostItem", function(item, _, quantity, _, buyout)
         local name = ItemLocName(item)
         local q = DS.Usable(quantity) and tonumber(quantity) or 1
         local detail = name and ("拍卖行上架 " .. name .. (q > 1 and (" ×" .. q) or "")) or "拍卖行上架押金"
         DS.NoteSpendHint("auction", detail)
+        local bo = DS.Usable(buyout) and tonumber(buyout) or 0
+        local id = nil
+        if type(item) == "table" and type(C_Item) == "table" and type(C_Item.GetItemID) == "function" then
+          local okId, vId = pcall(C_Item.GetItemID, item)
+          if okId and DS.Usable(vId) then id = tonumber(vId) end
+        end
+        if bo > 0 and q > 0 and id and DS.RecordPostedPrice then
+          DS.RecordPostedPrice(id, math.floor(bo / q + 0.5))
+        end
       end)
     end
     if type(C_AuctionHouse.PostCommodity) == "function" then
-      pcall(hooksecurefunc, C_AuctionHouse, "PostCommodity", function(item, _, quantity)
+      pcall(hooksecurefunc, C_AuctionHouse, "PostCommodity", function(item, _, quantity, unitPrice)
         local name = ItemLocName(item)
         local q = DS.Usable(quantity) and tonumber(quantity) or 1
         local detail = name and ("拍卖行上架 " .. name .. (q > 1 and (" ×" .. q) or "")) or "拍卖行上架押金"
         DS.NoteSpendHint("auction", detail)
+        local up = DS.Usable(unitPrice) and tonumber(unitPrice) or 0
+        local id = nil
+        if type(item) == "table" and type(C_Item) == "table" and type(C_Item.GetItemID) == "function" then
+          local okId, vId = pcall(C_Item.GetItemID, item)
+          if okId and DS.Usable(vId) then id = tonumber(vId) end
+        end
+        if up > 0 and id and DS.RecordPostedPrice then
+          DS.RecordPostedPrice(id, math.floor(up + 0.5))
+        end
       end)
     end
   end
@@ -6112,10 +6144,95 @@ function DS.OnAuctionEvent(event, arg1)
 end
 
 -- 获取资产当前真实市场单价（不打折、不用3天历史中位数，优先直接读取 Auctionator/TSM/GPH 最新当前价，其次内置扫描价）
+-- 记录玩家自己在拍卖行挂出的一口单价（铜），有效期 7 天，用于真实估价
+function DS.RecordPostedPrice(itemID, unitCopper, nowTime)
+  local id = tonumber(itemID)
+  local p = tonumber(unitCopper)
+  if not id or not p or p <= 0 or not DS.db then
+    return false
+  end
+  DS.db.ahPosted = DS.db.ahPosted or {}
+  local rk = (GetRealmName and GetRealmName()) or "default"
+  DS.db.ahPosted[rk] = DS.db.ahPosted[rk] or {}
+  DS.db.ahPosted[rk][id] = { price = math.floor(p + 0.5), at = nowTime or time() }
+  DS.priceCache[id] = nil
+  DS.marketCache[id] = nil
+  return true
+end
+
+-- 查询最近 maxAgeDays 天内自己真实拍卖成交的最近一笔单价（铜）
+function DS.LastSoldUnitPrice(itemID, maxAgeDays)
+  local id = tonumber(itemID)
+  if not id or not DS.db then return nil end
+  local cutoff = time() - (tonumber(maxAgeDays) or 30) * 86400
+  local bestAt, bestUnit = 0, nil
+  local function scan(charData)
+    for _, inc in ipairs((type(charData) == "table" and charData.incomes) or {}) do
+      if inc.kind == "auction" and tonumber(inc.itemID) == id and (tonumber(inc.amount) or 0) > 0 then
+        local at = tonumber(inc.at) or 0
+        if at >= cutoff and at >= bestAt then
+          local qty = math.max(1, tonumber(inc.qty) or 1)
+          bestAt = at
+          bestUnit = math.floor(tonumber(inc.amount) / qty + 0.5)
+        end
+      end
+    end
+  end
+  if type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do scan(cd) end
+  else
+    scan(DS.data)
+  end
+  return bestUnit
+end
+
+-- 查询自己手动指定价或最近 7 天内自己实际挂单价（优先手动价 -> 成交价 -> 挂单价）
+function DS.VerifiedItemPrice(itemID)
+  local id = tonumber(itemID)
+  if not id or not DS.db then return nil, nil end
+  local mp = DS.db.manualPrices and tonumber(DS.db.manualPrices[id]) or nil
+  if mp and mp > 0 then
+    return math.floor(mp + 0.5), "manual"
+  end
+  local sold = DS.LastSoldUnitPrice(id, 30)
+  if sold and sold > 0 then
+    return sold, "sold"
+  end
+  local rk = (GetRealmName and GetRealmName()) or "default"
+  local posted = DS.db.ahPosted and DS.db.ahPosted[rk] and DS.db.ahPosted[rk][id]
+  if type(posted) == "table" and tonumber(posted.price) and tonumber(posted.price) > 0 then
+    if time() - (tonumber(posted.at) or 0) <= 7 * 86400 then
+      return math.floor(tonumber(posted.price) + 0.5), "posted"
+    end
+  end
+  return nil, nil
+end
+
+function DS.SetManualPrice(itemID, copper)
+  local id = tonumber(itemID)
+  if not id or not DS.db then return false end
+  DS.db.manualPrices = DS.db.manualPrices or {}
+  local c = tonumber(copper)
+  if c and c > 0 then
+    DS.db.manualPrices[id] = math.floor(c + 0.5)
+  else
+    DS.db.manualPrices[id] = nil
+  end
+  DS.priceCache[id] = nil
+  DS.marketCache[id] = nil
+  DS.Refresh()
+  return true
+end
+
 function DS.CurrentAssetPrice(itemID)
   local id = tonumber(itemID)
   if not id then
     return nil, nil
+  end
+  -- 优先级 1：手动价 / 真实成交价 / 自己实际挂单价（最贴近真实可变现价格）
+  local vp, vsrc = DS.VerifiedItemPrice(id)
+  if vp and vp > 0 then
+    return vp, vsrc
   end
   local settings = DS.db and DS.db.settings
   local byAuction = not settings or settings.lootByAuction ~= false
@@ -7437,7 +7554,11 @@ function DS.AllValuables(allChars)
     if type(charData) ~= "table" then return end
     for _, v in ipairs(charData.valuables or {}) do
       local paid, partner = DS.FindValuableTradePaid(charData, v)
-      if charName or (paid and paid > 0 and not v.paid) then
+      local vp, vsrc = nil, nil
+      if not (paid and paid > 0) then
+        vp, vsrc = DS.VerifiedItemPrice(v.item)
+      end
+      if charName or (paid and paid > 0 and not v.paid) or (vp and vp > 0) then
         local copy = {}
         for k, val in pairs(v) do copy[k] = val end
         copy.raw = v
@@ -7446,6 +7567,10 @@ function DS.AllValuables(allChars)
           copy.paid = paid
           copy.partner = partner
           copy.from = "trade"
+        elseif vp and vp > 0 then
+          copy.price = vp
+          copy.v = math.floor(vp * (tonumber(v.n) or 1) + 0.5)
+          copy.from = vsrc
         end
         out[#out + 1] = copy
       else
@@ -7620,9 +7745,11 @@ local function DirectAuctionPrice(itemID)
   if type(tsm) == "table" and type(tsm.ToItemString) == "function" and type(tsm.GetCustomPriceValue) == "function" then
     local okS, itemStr = pcall(tsm.ToItemString, "item:" .. tostring(itemID))
     if okS and type(itemStr) == "string" then
-      local okP, p = pcall(tsm.GetCustomPriceValue, "DBMarket", itemStr)
-      if okP and type(p) == "number" and p > 0 then
-        return math.floor(p * 0.95 + 0.5), "tsm"
+      for _, key in ipairs({ "DBMinBuyout", "DBMarket" }) do
+        local okP, p = pcall(tsm.GetCustomPriceValue, key, itemStr)
+        if okP and type(p) == "number" and p > 0 then
+          return math.floor(p * 0.95 + 0.5), "tsm"
+        end
       end
     end
   end
@@ -7633,27 +7760,37 @@ local function DirectAuctionPrice(itemID)
   return nil, nil
 end
 
--- 一件东西“大概能卖多少”（铜）：拍卖行的一口价和保守估价里取高的。没有价格返回 nil
+-- 一件东西真实估价（铜）：优先手动价 -> 自己真实成交价 -> 自己实际挂单价 -> 拍卖行当前价（不专挑高价）-> 商人保底价
 function DS.MarketPrice(itemID)
   if DS.marketCache[itemID] ~= nil then
     return DS.marketCache[itemID] or nil
   end
+  local vp, vsrc = DS.VerifiedItemPrice(itemID)
+  if vp and vp > 0 then
+    DS.marketCache[itemID] = vp
+    DS.marketFrom[itemID] = vsrc
+    return vp
+  end
   local settings = DS.db and DS.db.settings
   local byAuction = not settings or settings.lootByAuction ~= false
-  local gph = rawget(_G, "GoldPerHour")
   local price, source
-  if byAuction and type(gph) == "table" and type(gph.GetNetPrice) == "function" then
-    local ok, p, from = pcall(gph.GetNetPrice, itemID)
-    if ok and type(p) == "number" and p > 0 then
-      price, source = p, type(from) == "string" and from or nil
-    end
-  end
-  if not price and byAuction then
+  if byAuction then
     price, source = DirectAuctionPrice(itemID)
   end
-  local safe = DS.ItemPrice(itemID)
-  if not price or (safe and safe > price) then
-    price, source = safe, DS.priceSource[itemID]
+  if not price and byAuction then
+    local gph = rawget(_G, "GoldPerHour")
+    if type(gph) == "table" and type(gph.GetNetPrice) == "function" then
+      local ok, p, from = pcall(gph.GetNetPrice, itemID)
+      if ok and type(p) == "number" and p > 0 then
+        price, source = p, type(from) == "string" and from or "auction"
+      end
+    end
+  end
+  if not price then
+    local sell = DS.VendorPrice(itemID)
+    if sell and sell > 0 then
+      price, source = sell, "vendor"
+    end
   end
   DS.marketCache[itemID] = price or false
   DS.marketFrom[itemID] = source
@@ -7873,25 +8010,32 @@ end
 DS.SCOPE_LABEL = { run = "本次", today = "今天", week = "本周", month = "本月", dungeon = "这个副本", all = "合计" }
 DS.SCOPE_ORDER = { "run", "today", "week", "month", "dungeon", "all" }
 
--- 一件东西值多少钱（铜）：装了打金计算器就用它的拍卖行价，否则用商人收购价。没有价格返回 nil
+-- 一件东西值多少钱（铜）：优先手动价 / 真实成交价 / 自己挂单价，次选拍卖行当前价，最后商人保底价
 function DS.ItemPrice(itemID)
   if DS.priceCache[itemID] ~= nil then
     return DS.priceCache[itemID] or nil
   end
+  local vp, vsrc = DS.VerifiedItemPrice(itemID)
+  if vp and vp > 0 then
+    DS.priceCache[itemID] = vp
+    DS.priceSource[itemID] = vsrc
+    return vp
+  end
   local price, source
   local settings = DS.db and DS.db.settings
   local byAuction = not settings or settings.lootByAuction ~= false
-  local gph = rawget(_G, "GoldPerHour")
-  -- 用打金计算器“卖得掉的估价”（挂得少的不算、和最近几天的最低价比、不低于商人价），老版本的打金计算器没有这个函数就用它的净价
-  local sale = byAuction and type(gph) == "table" and (type(gph.GetSalePrice) == "function" and gph.GetSalePrice or gph.GetNetPrice) or nil
-  if type(sale) == "function" then
-    local ok, p, from = pcall(sale, itemID)
-    if ok and type(p) == "number" and p > 0 then
-      price, source = p, type(from) == "string" and from or nil
-    end
+  if byAuction then
+    price, source = DirectAuctionPrice(itemID)
   end
   if not price and byAuction then
-    price, source = DirectAuctionPrice(itemID)
+    local gph = rawget(_G, "GoldPerHour")
+    local sale = type(gph) == "table" and (type(gph.GetSalePrice) == "function" and gph.GetSalePrice or gph.GetNetPrice) or nil
+    if type(sale) == "function" then
+      local ok, p, from = pcall(sale, itemID)
+      if ok and type(p) == "number" and p > 0 then
+        price, source = p, type(from) == "string" and from or nil
+      end
+    end
   end
   if not price then
     local sell = DS.VendorPrice(itemID)
@@ -7946,7 +8090,7 @@ function DS.ResolveItemText(text)
 end
 
 -- 价钱是按什么算的（/chgs diag 里写给人看的）
-DS.PRICE_LABEL = { manual = "手动价", auction = "拍卖行", auctionator = "拍卖行", tsm = "TSM", ch_ah = "内置扫描", vendor = "商人", epic = "紫装" }
+DS.PRICE_LABEL = { manual = "手动价", sold = "成交价", posted = "挂单价", auction = "拍卖行", auctionator = "拍卖行", tsm = "TSM", ch_ah = "内置扫描", vendor = "商人", epic = "紫装", trade = "交易价" }
 
 -- 返回当前“拾取参考”的估价来源说明，避免玩家误解
 function DS.TouchAuctionSeen(nowTime)
@@ -9932,6 +10076,49 @@ function DS.Slash(input)
       DS.Print("自检完成：没有发现异常资产快照或失效银行基准。")
     end
     DS.Refresh()
+  elseif cmd == "price" then
+    local clearName = rest:match("^clear%s+(.+)$")
+    if clearName then
+      local cid = tonumber(clearName:match("|Hitem:(%d+)")) or tonumber(clearName)
+      if not cid and DS.data and type(DS.data.valuables) == "table" then
+        for _, v in ipairs(DS.data.valuables) do
+          if (DS.ItemName(v.item) or ""):find(clearName, 1, true) then cid = tonumber(v.item); break end
+        end
+      end
+      if cid then
+        DS.SetManualPrice(cid, nil)
+        DS.Print("已清除 " .. DS.ItemName(cid) .. " 的手动估价，恢复按成交价/挂单价/拍卖行当前价计算。")
+      else
+        DS.Print("未找到要清除的物品：" .. tostring(clearName))
+      end
+      return
+    end
+    local target, goldStr = rest:match("^(.-)%s+(%d+%.?%d*)$")
+    if not target or target == "" then
+      DS.Print("用法：/chgs price 物品名或ID 金币（如 /chgs price 骨火 354）；清除用 /chgs price clear 物品名")
+      return
+    end
+    local id = tonumber(target:match("|Hitem:(%d+)")) or tonumber(target)
+    if not id then
+      local t = DS.Trim(target)
+      for _, tbl in ipairs({ DS.data and DS.data.valuables or {}, DS.data and DS.data.incomes or {} }) do
+        for _, rec in ipairs(tbl) do
+          local cand = tonumber(rec.item or rec.itemID)
+          if cand then
+            local nm = DS.ItemName(cand) or ""
+            if nm:find(t, 1, true) then id = cand; break end
+          end
+        end
+        if id then break end
+      end
+    end
+    if not id then
+      DS.Print("未找到物品：" .. tostring(target) .. "，可拖入物品链接或直接填物品ID（如 /chgs price 1168 354）。")
+      return
+    end
+    local gold = tonumber(goldStr) or 0
+    DS.SetManualPrice(id, math.floor(gold * 10000 + 0.5))
+    DS.Print(string.format("已将 %s 的参考估价设为 %s（优先级高于拍卖行扫描价）。", DS.ItemName(id), DS.Money(math.floor(gold * 10000 + 0.5))))
   elseif cmd == "scan" then
     DS.StartAHScan()
   elseif cmd == "boss" then

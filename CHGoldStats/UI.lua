@@ -1960,9 +1960,15 @@ local function ValuableTip(v)
     lines[#lines + 1] = string.format("在%s拾到 %d 件", v.name or "副本", v.n or 1)
     if v.from == "epic" then
       lines[#lines + 1] = string.format("紫色品质默认收录（参考保底价 %s，可在设置中关闭）", DS.Money(v.price or 0))
+    elseif v.from == "sold" then
+      lines[#lines + 1] = string.format("按真实成交价计算：%s（一共 %s）", DS.Money(v.price or 0), DS.Money(v.v or 0))
+    elseif v.from == "posted" then
+      lines[#lines + 1] = string.format("按自己拍卖行挂单价计算：%s（一共 %s）", DS.Money(v.price or 0), DS.Money(v.v or 0))
+    elseif v.from == "manual" then
+      lines[#lines + 1] = string.format("按手动指定价计算：%s（一共 %s）", DS.Money(v.price or 0), DS.Money(v.v or 0))
     else
       lines[#lines + 1] = string.format("一件估价 %s（%s），一共 %s", DS.Money(v.price or 0), DS.PRICE_LABEL[v.from] or "估价", DS.Money(v.v or 0))
-      lines[#lines + 1] = "估价来源：Auctionator / TSM 拍卖行扫描价（仅供参考，不计入真实收入）"
+      lines[#lines + 1] = "估价顺序：成交价 > 挂单价 > 拍卖行当前价 > 商人价（仅供参考）"
     end
   end
   lines[#lines + 1] = C.dim .. "左键点击：查看物品详情  ·  Shift + 右键：删除此条记录|r"
