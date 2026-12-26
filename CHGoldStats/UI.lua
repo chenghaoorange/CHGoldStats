@@ -2839,6 +2839,14 @@ local function RefreshTop(run)
     main.topTime:SetText(C.gold .. DS.Clock(f.secs) .. "|r")
     main.topCoin:SetText(CoinText(f.real))
     main.topInfo:SetText(Info(f, run.bosses))
+    if main.topCard then
+      main.topCard.tip = {
+        C.gold .. DS.RunTitle(run) .. "|r " .. C.green .. "（进行中）|r",
+        string.format("用时：%s   收入：%s+%s|r   参考：%s+%s|r", DS.Clock(f.secs), C.green, DS.Money(f.real), C.gold, DS.Money(f.loot or 0)),
+        string.format("首领：%d", run.bosses or 0),
+        C.dim .. "左键点击查看本次副本收支、掉落与首领详情|r",
+      }
+    end
   else
     local rec = DS.last or DS.data.runs[#DS.data.runs]
     if rec then
@@ -2851,6 +2859,14 @@ local function RefreshTop(run)
       main.topTime:SetText(C.gold .. DS.Clock(rec.secs) .. "|r")
       main.topCoin:SetText(CoinText(f.real))
       main.topInfo:SetText(Info(f, rec.bosses))
+      if main.topCard then
+        main.topCard.tip = {
+          C.gold .. DS.RunTitle(rec) .. "|r " .. C.dim .. date("%m-%d %H:%M", rec.at) .. "|r",
+          string.format("用时：%s   收入：%s+%s|r   参考：%s+%s|r", DS.Clock(rec.secs), C.green, DS.Money(f.real), C.gold, DS.Money(f.loot or 0)),
+          string.format("首领：%d", rec.bosses or 0),
+          C.dim .. "左键点击查看本次副本收支、掉落与首领详情|r",
+        }
+      end
     else
       main.topName:SetText(C.grey .. "还没有打过副本|r")
       main.topState:SetText("")
@@ -2860,6 +2876,9 @@ local function RefreshTop(run)
       main.topTime:SetText(C.dim .. "--:--|r")
       main.topCoin:SetText("")
       main.topInfo:SetText("进本后自动开始计时")
+      if main.topCard then
+        main.topCard.tip = { "进本后自动开始计时，完成后可点击查看收支明细" }
+      end
     end
   end
 end
@@ -3237,7 +3256,7 @@ local function ModalPanel(name, width, height, title, posKey)
   hdr:SetPoint("TOPRIGHT", f, "TOPRIGHT", -3, -3)
   hdr:SetHeight(36)
   Rule(f, 3, 39, width - 6, C.accent[1], C.accent[2], C.accent[3], 0.45)
-  AddText(f, title, 16, 11, width - 64, 22, FS_SECTION)
+  f.title = AddText(f, title, 16, 11, width - 64, 22, FS_SECTION)
   local close = Button(f, "X", 30, 24, function()
     f:Hide()
   end)
@@ -3261,6 +3280,7 @@ end
 -- 打开任一二级分析弹窗时自动隐藏其他同类弹窗，避免屏幕叠窗
 local function CloseOtherSubModals(keepKey)
   if keepKey ~= "unsold" and unsoldFrame and unsoldFrame:IsShown() then unsoldFrame:Hide() end
+  if keepKey ~= "runDetail" and UI.runDetailFrame and UI.runDetailFrame:IsShown() then UI.runDetailFrame:Hide() end
   if keepKey ~= "bank" and bankFrame and bankFrame:IsShown() then bankFrame:Hide() end
   if keepKey ~= "craft" and UI.craftFrame and UI.craftFrame:IsShown() then UI.craftFrame:Hide() end
   if keepKey ~= "gph" and UI.gphFrame and UI.gphFrame:IsShown() then UI.gphFrame:Hide() end
@@ -3672,6 +3692,9 @@ function UI.RefreshMain()
   end
   if unsoldFrame and unsoldFrame:IsShown() and RefreshUnsoldUI then
     RefreshUnsoldUI()
+  end
+  if UI.runDetailFrame and UI.runDetailFrame:IsShown() and UI.RefreshRunDetail then
+    UI.RefreshRunDetail()
   end
   if bankFrame and bankFrame:IsShown() and RefreshBankUI then
     RefreshBankUI()
@@ -4087,6 +4110,362 @@ function UI.ShowUnsold(initialTab)
   RefreshUnsoldUI()
   unsoldFrame:Show()
   return unsoldFrame
+end
+
+-- 本次副本收支明细弹窗：点击主窗口右上角「当前/最近副本」卡片弹出
+-- 支持 4 个页签：收支流水 / 收入明细 / 支出明细 / 拾取与首领
+UI.runDetailState = UI.runDetailState or { tab = "all", page = 1, target = nil, isLive = false }
+
+local function CollectRunCash(target, isLive, now)
+  local startAt = target.startedAt or target.at or 0
+  local secs = isLive and DS.Elapsed(target) or (target.secs or 0)
+  local endAt = isLive and now or (target.endAt or (startAt + secs))
+  local runName = target.name or ""
+  local vendorWin = math.max(60, tonumber(DS.db and DS.db.settings and DS.db.settings.vendorWindow) or 300)
+  local incs, exps = {}, {}
+  local incSum, expSum = 0, 0
+  local function match(rec)
+    local at = tonumber(rec and rec.at) or 0
+    if at <= 0 then return false end
+    if at >= startAt - 5 and at <= endAt + 15 then
+      return true
+    end
+    if runName ~= "" and rec.zone == runName and at >= startAt - 5 and at <= endAt + vendorWin then
+      return true
+    end
+    return false
+  end
+  for _, rec in ipairs(DS.data and DS.data.incomes or {}) do
+    if match(rec) then
+      incs[#incs + 1] = rec
+      incSum = incSum + (tonumber(rec.amount) or 0)
+    end
+  end
+  for _, rec in ipairs(DS.data and DS.data.expenses or {}) do
+    if match(rec) then
+      exps[#exps + 1] = rec
+      expSum = expSum + (tonumber(rec.amount) or 0)
+    end
+  end
+  return incs, exps, incSum, expSum, startAt, endAt, secs
+end
+
+local function CollectRunLootAndBoss(target, isLive)
+  local items = {}
+  if isLive then
+    for id, cnt in pairs(target.items or {}) do
+      local n = tonumber(cnt) or 0
+      if n > 0 then
+        local unit = (DS.ItemPrice and DS.ItemPrice(id)) or (DS.MarketPrice and DS.MarketPrice(id)) or 0
+        items[#items + 1] = {
+          kind = "item",
+          id = tonumber(id) or id,
+          count = n,
+          total = unit * n,
+          unit = unit,
+        }
+      end
+    end
+  else
+    for _, it in ipairs(target.items or {}) do
+      if type(it) == "table" and it[1] then
+        local n = tonumber(it[2]) or 1
+        local tot = tonumber(it[3]) or 0
+        items[#items + 1] = {
+          kind = "item",
+          id = tonumber(it[1]) or it[1],
+          count = n,
+          total = tot,
+          unit = n > 0 and math.floor(tot / n + 0.5) or tot,
+        }
+      end
+    end
+  end
+  table.sort(items, function(a, b)
+    if (a.total or 0) ~= (b.total or 0) then
+      return (a.total or 0) > (b.total or 0)
+    end
+    return (a.count or 0) > (b.count or 0)
+  end)
+  local bosses = {}
+  if type(target.bossKills) == "table" and #target.bossKills > 0 then
+    for _, bk in ipairs(target.bossKills) do
+      bosses[#bosses + 1] = {
+        kind = "boss",
+        name = bk.name or bk.boss or "首领",
+        secs = tonumber(bk.secs) or 0,
+        isRecord = bk.isRecord == true,
+      }
+    end
+  elseif type(target.bossNames) == "table" and #target.bossNames > 0 then
+    for _, bn in ipairs(target.bossNames) do
+      bosses[#bosses + 1] = { kind = "boss", name = tostring(bn), secs = 0, isRecord = false }
+    end
+  end
+  return items, bosses
+end
+
+UI.RefreshRunDetail = function()
+  local f = UI.runDetailFrame
+  local st = UI.runDetailState
+  if not f or not DS.data then return end
+  local target = st.target
+  local isLive = st.isLive and (DS.data.current == target)
+  if not target then
+    if DS.data.current then
+      target = DS.data.current
+      isLive = true
+    else
+      target = DS.last or (DS.data.runs and DS.data.runs[#DS.data.runs]) or nil
+      isLive = false
+    end
+    st.target, st.isLive = target, isLive
+  end
+  if not target then
+    f:Hide()
+    return
+  end
+  local now = time()
+  local incs, exps, incSum, expSum, startAt, endAt, secs = CollectRunCash(target, isLive, now)
+  local figs = DS.Figures(target, secs)
+  local realInc = math.max(figs.real or 0, incSum)
+  local net = realInc - expSum
+  local gph = secs >= 60 and math.floor(realInc * 3600 / secs + 0.5) or 0
+  local lootItems, bossRows = CollectRunLootAndBoss(target, isLive)
+
+  local stateTag = isLive and (C.green .. "（进行中）|r") or (C.dim .. "（已结束）|r")
+  if f.title then
+    f.title:SetText(C.gold .. DS.RunTitle(target) .. "|r " .. stateTag)
+  end
+  f.summary:SetText(string.format(
+    "用时 %s%s|r   收入 %s+%s|r   支出 %s-%s|r   净余 %s   拾取参考 %s+%s|r",
+    C.gold, DS.Clock(secs),
+    C.green, DS.Money(realInc),
+    C.red, DS.Money(expSum),
+    CoinText(net),
+    C.gold, DS.Money(figs.loot or 0)))
+  local timeSpan = string.format("%s ～ %s", date("%m-%d %H:%M", startAt), isLive and "至今" or date("%H:%M", endAt))
+  local detailParts = {
+    timeSpan,
+    string.format("直接拾取 %s", DS.Money(figs.coin or 0)),
+  }
+  if (figs.quest or 0) > 0 then
+    detailParts[#detailParts + 1] = string.format("任务 %s", DS.Money(figs.quest))
+  end
+  if gph > 0 then
+    detailParts[#detailParts + 1] = string.format("时薪 %s/时", DS.Money(gph))
+  end
+  detailParts[#detailParts + 1] = string.format("首领 %d", tonumber(target.bosses) or #bossRows)
+  f.subSummary:SetText(C.dim .. table.concat(detailParts, "  ·  ") .. "|r")
+
+  if f.tabs then
+    local counts = {
+      all = #incs + #exps,
+      income = #incs,
+      expense = #exps,
+      loot = #lootItems + #bossRows,
+    }
+    local names = {
+      all = "收支流水",
+      income = "收入明细",
+      expense = "支出明细",
+      loot = "拾取与首领",
+    }
+    for _, td in ipairs(f.tabs) do
+      local active = (td.key == st.tab)
+      local txt = string.format("%s (%d)", names[td.key], counts[td.key] or 0)
+      td:SetText(active and (C.gold .. txt .. "|r") or txt)
+      if td.label and td.label.SetTextColor then
+        td.label:SetTextColor(active and 1 or 0.78, active and 0.82 or 0.82, active and 0.18 or 0.88, 1)
+      end
+      if td.underline then
+        td.underline:SetShown(active)
+      end
+    end
+  end
+
+  local list = {}
+  if st.tab == "loot" then
+    for _, b in ipairs(bossRows) do list[#list + 1] = b end
+    for _, it in ipairs(lootItems) do list[#list + 1] = it end
+    f.tipLine:SetText(C.dim .. "上方显示首领击杀耗时 · 下方按估价降序显示掉落，左键物品看属性|r")
+  else
+    if st.tab == "all" or st.tab == "income" then
+      for _, rec in ipairs(incs) do
+        list[#list + 1] = { isIncome = true, rec = rec, at = rec.at or 0 }
+      end
+    end
+    if st.tab == "all" or st.tab == "expense" then
+      for _, rec in ipairs(exps) do
+        list[#list + 1] = { isIncome = false, rec = rec, at = rec.at or 0 }
+      end
+    end
+    table.sort(list, function(a, b) return (a.at or 0) > (b.at or 0) end)
+    f.tipLine:SetText(C.dim .. "汇总本趟起止时段内（含出本后同图卖店/修装）的真实逐笔收支 · 悬停看详情|r")
+  end
+
+  local pages = math.max(1, math.ceil(#list / UNSOLD_ROWS))
+  if st.page > pages then st.page = pages end
+  if st.page < 1 then st.page = 1 end
+  local startIdx = (st.page - 1) * UNSOLD_ROWS
+  for i = 1, UNSOLD_ROWS do
+    local row = f.rows[i]
+    local entry = list[startIdx + i]
+    if entry then
+      row.tip, row.itemID, row.cashEntry = nil, nil, nil
+      if st.tab == "loot" then
+        if entry.kind == "boss" then
+          row.time:SetText(C.orange .. "首领|r")
+          row.cat:SetText(entry.isRecord and (C.gold .. "★新纪录|r") or (C.dim .. "击杀|r"))
+          row.name:SetText(C.white .. entry.name .. "|r")
+          row.price:SetText((entry.secs or 0) > 0 and (C.gold .. DS.Clock(entry.secs) .. "|r") or (C.dim .. "--:--|r"))
+        else
+          row.itemID = entry.id
+          row.time:SetText(C.blue .. "掉落|r")
+          row.cat:SetText(C.dim .. ("×" .. tostring(entry.count or 1)) .. "|r")
+          row.name:SetText(DS.ItemName(entry.id))
+          row.price:SetText((entry.total or 0) > 0 and (C.gold .. DS.Money(entry.total) .. "|r") or (C.dim .. "无估价|r"))
+          row.tip = {
+            DS.ItemName(entry.id) .. string.format(" ×%d", entry.count or 1),
+            (entry.unit or 0) > 0 and ("参考单价：" .. DS.Money(entry.unit)) or "暂无估价",
+            (entry.total or 0) > 0 and ("合计参考：" .. DS.Money(entry.total)) or "",
+            C.dim .. "左键点击查看物品属性|r",
+          }
+        end
+      else
+        local rec = entry.rec
+        local isInc = entry.isIncome
+        local label = isInc and (DS.INCOME_LABEL[rec.kind] or "其他收入") or (DS.EXPENSE_LABEL[rec.kind] or "其他花费")
+        local col = isInc and C.green or C.red
+        row.cashEntry = entry
+        row.itemID = ExtractCashItemID(rec)
+        row.time:SetText(C.dim .. date("%H:%M", rec.at or now) .. "|r")
+        row.cat:SetText(col .. label .. "|r")
+        row.name:SetText(DS.ResolveItemText(rec.detail or label))
+        row.price:SetText(CoinText(isInc and (rec.amount or 0) or -(rec.amount or 0)))
+        row.tip = isInc and IncomeTip(rec) or ExpenseTip(rec)
+      end
+      row:Show()
+    else
+      row.tip, row.itemID, row.cashEntry = nil, nil, nil
+      row:Hide()
+    end
+  end
+
+  if #list == 0 then
+    if st.tab == "loot" then
+      f.empty:SetText(C.dim .. "本趟暂无掉落或首领记录|r")
+    elseif st.tab == "income" then
+      f.empty:SetText(C.dim .. "本趟时段内暂无逐笔收入记录|r")
+    elseif st.tab == "expense" then
+      f.empty:SetText(C.dim .. "本趟时段内暂无支出记录|r")
+    else
+      f.empty:SetText(C.dim .. "本趟时段内暂无逐笔收支记录|r")
+    end
+    f.empty:Show()
+  else
+    f.empty:Hide()
+  end
+  if f.prevBtn.SetEnabled then f.prevBtn:SetEnabled(st.page > 1) end
+  if f.nextBtn.SetEnabled then f.nextBtn:SetEnabled(st.page < pages) end
+  f.pageTxt:SetText(string.format("%d/%d", st.page, pages))
+end
+
+function UI.ShowRunDetail(runOrRec, isLive)
+  if not DS.data then return nil end
+  local target = runOrRec
+  local live = isLive == true
+  if not target then
+    if DS.data.current then
+      target, live = DS.data.current, true
+    else
+      target, live = DS.last or (DS.data.runs and DS.data.runs[#DS.data.runs]), false
+    end
+  end
+  if not target then
+    DS.Print("还没有副本记录可查看。")
+    return nil
+  end
+  UI.runDetailState.target = target
+  UI.runDetailState.isLive = live
+  UI.runDetailState.tab = "all"
+  UI.runDetailState.page = 1
+  if not UI.runDetailFrame then
+    local f = ModalPanel("CHGoldStatsRunDetailFrame", 640, 486, C.gold .. "本次副本收支|r", "runDetailPos")
+    f.summary = AddText(f, "", 18, 44, 604, 20, FS_SMALL)
+    f.subSummary = AddText(f, "", 18, 66, 604, 18, FS_SMALL)
+    f.tabs = {}
+    local defs = {
+      { key = "all", text = "收支流水", x = 18 },
+      { key = "income", text = "收入明细", x = 148 },
+      { key = "expense", text = "支出明细", x = 278 },
+      { key = "loot", text = "拾取与首领", x = 408 },
+    }
+    for _, td in ipairs(defs) do
+      local tb = Button(f, td.text, 122, 24, function()
+        UI.runDetailState.tab = td.key
+        UI.runDetailState.page = 1
+        UI.RefreshRunDetail()
+      end)
+      tb:SetPoint("TOPLEFT", f, "TOPLEFT", td.x, -92)
+      tb.key = td.key
+      local ul = tb:CreateTexture(nil, "OVERLAY")
+      ul:SetPoint("BOTTOMLEFT", tb, "BOTTOMLEFT", 6, 1)
+      ul:SetPoint("BOTTOMRIGHT", tb, "BOTTOMRIGHT", -6, 1)
+      ul:SetHeight(2)
+      ul:SetColorTexture(1, 0.82, 0.18, 1)
+      ul:Hide()
+      tb.underline = ul
+      f.tabs[#f.tabs + 1] = tb
+    end
+    f.tipLine = AddText(f, "", 18, 122, 604, 18, FS_SMALL)
+    Rule(f, 18, 144, 604, C.border[1], C.border[2], C.border[3], 0.35)
+    f.rows = {}
+    for i = 1, UNSOLD_ROWS do
+      local y = 152 + (i - 1) * 27
+      local row = CreateFrame("Frame", nil, f)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -y)
+      row:SetSize(604, 24)
+      row:EnableMouse(true)
+      row:SetScript("OnEnter", function(self)
+        if self.tip then ShowTip(self) end
+      end)
+      row:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
+      end)
+      row:SetScript("OnMouseUp", function(_, btn)
+        if btn == "LeftButton" and row.itemID then
+          OpenItemPopup(row.itemID)
+        end
+      end)
+      row.time = AddText(row, "", 0, 3, 46, 18, FS_SMALL)
+      row.cat = AddText(row, "", 48, 3, 76, 18, FS_SMALL)
+      row.name = AddText(row, "", 128, 3, 332, 18, FS_SMALL)
+      row.price = AddText(row, "", 466, 3, 134, 18, FS_SMALL, "RIGHT")
+      f.rows[i] = row
+    end
+    f.empty = AddText(f, "", 18, 260, 604, 24, FS_SMALL, "CENTER")
+    f.prevBtn = Button(f, "上一页", 64, 24, function()
+      UI.runDetailState.page = math.max(1, UI.runDetailState.page - 1)
+      UI.RefreshRunDetail()
+    end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 14)
+    f.pageTxt = AddText(f, "1/1", 88, 448, 56, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 64, 24, function()
+      UI.runDetailState.page = UI.runDetailState.page + 1
+      UI.RefreshRunDetail()
+    end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 150, 14)
+    BindWheelPaging(f, function(step)
+      UI.runDetailState.page = math.max(1, UI.runDetailState.page + step)
+      UI.RefreshRunDetail()
+    end)
+    UI.runDetailFrame = f
+  end
+  CloseOtherSubModals("runDetail")
+  UI.RefreshRunDetail()
+  UI.runDetailFrame:Show()
+  return UI.runDetailFrame
 end
 
 -- 银行/邮箱高价值物品物价波动与材料总价值监控弹窗
@@ -5454,18 +5833,27 @@ local function BuildMain()
     AttachTip(tc, TodayBarHoverLines)
   end
 
-  -- 卡片 3：当前/上一次刷本状态卡片（x=608..890, w=282, h=100，点击直达历史页签）
+  -- 卡片 3：当前/上一次刷本状态卡片（x=608..890, w=282, h=100，点击弹出本次副本收支明细）
   local top = CreateFrame("Button", nil, main)
+  main.topCard = top
   top:SetSize(282, Y.H_TOP)
   top:SetPoint("TOPLEFT", main, "TOPLEFT", 608, -Y.TOP)
   Shade(top, C.box[1], C.box[2], C.box[3], C.box[4])
   ThinBorder(top, C.border[1], C.border[2], C.border[3], 0.45)
-  top:SetScript("OnClick", DS.Try("切历史记录", function()
-    if tab ~= "history" then
+  top:SetScript("OnClick", DS.Try("本次副本收支", function()
+    if DS.data and (DS.data.current or DS.last or (DS.data.runs and #DS.data.runs > 0)) then
+      UI.ShowRunDetail()
+    elseif tab ~= "history" then
       tab = "history"
       ApplyTab()
       UI.RefreshMain()
     end
+  end))
+  top:SetScript("OnEnter", DS.Try("副本卡片提示", function(self)
+    if self.tip then ShowTip(self) end
+  end))
+  top:SetScript("OnLeave", DS.Try("副本卡片提示", function()
+    HideTip()
   end))
   main.topAccent = top:CreateTexture(nil, "OVERLAY")
   main.topAccent:SetPoint("TOPLEFT", top, "TOPLEFT", 0, 0)
