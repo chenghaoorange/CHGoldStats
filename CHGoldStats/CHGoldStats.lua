@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.17"
+  return "2.4.18"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -587,6 +587,11 @@ function DS.OnLogin()
   DS.BackfillValuables()
   if DS.BackfillCraftCosts then
     DS.BackfillCraftCosts()
+  end
+  -- v2.4.18 一次性历史脏数据自检与清洗：修正漏算现金的旧资产快照、剔除 cash=0 假快照、清理陈年银行基准
+  if DS.AuditAndCleanOldData and not DS.db.dataCleanV2418 then
+    DS.db.dataCleanV2418 = true
+    DS.AuditAndCleanOldData(false)
   end
   -- 自动归档清理：每 7 天最多自动执行一次，将超过 90 天的零散明细压缩为按天统计
   if DS.ArchiveOldRecords and (not DS.db.lastArchiveAt or (now - DS.db.lastArchiveAt) >= 7 * 86400) then
@@ -6406,7 +6411,8 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
   local function latestLedgerMoney(charData)
     if charData == DS.data then
       local cur = GetMoneySafe()
-      if cur ~= nil then return cur end
+      if cur ~= nil and cur > 0 then return cur end
+      if DS.lastMoney and DS.lastMoney > 0 then return DS.lastMoney end
     end
     local latestDay, latestMoney = nil, 0
     for dayKey, l in pairs((type(charData) == "table" and type(charData.ledger) == "table") and charData.ledger or {}) do
@@ -6415,7 +6421,14 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
         latestMoney = tonumber(l.lastMoney) or 0
       end
     end
-    return latestMoney
+    if latestMoney > 0 then
+      return latestMoney
+    end
+    if charData == DS.data then
+      local cur = GetMoneySafe()
+      if cur ~= nil then return cur end
+    end
+    return 0
   end
   local function mergeChar(charData, charKey)
     if type(charData) ~= "table" then return end
@@ -6681,9 +6694,17 @@ function DS.RecordAssetSnapshot(now, force)
   local total = (bs and bs.totalAssetsValue) or 0
   local cash = (bs and bs.cashGold) or 0
   local items = math.max(0, total - cash)
+  local prevSnap = snaps[day]
+  -- 防止下线/切图过渡态漏算现金覆盖掉当天已有正常快照
+  if total <= 0 then
+    return prevSnap
+  end
+  if prevSnap and (tonumber(prevSnap.cash) or 0) >= 10000 and cash == 0 then
+    return prevSnap
+  end
   snaps[day] = {
     day = day,
-    total = total,
+    total = cash + items,
     cash = cash,
     items = items,
     at = now,
@@ -6698,16 +6719,109 @@ function DS.RecordAssetSnapshot(now, force)
   return snaps[day]
 end
 
+-- 全面自检并清理历史脏数据（旧版 GetMoney() 临时返回 0 造成的缺现金快照 / cash=0 假快照 / 陈年银行基准）
+function DS.AuditAndCleanOldData(silent)
+  if not DS.db then
+    return 0, 0
+  end
+  local snaps = DS.db.assetSnapshots
+  local fixedSnaps, removedSnaps, cleanedBank = 0, 0, 0
+  if type(snaps) == "table" then
+    local chars = (type(DS.db.chars) == "table" and DS.db.chars) or {}
+    local toRemove = {}
+    for day, snap in pairs(snaps) do
+      if type(day) == "string" and type(snap) == "table" then
+        local sCash = tonumber(snap.cash) or 0
+        local sItems = tonumber(snap.items) or 0
+        local sTotal = tonumber(snap.total) or (sCash + sItems)
+        if sItems <= 0 and sTotal > sCash then
+          sItems = sTotal - sCash
+        end
+        -- 汇总该日所有角色在台账中记录的真实余额（至少有台账记录的角色才累加）
+        local ledgerCash, ledgerCount = 0, 0
+        for _, cd in pairs(chars) do
+          local l = type(cd) == "table" and type(cd.ledger) == "table" and cd.ledger[day]
+          if type(l) == "table" and tonumber(l.lastMoney) and tonumber(l.lastMoney) > 0 then
+            ledgerCash = ledgerCash + tonumber(l.lastMoney)
+            ledgerCount = ledgerCount + 1
+          end
+        end
+        if sCash == 0 and sTotal > 0 then
+          if ledgerCash > 0 then
+            snap.cash = ledgerCash
+            snap.items = sItems
+            snap.total = ledgerCash + sItems
+            fixedSnaps = fixedSnaps + 1
+          else
+            toRemove[#toRemove + 1] = day
+          end
+        elseif ledgerCount > 0 and ledgerCash > sCash + 10000 then
+          -- 历史快照明显漏算了某个角色的现金余额（例如下线瞬间读到了 0），按真实台账之和回填校正
+          snap.cash = ledgerCash
+          snap.items = sItems
+          snap.total = ledgerCash + sItems
+          fixedSnaps = fixedSnaps + 1
+        elseif sTotal ~= sCash + sItems then
+          snap.items = sItems
+          snap.total = sCash + sItems
+          fixedSnaps = fixedSnaps + 1
+        end
+      end
+    end
+    for _, day in ipairs(toRemove) do
+      snaps[day] = nil
+      removedSnaps = removedSnaps + 1
+    end
+  end
+  -- 清理所有角色中已不在银行/邮箱的陈年涨跌基准
+  if type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" and type(cd.bankPriceSnap) == "table" then
+        local stored = {}
+        if type(cd.bank) == "table" and type(cd.bank.items) == "table" then
+          for sid, q in pairs(cd.bank.items) do
+            local id = tonumber(sid)
+            if id and (tonumber(q) or 0) > 0 then stored[id] = true end
+          end
+        end
+        if type(cd.mail) == "table" and type(cd.mail.items) == "table" then
+          for sid, q in pairs(cd.mail.items) do
+            local id = tonumber(sid)
+            if id and (tonumber(q) or 0) > 0 then stored[id] = true end
+          end
+        end
+        for sid in pairs(cd.bankPriceSnap) do
+          local id = tonumber(sid)
+          if not id or not stored[id] then
+            cd.bankPriceSnap[sid] = nil
+            cleanedBank = cleanedBank + 1
+          end
+        end
+      end
+    end
+  end
+  -- 刷新一条准确的今日快照
+  if DS.ready and DS.data then
+    DS.RecordAssetSnapshot(time(), true)
+  end
+  if not silent and (fixedSnaps > 0 or removedSnaps > 0 or cleanedBank > 0) then
+    DS.Print(string.format("已自动清理旧版异常数据：校正快照 %d 天、移除假快照 %d 天、清理失效银行基准 %d 项。",
+      fixedSnaps, removedSnaps, cleanedBank))
+  end
+  return fixedSnaps, removedSnaps, cleanedBank
+end
+
 -- 查询最近 days 天（默认 7 天，支持 30 天）的全账号净值趋势及涨跌对比
 function DS.AssetTrend(days, now)
   days = (tonumber(days) == 30) and 30 or 7
   now = now or time()
   local snaps = (DS.db and DS.db.assetSnapshots) or {}
   local todayKey = date("%Y-%m-%d", now)
-  local liveTotal
+  local liveTotal, liveCash
   if DS.ready and DS.data then
     local bs = DS.BankSummary(true)
     liveTotal = bs and bs.totalAssetsValue or nil
+    liveCash = bs and bs.cashGold or nil
   end
   local points = {}
   local firstValid, lastValid, prevValid = nil, nil, nil
@@ -6724,8 +6838,11 @@ function DS.AssetTrend(days, now)
       items = tonumber(snap.items) or math.max(0, val - cash)
       hasData = true
     end
-    if key == todayKey and liveTotal ~= nil and (not snap or liveTotal ~= val) then
+    if key == todayKey and liveTotal ~= nil then
+      -- 同步更新实时总资产、现金与物品，确保悬停中「现金 + 物品 = 总资产」分毫不差
       val = liveTotal
+      cash = liveCash or cash
+      items = math.max(0, val - cash)
       hasData = true
     end
     local deltaPrev = nil
@@ -9809,6 +9926,12 @@ function DS.Slash(input)
     else
       DS.Print("当前没有正在进行的野外 Farm 统计（在野外拾取金币或物品会自动开始）。")
     end
+  elseif cmd == "clean" then
+    local f, rm, cb = DS.AuditAndCleanOldData(false)
+    if (f or 0) == 0 and (rm or 0) == 0 and (cb or 0) == 0 then
+      DS.Print("自检完成：没有发现异常资产快照或失效银行基准。")
+    end
+    DS.Refresh()
   elseif cmd == "scan" then
     DS.StartAHScan()
   elseif cmd == "boss" then
