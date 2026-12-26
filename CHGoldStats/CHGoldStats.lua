@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.14"
+  return "2.4.15"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -4424,6 +4424,9 @@ function DS.GphRanking(allChars)
   return list
 end
 
+local NormalizeLedgerDay
+
+-- 删除单条收入明细（同时同步修正当天的台账 income / 对应分类 / net，保持账目一致）
 function DS.DeleteIncome(rec)
   local data = DS.data
   if not data or type(data.incomes) ~= "table" or not rec then
@@ -4432,6 +4435,22 @@ function DS.DeleteIncome(rec)
   for i = #data.incomes, 1, -1 do
     if data.incomes[i] == rec then
       table.remove(data.incomes, i)
+      local amt = tonumber(rec.amount) or 0
+      if amt > 0 and rec.at then
+        local l = DS.LedgerDay(DS.PeriodKey(rec.at, "day"), false)
+        if l then
+          NormalizeLedgerDay(l)
+          l.income = math.max(0, (l.income or 0) - amt)
+          local cat = rec.kind
+          if cat == "auction" then cat = "mail" end
+          if cat == "loot" or cat == "quest" or cat == "vendor" or cat == "mail" or cat == "trade" then
+            if (l[cat] or 0) > 0 then
+              l[cat] = math.max(0, (l[cat] or 0) - amt)
+            end
+          end
+          l.net = (l.income or 0) - (l.expense or 0)
+        end
+      end
       DS.Refresh()
       return true
     end
@@ -4809,7 +4828,7 @@ function DS.PurgeLedger(now)
 end
 
 -- 校准单日台账，确保 income >= 0、expense >= 0 且 income - expense == net（兼容从 v0.7.2/v0.7.3 升级的当天数据）
-local function NormalizeLedgerDay(l)
+NormalizeLedgerDay = function(l)
   if type(l) ~= "table" then
     return
   end
@@ -4927,6 +4946,13 @@ function DS.DeleteExpense(ex)
         if l then
           NormalizeLedgerDay(l)
           l.expense = math.max(0, (l.expense or 0) - amt)
+          local cat = ex.kind
+          if cat == "auction" then cat = "mail" end
+          if cat == "repair" or cat == "mail" or cat == "trade" then
+            if (l[cat] or 0) < 0 then
+              l[cat] = math.min(0, (l[cat] or 0) + amt)
+            end
+          end
           l.net = (l.income or 0) - l.expense
         end
       end

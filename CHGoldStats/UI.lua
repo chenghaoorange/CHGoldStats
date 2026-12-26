@@ -1777,9 +1777,11 @@ local function ExpenseTip(ex)
   end
   lines[#lines + 1] = string.format("合计花费：%s", DS.Money(ex.amount or 0))
   if ex.grouped then
-    lines[#lines + 1] = C.dim .. "已按天合并小额花费（大笔 >= 10金 单独列出）|r"
-  elseif not ex.char then
-    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条花费|r"
+    lines[#lines + 1] = C.dim .. "已按天合并小额花费（点击顶部「今日收支」卡片可逐笔删除）|r"
+  elseif ex.char then
+    lines[#lines + 1] = C.dim .. "切换至「当前角色」后可 Shift + 右键删除|r"
+  else
+    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条花费（同步修正台账）|r"
   end
   return lines
 end
@@ -1839,9 +1841,11 @@ local function IncomeTip(inc)
     end
   end
   if inc.grouped then
-    lines[#lines + 1] = C.dim .. "已按天合并小额收入（大笔 >= 10金 单独列出）|r"
-  elseif not inc.char then
-    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条收入|r"
+    lines[#lines + 1] = C.dim .. "已按天合并小额收入（点击顶部「今日收支」卡片可逐笔删除）|r"
+  elseif inc.char then
+    lines[#lines + 1] = C.dim .. "切换至「当前角色」后可 Shift + 右键删除|r"
+  else
+    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条收入（同步修正台账）|r"
   end
   return lines
 end
@@ -4055,12 +4059,28 @@ function UI.ShowUnsold(initialTab)
         if GameTooltip then GameTooltip:Hide() end
       end)
       row:SetScript("OnMouseUp", function(_, btn)
-        if btn ~= "LeftButton" then return end
-        if row.item then
-          OpenItemPopup(row.item.id)
-        elseif row.cashEntry and row.cashEntry.rec then
-          local id = ExtractCashItemID(row.cashEntry.rec)
-          if id then OpenItemPopup(id) end
+        if btn == "LeftButton" then
+          if row.item then
+            OpenItemPopup(row.item.id)
+          elseif row.cashEntry and row.cashEntry.rec then
+            local id = ExtractCashItemID(row.cashEntry.rec)
+            if id then OpenItemPopup(id) end
+          end
+        elseif btn == "RightButton" and row.cashEntry and row.cashEntry.rec then
+          local rec = row.cashEntry.rec
+          if rec.char then
+            DS.Print("跨角色总览模式下无法直接删除，请先切换为「当前角色」再操作。")
+            return
+          end
+          if not (type(IsShiftKeyDown) == "function" and IsShiftKeyDown()) then
+            DS.Print("按住 Shift + 右键可删除该条记录（防止误删）。")
+            return
+          end
+          local ok = row.cashEntry.isIncome and DS.DeleteIncome(rec) or DS.DeleteExpense(rec)
+          if ok then
+            HideTip()
+            DS.Print("已删除该条明细记录，台账已同步修正。")
+          end
         end
       end)
       row.time = AddText(row, "", 0, 3, 46, 18, FS_SMALL)
@@ -4434,8 +4454,25 @@ function UI.ShowRunDetail(runOrRec, isLive)
         if GameTooltip then GameTooltip:Hide() end
       end)
       row:SetScript("OnMouseUp", function(_, btn)
-        if btn == "LeftButton" and row.itemID then
-          OpenItemPopup(row.itemID)
+        if btn == "LeftButton" then
+          if row.itemID then
+            OpenItemPopup(row.itemID)
+          end
+        elseif btn == "RightButton" and row.cashEntry and row.cashEntry.rec then
+          local rec = row.cashEntry.rec
+          if rec.char then
+            DS.Print("跨角色总览模式下无法直接删除，请先切换为「当前角色」再操作。")
+            return
+          end
+          if not (type(IsShiftKeyDown) == "function" and IsShiftKeyDown()) then
+            DS.Print("按住 Shift + 右键可删除该条记录（防止误删）。")
+            return
+          end
+          local ok = row.cashEntry.isIncome and DS.DeleteIncome(rec) or DS.DeleteExpense(rec)
+          if ok then
+            HideTip()
+            DS.Print("已删除该条明细记录，台账已同步修正。")
+          end
         end
       end)
       row.time = AddText(row, "", 0, 3, 46, 18, FS_SMALL)
@@ -6253,7 +6290,15 @@ local function BuildMain()
       if button ~= "RightButton" then
         return
       end
-      if self.recordKind == "auctionItem" or self.record.char or self.record.grouped then
+      if self.recordKind == "auctionItem" then
+        return
+      end
+      if self.record.grouped then
+        DS.Print("该行为按天合并的小额汇总，请点击顶部「今日收支」卡片逐笔删除。")
+        return
+      end
+      if self.record.char then
+        DS.Print("跨角色总览模式下无法直接删除，请先切换为「当前角色」再操作。")
         return
       end
       local shift = type(IsShiftKeyDown) == "function" and IsShiftKeyDown()
