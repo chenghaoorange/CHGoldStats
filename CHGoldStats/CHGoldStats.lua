@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.4.19"
+  return "2.4.20"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -2322,12 +2322,10 @@ function DS.FindCraftRecipeCost(itemID, itemName)
     end
   end
   if type(e) == "table" and (tonumber(e.cost) or 0) > 0 then
-    return tonumber(e.cost), e.mats
+    local mats = type(e.mats) == "table" and e.mats or nil
+    return tonumber(e.cost), mats
   end
-  local builtin = DS.BuiltinAHPrice(itemID)
-  if builtin and builtin > 0 then
-    return math.floor(builtin * 0.95 + 0.5), "ch_ah"
-  end
+  -- 未记录真实制造配方时严格返回 nil，严禁回退到拍卖行扫价（避免把图纸/普通物品误标为制造成本）
   return nil, nil
 end
 
@@ -6272,10 +6270,6 @@ function DS.CurrentAssetPrice(itemID)
   local sell = DS.VendorPrice(id)
   if sell and sell > 0 then
     return sell, "vendor"
-  end
-  local builtin = DS.BuiltinAHPrice(itemID)
-  if builtin and builtin > 0 then
-    return math.floor(builtin * 0.95 + 0.5), "ch_ah"
   end
   return nil, nil
 end
