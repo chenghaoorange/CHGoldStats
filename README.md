@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-v2.6.0-f5c542?style=flat-square"/>
-  <img alt="Size" src="https://img.shields.io/badge/size-~677%20KB-38b6ff?style=flat-square"/>
+  <img alt="Version" src="https://img.shields.io/badge/version-v2.6.2-f5c542?style=flat-square"/>
+  <img alt="Size" src="https://img.shields.io/badge/size-~816%20KB-38b6ff?style=flat-square"/>
   <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-none-3ad29f?style=flat-square"/>
   <img alt="License" src="https://img.shields.io/badge/license-MIT-8b949e?style=flat-square"/>
 </p>
@@ -18,7 +18,7 @@
 
 ## 下载与安装
 
-- **新手盒子 / 小黑盒**：打开客户端插件库，搜索 **`CH 收支账本`** 一键安装与更新。
+- **新手盒子 / 黑盒工坊**：打开客户端插件库，搜索 **`CH 收支账本`** 一键安装与更新。
 - **CurseForge**：搜索 **`CHGoldStats`** 下载安装。
 - **GitHub Releases**：前往本仓库 [Releases](https://github.com/chenghaoorange/CHGoldStats/releases) 下载最新压缩包 `CHGoldStats-vX.Y.Z.zip`，解压后将 `CHGoldStats` 文件夹放入魔兽 `Interface\AddOns\` 目录，进游戏勾选 **「CH 收支账本」** 即可。
 
@@ -47,13 +47,13 @@
 - **全账号视角统一汇总**：切换至「全部角色」时，**历史 / 副本 / 周期 / 收入 / 花费 / 交易 / 掉落 / 拍卖 / 野外 / 首领** 全页签同步汇总全账号数据；全栏目物品**左键点击直接查看属性详情**。
 
 ### 4. 爆本监测 · 团本 CD · 首领纪录（实用辅助）
-- **默认适配无限服规则**：全账号五人本共享 **`2 次 / 60 分钟（进本起算）`**，并可在「设置」或快捷按钮一键切换怀旧服（`5次/60分`）、正式服（`10次/60分`）或自定义规则。
+- **默认适配无限服规则**：全账号五人本共享 **`2 次 / 60 分钟（出本后 60 分钟释放）`**，并可在「设置」或快捷按钮一键切换怀旧服（`5次/60分`）、正式服（`10次/60分`）或自定义规则。
 - **边界场景全面覆盖**：妥善处理副本内下线 ≥ 5 分钟传回门口、上下线多次、离线 30 分钟软重置与 ≥ 60 分钟过期、换队/本内退队、以及副本内上线 API 延迟就绪；收到服务器拒本提示时自动标红 **「服务器受限」** 并给出预计解除时间，真实进本后自动解除。
 - **满级团本 CD 总览 & 首领最快纪录榜**：汇总各角色团本锁定与重置时间；击杀首领播报耗时，刷新最佳纪录时祝贺提醒，并支持在「首领纪录」弹窗查看全部最快榜单与掉落。
 
 ### 5. 极简交互与个性化设置
 - 暗夜鎏金风格界面，**全局舍弃铜币单位精确到银**，信息清爽不密集。
-- 全列表支持 **鼠标滚轮翻页、表头排序、实时搜索**；支持导出 **今日 / 本周 / 本月** 纯文本战报一键复制发群。
+- 全列表支持 **鼠标滚轮翻页、表头排序、实时搜索**；支持导出 **今日 / 本周 / 本月** **海报级可视化分享卡片**与纯文本双模一键切换。
 - 设置面板提供 **「物品提示（制造 / 库存 / 均价）」总开关**、高价值阈值、提醒音效、面板缩放/透明度/位置锁定等图形化选项，零命令轻松上手。
 
 ---
@@ -77,7 +77,18 @@
 
 ---
 
+## 同系列推荐插件（CH 全家桶）
+
+在新手盒子 / 黑盒工坊 / CurseForge 搜索以下插件名即可免费安装：
+
+| 插件 | 定位 | 搜什么 |
+| :--- | :--- | :--- |
+| **CH 战斗文字（CHCombatText）** | 轻量高清战斗飘字与伤害/治疗显示 | `CHCombatText` / `CH 战斗文字` |
+| **CH 专业助手（CHProf）** | 专业技能冲级与制造配方辅助 | `CHProf` / `CH 专业助手` |
+
+---
+
 ## 更新日志与反馈
 
 - 完整版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
-- 使用过程中遇到问题或有功能建议，欢迎在 [GitHub Issues](https://github.com/chenghaoorange/CHGoldStats/issues) 反馈，或在 CurseForge / 新手盒子 / 小黑盒评论区留言。
+- 使用过程中遇到问题或有功能建议，欢迎在 [GitHub Issues](https://github.com/chenghaoorange/CHGoldStats/issues) 反馈，或在 CurseForge / 新手盒子 / 黑盒工坊评论区留言。

@@ -3934,7 +3934,7 @@ function UI.ShowExport()
 
     Rule(pf, 14, 396, 600, C.border[1], C.border[2], C.border[3], 0.30)
     AddText(pf, C.dim .. "数据收支严格守恒 · 自动剔除号内互转与假0冲正|r", 14, 401, 330, 16, FS_SMALL)
-    AddText(pf, C.gold .. "新手盒子 / 小黑盒 搜索「CH 收支账本」|r", 344, 401, 270, 16, FS_SMALL, "RIGHT")
+    AddText(pf, C.gold .. "新手盒子 / 黑盒工坊 搜索「CH 收支账本」|r", 344, 401, 270, 16, FS_SMALL, "RIGHT")
     exportFrame.poster = pf
 
     -- 纯文本复制模式（保留原功能）
@@ -4416,7 +4416,8 @@ function UI.ShowSettings()
         end
       end
     end, { C.red .. "清空当前角色数据|r", "清空副本记录、爆本计时、高价值掉落与花费明细", "需在 6 秒内连续点击两次确认，防止误删" })
-    AddText(settingsFrame, C.dim .. "所有设置即时生效；悬停按钮可查看说明|r", 18, 492, W - 36, 18, FS_SMALL)
+    AddText(settingsFrame, C.dim .. "所有设置即时生效；悬停按钮可查看说明|r", 18, 492, 260, 18, FS_SMALL)
+    AddText(settingsFrame, C.grey .. "同系列：" .. C.gold .. "CH战斗文字|r · " .. C.gold .. "CH专业助手|r" .. C.dim .. "（新手盒子/黑盒工坊搜）|r", 278, 492, W - 296, 18, FS_SMALL, "RIGHT")
   end
   RefreshSettingsUI()
   settingsFrame:Show()
