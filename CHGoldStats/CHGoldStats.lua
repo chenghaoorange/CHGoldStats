@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.5.5"
+  return "2.5.6"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -2764,6 +2764,7 @@ local soldIndex = nil -- { at = ts, byID = { [id] = { at, unit } }, byName = { [
 local assetPriceCache = {} -- [itemID] = { price = p|false, src = s, at = ts }
 local buyCostCache = {} -- [charData] = { dirty = true, map = { [id] = { unit, qty } } }
 local bankSummaryCache = {} -- [cacheKey] = { val = bs, at = ts }
+local craftRankCache = {} -- [knownMode] = { list = ..., at = ts }
 local internalTransferDirty = true
 local internalOffsetCache = {} -- [which|period] = { val = ..., at = ts }
 local ASSET_PRICE_TTL = 15
@@ -2771,6 +2772,7 @@ local BANK_SUMMARY_TTL = 3
 
 local function InvalidateBankSummary()
   bankSummaryCache = {}
+  craftRankCache = {}
 end
 
 local function InvalidatePriceCaches(itemID)
@@ -2791,6 +2793,7 @@ local function InvalidatePriceCaches(itemID)
     assetPriceCache = {}
   end
   bankSummaryCache = {}
+  craftRankCache = {}
 end
 
 local function InvalidateSoldIndex()
@@ -2983,6 +2986,7 @@ function DS.SaveCraftRecipeCost(itemID, itemName, unitCost, mats, profName, made
   if clean and clean ~= "" then
     DS.db.craftCosts["name:" .. clean] = entry
   end
+  craftRankCache = {}
 end
 
 function DS.FindCraftRecipeCost(itemID, itemName)
@@ -4997,84 +5001,106 @@ end
 function DS.CraftProfitRanking(onlyProfitable, knownMode)
   local cc = DS.db and DS.db.craftCosts
   if type(cc) ~= "table" then return {} end
-  local activeProf = DS.activeTradeProf
-  local hasActiveMap = type(DS.activeTradeRecipes) == "table" and next(DS.activeTradeRecipes) ~= nil
-  local hasActiveProf = (activeProf ~= nil and activeProf ~= "")
-  local wantActive = (knownMode == "active" or knownMode == "active_all") and (hasActiveMap or hasActiveProf)
-  local useKnown = (knownMode == true or knownMode == "known" or knownMode == "active")
-  local seen, out = {}, {}
-  for _, entry in pairs(cc) do
-    if type(entry) == "table" and entry.itemID and not seen[entry.itemID] then
-      seen[entry.itemID] = true
-      local id = tonumber(entry.itemID)
-      local clean = StripBrackets(entry.name)
-      local known = DS.IsKnownRecipe(id, entry.name)
-      local matchActive = true
-      if wantActive then
-        local profMatch = (not activeProf) or (entry.prof == activeProf)
-        if hasActiveMap then
-          local inMap = DS.activeTradeRecipes["id:" .. id] or (clean and DS.activeTradeRecipes["name:" .. clean])
-          matchActive = inMap and (not entry.prof or profMatch)
-        else
-          matchActive = (activeProf ~= nil and entry.prof == activeProf)
-        end
+  local now = time()
+  local modeKey = tostring(knownMode == nil and false or knownMode)
+  if modeKey == "active" or modeKey == "active_all" then
+    modeKey = modeKey .. ":" .. tostring(DS.activeTradeProf or "")
+  end
+  local cached = craftRankCache[modeKey]
+  local fullList
+  if cached and (now - cached.at) < 15 then
+    fullList = cached.list
+  else
+    local activeProf = DS.activeTradeProf
+    local hasActiveMap = type(DS.activeTradeRecipes) == "table" and next(DS.activeTradeRecipes) ~= nil
+    local hasActiveProf = (activeProf ~= nil and activeProf ~= "")
+    local wantActive = (knownMode == "active" or knownMode == "active_all") and (hasActiveMap or hasActiveProf)
+    local useKnown = (knownMode == true or knownMode == "known" or knownMode == "active")
+    local seen, out = {}, {}
+    local matUnitCache = {}
+    local matSrcCache = {}
+    local function FastMatCost(mid)
+      local u = matUnitCache[mid]
+      if u ~= nil then
+        return u or 0, matSrcCache[mid]
       end
-      if matchActive and (not useKnown or known) then
-        -- 过滤拾取绑定(BoP=1)或任务物品(4)，这些成品无法在拍卖行出售
-        local info = DS.GetItemInfo and DS.GetItemInfo(id) or nil
-        local bindType = info and info.bindType
-        local tradable = (bindType ~= 1 and bindType ~= 4)
-        local cost = 0
-        local allValid = false
-        local liveMats = {}
-        local made = math.max(1, tonumber(entry.made) or 1)
-        if tradable and type(entry.mats) == "table" and #entry.mats > 0 then
-          local sum = 0
-          allValid = true
-          for _, m in ipairs(entry.mats) do
-            local mid = tonumber(m.id)
-            local cnt = tonumber(m.count) or 0
-            if cnt > 0 then
-              if not mid then
-                allValid = false
-              else
-                local u, src = DS.MaterialUnitCost(mid)
-                if (u or 0) <= 0 then
-                  u = tonumber(m.unit) or 0
-                  src = m.src
-                end
-                if (u or 0) <= 0 then
-                  -- 有任意一种材料完全缺少价格时，绝不能当 0 算导致虚高暴利
+      local p, src = DS.MaterialUnitCost(mid)
+      matUnitCache[mid] = (p and p > 0) and p or false
+      matSrcCache[mid] = src
+      return p or 0, src
+    end
+    for _, entry in pairs(cc) do
+      if type(entry) == "table" and entry.itemID and not seen[entry.itemID] then
+        seen[entry.itemID] = true
+        local id = tonumber(entry.itemID)
+        local clean = StripBrackets(entry.name)
+        local known = DS.IsKnownRecipe(id, entry.name)
+        local matchActive = true
+        if wantActive then
+          local profMatch = (not activeProf) or (entry.prof == activeProf)
+          if hasActiveMap then
+            local inMap = DS.activeTradeRecipes["id:" .. id] or (clean and DS.activeTradeRecipes["name:" .. clean])
+            matchActive = inMap and (not entry.prof or profMatch)
+          else
+            matchActive = (activeProf ~= nil and entry.prof == activeProf)
+          end
+        end
+        if matchActive and (not useKnown or known) then
+          -- 过滤拾取绑定(BoP=1)或任务物品(4)，这些成品无法在拍卖行出售
+          local info = DS.GetItemInfo and DS.GetItemInfo(id) or nil
+          local bindType = info and info.bindType
+          local tradable = (bindType ~= 1 and bindType ~= 4)
+          local cost = 0
+          local allValid = false
+          local liveMats = nil
+          local made = math.max(1, tonumber(entry.made) or 1)
+          if tradable and type(entry.mats) == "table" and #entry.mats > 0 then
+            local sum = 0
+            allValid = true
+            liveMats = {}
+            for _, m in ipairs(entry.mats) do
+              local mid = tonumber(m.id)
+              local cnt = tonumber(m.count) or 0
+              if cnt > 0 then
+                if not mid then
                   allValid = false
                 else
-                  sum = sum + u * cnt
+                  local u, src = FastMatCost(mid)
+                  if (u or 0) <= 0 then
+                    u = tonumber(m.unit) or 0
+                    src = m.src
+                  end
+                  if (u or 0) <= 0 then
+                    allValid = false
+                  else
+                    sum = sum + u * cnt
+                  end
+                  -- 排行循环内绝不批量调用 DS.ItemName 轰炸 RequestLoadItemDataByID，悬停时再按需取名
+                  liveMats[#liveMats + 1] = {
+                    id = mid,
+                    name = m.name or ("物品" .. tostring(mid)),
+                    count = cnt,
+                    unit = u,
+                    src = src or m.src or "缓存",
+                  }
                 end
-                liveMats[#liveMats + 1] = {
-                  id = mid,
-                  name = m.name or DS.ItemName(mid),
-                  count = cnt,
-                  unit = u,
-                  src = src or m.src or "缓存",
-                }
               end
             end
+            if allValid and sum > 0 then
+              cost = math.floor(sum / made + 0.5)
+            end
           end
-          if allValid and sum > 0 then
-            cost = math.floor(sum / made + 0.5)
+          local sellPrice, sellSrc = nil, nil
+          if tradable and allValid and cost > 0 then
+            sellPrice, sellSrc = DS.CurrentAssetPrice(id)
           end
-        end
-        local sellPrice, sellSrc = nil, nil
-        if tradable and allValid and cost > 0 then
-          sellPrice, sellSrc = DS.CurrentAssetPrice(id)
-        end
-        if tradable and allValid and cost > 0 and sellPrice and sellPrice > 0 then
-          local netSell = math.floor(sellPrice * 0.95 + 0.5)
-          local profit = netSell - cost
-          local margin = profit * 100 / cost
-          if not onlyProfitable or profit > 0 then
+          if tradable and allValid and cost > 0 and sellPrice and sellPrice > 0 then
+            local netSell = math.floor(sellPrice * 0.95 + 0.5)
+            local profit = netSell - cost
+            local margin = profit * 100 / cost
             out[#out + 1] = {
               itemID = id,
-              name = entry.name or DS.ItemName(id),
+              name = entry.name or (info and info.itemName) or ("物品" .. tostring(id)),
               prof = entry.prof,
               known = known,
               cost = cost,
@@ -5083,19 +5109,30 @@ function DS.CraftProfitRanking(onlyProfitable, knownMode)
               netSell = netSell,
               profit = profit,
               margin = margin,
-              mats = #liveMats > 0 and liveMats or entry.mats,
+              mats = (liveMats and #liveMats > 0) and liveMats or entry.mats,
             }
           end
         end
       end
     end
+    table.sort(out, function(a, b)
+      if a.profit ~= b.profit then return a.profit > b.profit end
+      if a.margin ~= b.margin then return a.margin > b.margin end
+      return (a.sellPrice or 0) > (b.sellPrice or 0)
+    end)
+    fullList = out
+    craftRankCache[modeKey] = { list = fullList, at = now }
   end
-  table.sort(out, function(a, b)
-    if a.profit ~= b.profit then return a.profit > b.profit end
-    if a.margin ~= b.margin then return a.margin > b.margin end
-    return (a.sellPrice or 0) > (b.sellPrice or 0)
-  end)
-  return out
+  if not onlyProfitable then
+    return fullList
+  end
+  local profOnly = {}
+  for _, it in ipairs(fullList) do
+    if it.profit > 0 then
+      profOnly[#profOnly + 1] = it
+    end
+  end
+  return profOnly
 end
 
 -- 副本与野外 Farm 综合 GPH 效率对比榜（合并副本与野外记录，按每小时效率降序）
@@ -7465,16 +7502,19 @@ function DS.LastSoldUnitPrice(itemID, maxAgeDays, itemName)
     end
   end
   local wantName = ExtractAuctionItemName(itemName, nil)
-  if not bestUnit and not wantName and id and DS.ItemName then
-    wantName = ExtractAuctionItemName(DS.ItemName(id), nil)
-  end
-  if wantName then
-    local en = idx.byName[wantName]
-    if en and en.at >= cutoff and en.at >= bestAt then
-      bestAt, bestUnit = en.at, en.unit
-      if id and en.inc and not en.inc.itemID then
-        en.inc.itemID = id
-        idx.byID[id] = { at = en.at, unit = en.unit }
+  if not bestUnit and next(idx.byName) ~= nil then
+    if not wantName and id and DS.GetItemInfo then
+      local info = DS.GetItemInfo(id)
+      wantName = info and ExtractAuctionItemName(info.itemName, nil) or nil
+    end
+    if wantName then
+      local en = idx.byName[wantName]
+      if en and en.at >= cutoff and en.at >= bestAt then
+        bestAt, bestUnit = en.at, en.unit
+        if id and en.inc and not en.inc.itemID then
+          en.inc.itemID = id
+          idx.byID[id] = { at = en.at, unit = en.unit }
+        end
       end
     end
   end

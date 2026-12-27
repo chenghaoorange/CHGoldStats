@@ -4181,7 +4181,11 @@ function UI.RefreshMain()
     end
   end
   if UI.craftFrame and UI.craftFrame:IsShown() and UI.craftFrame.Refresh then
-    UI.craftFrame.Refresh()
+    local now = time()
+    if not UI.craftLastAutoRefresh or (now - UI.craftLastAutoRefresh) >= 5 then
+      UI.craftLastAutoRefresh = now
+      UI.craftFrame.Refresh()
+    end
   end
   if UI.gphFrame and UI.gphFrame:IsShown() and UI.gphFrame.Refresh then
     UI.gphFrame.Refresh()
@@ -5656,17 +5660,20 @@ function UI.ShowCraftProfit()
       if not DS.CraftProfitRanking then return end
       local allList = DS.CraftProfitRanking(false, f.onlyKnown)
       local profCnt = 0
+      local rawList = f.onlyProfit and {} or allList
       for _, it in ipairs(allList) do
-        if it.profit > 0 then profCnt = profCnt + 1 end
+        if it.profit > 0 then
+          profCnt = profCnt + 1
+          if f.onlyProfit then rawList[#rawList + 1] = it end
+        end
       end
-      local rawList = f.onlyProfit and DS.CraftProfitRanking(true, f.onlyKnown) or allList
       local qLower = (f.query and f.query ~= "") and f.query:lower() or nil
       local list = {}
       for _, it in ipairs(rawList) do
         if not qLower then
           list[#list + 1] = it
         else
-          local nm = (tostring(DS.ItemName(it.itemID) or "") .. " " .. tostring(it.name or "")):lower()
+          local nm = tostring(it.name or ""):lower()
           if nm:find(qLower, 1, true) then
             list[#list + 1] = it
           end
