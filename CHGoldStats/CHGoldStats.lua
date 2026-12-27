@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.5.4"
+  return "2.5.5"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -1521,20 +1521,54 @@ local FINAL_BOSS_NAMES = {
 
 local MAX_SAME_CD_SPAN = 5400 -- 同一非跑尸趟次超过 90 分钟后不再无限连环续接，防止多趟滚雪球合并成一条
 
+local CAPITAL_CITIES = {
+  ["奥格瑞玛"] = true, ["雷霆崖"] = true, ["幽暗城"] = true, ["银月城"] = true,
+  ["暴风城"] = true, ["铁炉堡"] = true, ["达纳苏斯"] = true, ["埃索达"] = true,
+  ["沙塔斯城"] = true, ["达拉然"] = true, ["藏宝海湾"] = true, ["加基森"] = true, ["棘齿城"] = true,
+  ["Orgrimmar"] = true, ["Thunder Bluff"] = true, ["Undercity"] = true, ["Silvermoon City"] = true,
+  ["Stormwind City"] = true, ["Ironforge"] = true, ["Darnassus"] = true, ["The Exodar"] = true,
+  ["Shattrath City"] = true, ["Dalaran"] = true,
+}
+
+local function IsInCapitalCity()
+  local z = DS.Trim(ZoneText(GetRealZoneText))
+  if z ~= "" and CAPITAL_CITIES[z] then
+    return true
+  end
+  local sz = DS.Trim(ZoneText(GetZoneText))
+  if sz ~= "" and CAPITAL_CITIES[sz] then
+    return true
+  end
+  return false
+end
+
+local function IsPlayerDeadOrGhost()
+  local d = type(UnitIsDeadOrGhost) == "function" and UnitIsDeadOrGhost("player") == true
+  local g = type(UnitIsGhost) == "function" and UnitIsGhost("player") == true
+  return d or g
+end
+
 -- 离开副本后在主城修理/卖店时给最近 30 分钟内的 activeCD 打上标记，辅助识别“全通回城整备→新开一趟”
 local function NoteCityService(nowTime)
   local data = DS.data
-  if not data or type(data.activeCD) ~= "table" then
+  if not data then
+    return
+  end
+  local now = nowTime or time()
+  if data.current and not data.current.inside and data.current.corpseRun and not IsPlayerDeadOrGhost() then
+    data.current.corpseRun = nil
+  end
+  if type(data.activeCD) ~= "table" then
     return
   end
   if data.current and data.current.inside then
     return
   end
-  local now = nowTime or time()
   local maxAge = math.max(1, tonumber(DS.db and DS.db.settings and DS.db.settings.resetMinutes) or 30) * 60
   for _, cd in pairs(data.activeCD) do
     if type(cd) == "table" and cd.leftAt and now >= cd.leftAt and (now - cd.leftAt) <= maxAge then
       cd.cityServiceAt = now
+      cd.corpseRun = nil
     end
   end
 end
@@ -2021,11 +2055,12 @@ local function Leave(run, now)
   Sync(run, now)
   run.inside, run.outsideSince, run.leftWorldAt = false, now, nil
   DS.ApplyAutoSwitchScope(false)
-  local deadOrGhost = (type(UnitIsDeadOrGhost) == "function" and UnitIsDeadOrGhost("player") == true)
-    or (type(UnitIsGhost) == "function" and UnitIsGhost("player") == true)
+  local deadOrGhost = IsPlayerDeadOrGhost()
   local recentDeath = run.deadAt and (now - run.deadAt <= 180)
-  if deadOrGhost or recentDeath then
+  if deadOrGhost or (recentDeath and not IsInCapitalCity()) then
     run.corpseRun = true
+  else
+    run.corpseRun = nil
   end
   TouchEntryState(run, false, now)
   SaveActiveCD(run, now)
@@ -10860,6 +10895,15 @@ function DS.Tick()
       Sync(run, now)
       DS.ScanBosses()
     elseif not DS.manual and run.outsideSince then
+      -- 已活着回到主城（炉石/传送/开门回城）时立即解除跑尸缓冲，按正常结算时长尽快入账
+      if run.corpseRun and not IsPlayerDeadOrGhost() and IsInCapitalCity() then
+        run.corpseRun = nil
+        local grp = DS.IsInstanceType(run.type) and DS.Group(run.name) or nil
+        if grp and DS.data and type(DS.data.activeCD) == "table" and DS.data.activeCD[grp] then
+          DS.data.activeCD[grp].corpseRun = nil
+          DS.data.activeCD[grp].cityServiceAt = now
+        end
+      end
       local wait = run.corpseRun and math.max(CORPSE_FINALIZE, DS.db.settings.finalize) or DS.db.settings.finalize
       if now - run.outsideSince >= wait then
         DS.Finish(run)
