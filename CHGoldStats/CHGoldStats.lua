@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.5.2"
+  return "2.5.3"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -2609,12 +2609,11 @@ function DS.ApplyVerifiedSalePrice(itemID, itemName, unitPrice, soldAt)
     id = DS.FindItemIDByName(wantName)
   end
   if id then
-    DS.priceCache[id] = nil
-    DS.marketCache[id] = nil
+    InvalidatePriceCaches(id)
   else
-    DS.priceCache = {}
-    DS.marketCache = {}
+    InvalidatePriceCaches()
   end
+  InvalidateSoldIndex()
   local updated = 0
   local function applyChar(cd)
     if type(cd) ~= "table" then return end
@@ -2724,6 +2723,100 @@ function DS.NoteIncomeHint(kind, detail, itemID, qty, quality, itemName, interna
   DS.incomeHintQueue[#DS.incomeHintQueue + 1] = h
 end
 
+-- 高速内存索引与短时缓存（彻底消除 O(N*M) 嵌套全表扫描造成的 CPU 飙升与掉帧）
+local soldIndex = nil -- { at = ts, byID = { [id] = { at, unit } }, byName = { [name] = { at, unit } } }
+local assetPriceCache = {} -- [itemID] = { price = p|false, src = s, at = ts }
+local buyCostCache = {} -- [charData] = { dirty = true, map = { [id] = { unit, qty } } }
+local bankSummaryCache = {} -- [cacheKey] = { val = bs, at = ts }
+local internalTransferDirty = true
+local internalOffsetCache = {} -- [which|period] = { val = ..., at = ts }
+local ASSET_PRICE_TTL = 15
+local BANK_SUMMARY_TTL = 3
+
+local function InvalidateBankSummary()
+  bankSummaryCache = {}
+end
+
+local function InvalidatePriceCaches(itemID)
+  if itemID then
+    local id = tonumber(itemID)
+    if id then
+      DS.priceCache[id] = nil
+      DS.priceSource[id] = nil
+      DS.marketCache[id] = nil
+      DS.marketFrom[id] = nil
+      assetPriceCache[id] = nil
+    end
+  else
+    DS.priceCache = {}
+    DS.priceSource = {}
+    DS.marketCache = {}
+    DS.marketFrom = {}
+    assetPriceCache = {}
+  end
+  bankSummaryCache = {}
+end
+
+local function InvalidateSoldIndex()
+  soldIndex = nil
+end
+
+local function InvalidateBuyCostCache(charData)
+  if charData then
+    buyCostCache[charData] = nil
+  else
+    buyCostCache = {}
+  end
+end
+
+local function InvalidateInternalTransfers()
+  internalTransferDirty = true
+  internalOffsetCache = {}
+end
+
+DS.InvalidatePriceCaches = InvalidatePriceCaches
+DS.InvalidateBankSummary = InvalidateBankSummary
+
+local function EnsureSoldIndex()
+  local now = time()
+  if soldIndex and (now - soldIndex.at) < 30 then
+    return soldIndex
+  end
+  local byID, byName = {}, {}
+  local function scan(charData)
+    for _, inc in ipairs((type(charData) == "table" and charData.incomes) or {}) do
+      if inc.kind == "auction" and (tonumber(inc.amount) or 0) > 0 then
+        local at = tonumber(inc.at) or 0
+        local qty = math.max(1, tonumber(inc.qty) or 1)
+        local unit = math.floor(tonumber(inc.amount) / qty + 0.5)
+        local incID = tonumber(inc.itemID)
+        if incID then
+          local prev = byID[incID]
+          if not prev or at >= prev.at then
+            byID[incID] = { at = at, unit = unit }
+          end
+        end
+        if not incID then
+          local iname = ExtractAuctionItemName(inc.itemName, inc.detail)
+          if iname then
+            local prev = byName[iname]
+            if not prev or at >= prev.at then
+              byName[iname] = { at = at, unit = unit, inc = inc }
+            end
+          end
+        end
+      end
+    end
+  end
+  if DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do scan(cd) end
+  elseif DS.data then
+    scan(DS.data)
+  end
+  soldIndex = { at = now, byID = byID, byName = byName }
+  return soldIndex
+end
+
 -- 记录材料累计加权平均买入单价（拍卖行购买后自动累加总花费与总数量，用于制造成本与资产核算）
 function DS.RecordMaterialCost(itemID, qty, totalSpent, source)
   local data = DS.data
@@ -2750,34 +2843,56 @@ function DS.RecordMaterialCost(itemID, qty, totalSpent, source)
     from = source or "buy",
     qty = newQty,
   }
+  InvalidateBuyCostCache(data)
 end
 
--- 计算某物品基于所有已记录买入数据的加权平均成本（优先汇总 buyQueue 全量历史批次，兜底 matCosts）
+-- 计算某物品基于所有已记录买入数据的加权平均成本（优先汇总 buyQueue 全量历史批次，兜底 matCosts；带内存缓存）
 function DS.AvgBuyCost(itemID, charData)
   local data = charData or DS.data
   local id = tonumber(itemID)
   if not data or not id then
     return nil, 0
   end
-  local sumQty, sumSpent = 0, 0
-  if type(data.buyQueue) == "table" then
-    for _, lot in ipairs(data.buyQueue) do
-      if type(lot) == "table" and tonumber(lot.itemID) == id then
-        local q = tonumber(lot.qty) or 0
-        local u = tonumber(lot.unit) or 0
-        if q > 0 and u > 0 then
-          sumQty = sumQty + q
-          sumSpent = sumSpent + u * q
+  local now = time()
+  local bc = buyCostCache[data]
+  if not bc or (now - bc.at) >= 30 then
+    local map = {}
+    if type(data.buyQueue) == "table" then
+      local sums = {}
+      for _, lot in ipairs(data.buyQueue) do
+        if type(lot) == "table" then
+          local lid = tonumber(lot.itemID)
+          local q = tonumber(lot.qty) or 0
+          local u = tonumber(lot.unit) or 0
+          if lid and q > 0 and u > 0 then
+            local s = sums[lid]
+            if not s then
+              s = { q = 0, spent = 0 }
+              sums[lid] = s
+            end
+            s.q = s.q + q
+            s.spent = s.spent + u * q
+          end
+        end
+      end
+      for lid, s in pairs(sums) do
+        map[lid] = { unit = math.floor(s.spent / s.q + 0.5), qty = s.q }
+      end
+    end
+    if type(data.matCosts) == "table" then
+      for lid, mat in pairs(data.matCosts) do
+        local nid = tonumber(lid)
+        if nid and not map[nid] and type(mat) == "table" and (tonumber(mat.unit) or 0) > 0 then
+          map[nid] = { unit = math.floor(tonumber(mat.unit) + 0.5), qty = tonumber(mat.totalQty) or tonumber(mat.qty) or 1 }
         end
       end
     end
+    bc = { at = now, map = map }
+    buyCostCache[data] = bc
   end
-  if sumQty > 0 then
-    return math.floor(sumSpent / sumQty + 0.5), sumQty
-  end
-  local mat = type(data.matCosts) == "table" and data.matCosts[id]
-  if type(mat) == "table" and (tonumber(mat.unit) or 0) > 0 then
-    return math.floor(tonumber(mat.unit) + 0.5), tonumber(mat.totalQty) or tonumber(mat.qty) or 1
+  local entry = bc.map[id]
+  if entry then
+    return entry.unit, entry.qty
   end
   return nil, 0
 end
@@ -2944,6 +3059,7 @@ function DS.RecordBuyLot(itemID, itemName, qty, totalSpent)
   while #data.buyQueue > MAX_BUY_QUEUE do
     table.remove(data.buyQueue, 1)
   end
+  InvalidateBuyCostCache(data)
 end
 
 function DS.ConsumeBuyCost(itemID, itemName, qty)
@@ -2977,6 +3093,9 @@ function DS.ConsumeBuyCost(itemID, itemName, qty)
     else
       i = i + 1
     end
+  end
+  if matched > 0 then
+    InvalidateBuyCostCache(DS.data)
   end
   return totalCost, matched
 end
@@ -3352,6 +3471,7 @@ function DS.OnDisenchantCastSucceeded(nowTime)
 end
 
 function DS.OnBagUpdateDelayed()
+  InvalidateBankSummary()
   DS.OnMerchantBagUpdate()
   if FrameShown("BankFrame") and DS.ScanBank then
     DS.ScanBank(true)
@@ -3963,7 +4083,9 @@ function DS.ScanTradeSkillCosts()
   if profName then
     DS.activeTradeProf = profName
   end
-  if scanned > 0 then
+  if scanned > 0 and (DS.lastBackfillCount ~= scanned or not DS.backfillCraftDone) then
+    DS.lastBackfillCount = scanned
+    DS.backfillCraftDone = true
     DS.BackfillCraftCosts()
     DS.Refresh()
   end
@@ -4605,6 +4727,12 @@ function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, it
   data.incomes[#data.incomes + 1] = rec
   while #data.incomes > MAX_EXPENSES do
     table.remove(data.incomes, 1)
+  end
+  if k == "auction" then
+    InvalidateSoldIndex()
+    InvalidatePriceCaches(rec.itemID)
+  elseif k == "mail" then
+    InvalidateInternalTransfers()
   end
   if k == "auction" and amt > 0 and (rec.itemID or rec.itemName) then
     local q = math.max(1, tonumber(rec.qty) or wantQty)
@@ -5345,6 +5473,9 @@ function DS.RecordExpense(amount, kind, detail, nowTime, internal)
   while #data.expenses > MAX_EXPENSES do
     table.remove(data.expenses, 1)
   end
+  if k == "mail" then
+    InvalidateInternalTransfers()
+  end
   if k == "repair" then
     NoteCityService(at)
   end
@@ -5659,14 +5790,23 @@ function DS.MarkHistoricalInternalTransfers()
   return newlyMarked
 end
 
--- 计算指定周期内（today / week / month / all）全账号大小号内部邮件互转的已对冲本金
+-- 计算指定周期内（today / week / month / all）全账号大小号内部邮件互转的已对冲本金（带缓存，避免每秒重复扫描全账号明细）
 function DS.CalcInternalOffsets(which, now)
   if not DS.db or type(DS.db.chars) ~= "table" then
     return 0
   end
-  DS.MarkHistoricalInternalTransfers()
   which = which or "today"
   now = now or time()
+  if internalTransferDirty then
+    DS.MarkHistoricalInternalTransfers()
+    internalTransferDirty = false
+    internalOffsetCache = {}
+  end
+  local ck = "off:" .. which .. ":" .. DS.PeriodKey(now, which == "month" and "month" or (which == "week" and "week" or "day"))
+  local cached = internalOffsetCache[ck]
+  if cached and (now - cached.at) < 30 then
+    return cached.val
+  end
   local total = 0
   for _, cd in pairs(DS.db.chars) do
     if type(cd) == "table" then
@@ -5687,17 +5827,28 @@ function DS.CalcInternalOffsets(which, now)
       end
     end
   end
+  internalOffsetCache[ck] = { val = total, at = now }
   return total
 end
 
--- 按时段键（day / week / month）汇总全账号内部邮件互转对冲本金映射表 { [periodKey] = copper }
+-- 按时段键（day / week / month）汇总全账号内部邮件互转对冲本金映射表 { [periodKey] = copper }（带缓存）
 function DS.CalcInternalOffsetsByPeriod(periodKind)
-  local map = {}
   if not DS.db or type(DS.db.chars) ~= "table" then
-    return map
+    return {}
   end
-  DS.MarkHistoricalInternalTransfers()
+  local now = time()
+  if internalTransferDirty then
+    DS.MarkHistoricalInternalTransfers()
+    internalTransferDirty = false
+    internalOffsetCache = {}
+  end
   periodKind = periodKind or "day"
+  local ck = "map:" .. periodKind
+  local cached = internalOffsetCache[ck]
+  if cached and (now - cached.at) < 30 then
+    return cached.val
+  end
+  local map = {}
   for _, cd in pairs(DS.db.chars) do
     if type(cd) == "table" then
       for _, inc in ipairs(cd.incomes or {}) do
@@ -5718,6 +5869,7 @@ function DS.CalcInternalOffsetsByPeriod(periodKind)
       end
     end
   end
+  internalOffsetCache[ck] = { val = map, at = now }
   return map
 end
 
@@ -6270,6 +6422,7 @@ function DS.OnMoney()
       return
     end
     DS.lastMoney = now
+  InvalidateBankSummary()
     if l then
       l.lastMoney = now
     end
@@ -6278,6 +6431,7 @@ function DS.OnMoney()
   local delta = now - last
   if delta == 0 then
     DS.lastMoney = now
+  InvalidateBankSummary()
     return
   end
   local cat = MoneyCategory(delta)
@@ -6287,12 +6441,14 @@ function DS.OnMoney()
       or (cat == "loot" and not anyCashUI)
     ) then
     DS.lastMoney = now
+  InvalidateBankSummary()
     if l then
       l.lastMoney = now
     end
     return
   end
   DS.lastMoney = now
+  InvalidateBankSummary()
   -- 如果刚收到过 QUEST_TURNED_IN 并已经记过账，这里只同步背包余额，避免任务金币双倍计算
   local pq = DS.pendingQuest
   if pq and nowTime - pq.at <= 2 and delta == pq.copper then
@@ -6835,8 +6991,7 @@ function DS.SaveBuiltinAHPrice(itemID, price, now)
     return false
   end
   bucket[id] = { price = math.floor(p + 0.5), at = now or time() }
-  DS.priceCache[id] = nil
-  DS.marketCache[id] = nil
+  InvalidatePriceCaches(id)
   return true
 end
 
@@ -7255,50 +7410,37 @@ function DS.RecordPostedPrice(itemID, unitCopper, nowTime)
   local rk = (GetRealmName and GetRealmName()) or "default"
   DS.db.ahPosted[rk] = DS.db.ahPosted[rk] or {}
   DS.db.ahPosted[rk][id] = { price = math.floor(p + 0.5), at = nowTime or time() }
-  DS.priceCache[id] = nil
-  DS.marketCache[id] = nil
+  InvalidatePriceCaches(id)
   return true
 end
 
 -- 查询最近 maxAgeDays 天内自己真实拍卖成交的最近一笔单价（铜）
--- 支持按 itemID 精准匹配，以及在历史记录缺失 itemID 时按物品名兜底匹配并自动回填
+-- O(1) 命中内存索引 soldIndex，彻底消除价格查询时的全账号历史线性扫描
 function DS.LastSoldUnitPrice(itemID, maxAgeDays, itemName)
   local id = tonumber(itemID)
   if not DS.db then return nil end
-  local wantName = ExtractAuctionItemName(itemName, nil)
-  if not id and not wantName then return nil end
-  if not wantName and id and DS.ItemName then
-    wantName = ExtractAuctionItemName(DS.ItemName(id), nil)
-  end
+  local idx = EnsureSoldIndex()
   local cutoff = time() - (tonumber(maxAgeDays) or 30) * 86400
   local bestAt, bestUnit = 0, nil
-  local function scan(charData)
-    for _, inc in ipairs((type(charData) == "table" and charData.incomes) or {}) do
-      if inc.kind == "auction" and (tonumber(inc.amount) or 0) > 0 then
-        local incID = tonumber(inc.itemID)
-        local matched = (id and incID == id)
-        if not matched and not incID and wantName then
-          local iname = ExtractAuctionItemName(inc.itemName, inc.detail)
-          if iname and iname == wantName then
-            matched = true
-            if id then inc.itemID = id end
-          end
-        end
-        if matched then
-          local at = tonumber(inc.at) or 0
-          if at >= cutoff and at >= bestAt then
-            local qty = math.max(1, tonumber(inc.qty) or 1)
-            bestAt = at
-            bestUnit = math.floor(tonumber(inc.amount) / qty + 0.5)
-          end
-        end
-      end
+  if id then
+    local e = idx.byID[id]
+    if e and e.at >= cutoff and e.at >= bestAt then
+      bestAt, bestUnit = e.at, e.unit
     end
   end
-  if type(DS.db.chars) == "table" then
-    for _, cd in pairs(DS.db.chars) do scan(cd) end
-  else
-    scan(DS.data)
+  local wantName = ExtractAuctionItemName(itemName, nil)
+  if not bestUnit and not wantName and id and DS.ItemName then
+    wantName = ExtractAuctionItemName(DS.ItemName(id), nil)
+  end
+  if wantName then
+    local en = idx.byName[wantName]
+    if en and en.at >= cutoff and en.at >= bestAt then
+      bestAt, bestUnit = en.at, en.unit
+      if id and en.inc and not en.inc.itemID then
+        en.inc.itemID = id
+        idx.byID[id] = { at = en.at, unit = en.unit }
+      end
+    end
   end
   return bestUnit
 end
@@ -7335,8 +7477,7 @@ function DS.SetManualPrice(itemID, copper)
   else
     DS.db.manualPrices[id] = nil
   end
-  DS.priceCache[id] = nil
-  DS.marketCache[id] = nil
+  InvalidatePriceCaches(id)
   DS.Refresh()
   return true
 end
@@ -7346,9 +7487,15 @@ function DS.CurrentAssetPrice(itemID)
   if not id then
     return nil, nil
   end
+  local now = time()
+  local cached = assetPriceCache[id]
+  if cached and (now - cached.at) < ASSET_PRICE_TTL then
+    return cached.price or nil, cached.src
+  end
   -- 优先级 1：手动价 / 真实成交价 / 自己实际挂单价（最贴近真实可变现价格）
   local vp, vsrc = DS.VerifiedItemPrice(id)
   if vp and vp > 0 then
+    assetPriceCache[id] = { price = vp, src = vsrc, at = now }
     return vp, vsrc
   end
   local settings = DS.db and DS.db.settings
@@ -7359,14 +7506,19 @@ function DS.CurrentAssetPrice(itemID)
       and type(auc.API.v1.GetAuctionPriceByItemID) == "function" then
       local ok, p = pcall(auc.API.v1.GetAuctionPriceByItemID, ADDON, id)
       if ok and type(p) == "number" and p > 0 then
-        return math.floor(p + 0.5), "auctionator"
+        local outP = math.floor(p + 0.5)
+        assetPriceCache[id] = { price = outP, src = "auctionator", at = now }
+        return outP, "auctionator"
       end
     end
     local gph = rawget(_G, "GoldPerHour")
     if type(gph) == "table" and type(gph.GetPrice) == "function" then
       local ok, p, from = pcall(gph.GetPrice, id)
       if ok and type(p) == "number" and p > 0 then
-        return math.floor(p + 0.5), (type(from) == "string" and from) or "auction"
+        local outP = math.floor(p + 0.5)
+        local outS = (type(from) == "string" and from) or "auction"
+        assetPriceCache[id] = { price = outP, src = outS, at = now }
+        return outP, outS
       end
     end
     local tsm = rawget(_G, "TSM_API")
@@ -7376,20 +7528,25 @@ function DS.CurrentAssetPrice(itemID)
         for _, key in ipairs({ "DBMinBuyout", "DBMarket" }) do
           local okP, p = pcall(tsm.GetCustomPriceValue, key, itemStr)
           if okP and type(p) == "number" and p > 0 then
-            return math.floor(p + 0.5), "tsm"
+            local outP = math.floor(p + 0.5)
+            assetPriceCache[id] = { price = outP, src = "tsm", at = now }
+            return outP, "tsm"
           end
         end
       end
     end
     local builtin = DS.BuiltinAHPrice(id)
     if builtin and builtin > 0 then
+      assetPriceCache[id] = { price = builtin, src = "ch_ah", at = now }
       return builtin, "ch_ah"
     end
   end
   local sell = DS.VendorPrice(id)
   if sell and sell > 0 then
+    assetPriceCache[id] = { price = sell, src = "vendor", at = now }
     return sell, "vendor"
   end
+  assetPriceCache[id] = { price = false, src = nil, at = now }
   return nil, nil
 end
 
@@ -7508,7 +7665,7 @@ function DS.ScanBank(silent, overrideCounts)
   end
   local counts = type(overrideCounts) == "table" and overrideCounts or ScanBankItemCounts()
   data.bank = { items = counts, updatedAt = time() }
-  DS.priceCache = {}
+  InvalidatePriceCaches()
   DS.CheckBankPriceAlerts(silent)
   if DS.RecordAssetSnapshot then
     DS.RecordAssetSnapshot(time(), true)
@@ -7531,7 +7688,7 @@ function DS.ScanMail(silent, overrideCounts, overrideGold)
     counts, gold = ScanMailItems()
   end
   data.mail = { items = counts, gold = gold, updatedAt = time() }
-  DS.priceCache = {}
+  InvalidatePriceCaches()
   DS.CheckBankPriceAlerts(silent)
   if DS.RecordAssetSnapshot then
     DS.RecordAssetSnapshot(time(), true)
@@ -7612,6 +7769,15 @@ function DS.BankCharList()
 end
 
 function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
+  local now = time()
+  local useCache = (overrideBagCounts == nil)
+  local cacheKey = (filterCharKey and ("f:" .. filterCharKey)) or (allChars and "all" or "self")
+  if useCache then
+    local cached = bankSummaryCache[cacheKey]
+    if cached and (now - cached.at) < BANK_SUMMARY_TTL then
+      return cached.val
+    end
+  end
   local s = DS.db and DS.db.settings or DEFAULT_SETTINGS
   local minCopper = math.max(10000, (tonumber(s.bankAlertMinGold) or 5) * 10000)
   local pctThresh = math.max(5, tonumber(s.bankAlertPct) or 20)
@@ -7882,7 +8048,7 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
     top5[i] = topAll[i]
   end
 
-  return {
+  local result = {
     bankMatTotal = bankMatTotal,
     bagMatTotal = bagMatTotal,
     mailMatTotal = mailMatTotal,
@@ -7898,6 +8064,10 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
     top5 = top5,
     updatedAt = updatedAt,
   }
+  if useCache then
+    bankSummaryCache[cacheKey] = { val = result, at = now }
+  end
+  return result
 end
 
 -- 供浮动窗口(HUD)直接读取的总价值金币数（现金 + 银行 + 背包物品 + 邮箱）
@@ -8132,7 +8302,12 @@ function DS.AuditAndCleanOldData(silent)
   end
   if DS.MarkHistoricalInternalTransfers then
     markedInternal = DS.MarkHistoricalInternalTransfers() or 0
+    internalTransferDirty = false
+    internalOffsetCache = {}
   end
+  InvalidateSoldIndex()
+  InvalidatePriceCaches()
+  InvalidateBuyCostCache()
   -- 刷新一条准确的今日快照
   if DS.ready and DS.data then
     DS.RecordAssetSnapshot(time(), true)
@@ -11068,24 +11243,50 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.TouchAuctionSeen(time())
   elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE"
     or event == "TRADE_SKILL_DATA_SOURCE_CHANGED" or event == "TRADE_SKILL_LIST_UPDATE" then
-    DS.ScanTradeSkillCosts()
-    if DS.UI and DS.UI.UpdateTradeSkillHelper then
-      DS.UI.UpdateTradeSkillHelper(event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED")
+    local isShow = (event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED")
+    if isShow then
+      DS.tsScanPendingAutoShow = true
     end
-    if (event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_DATA_SOURCE_CHANGED") and C_Timer and C_Timer.After then
-      C_Timer.After(0.25, function()
-        if DS.ready then
-          DS.ScanTradeSkillCosts()
-          if DS.UI and DS.UI.UpdateTradeSkillHelper then
-            DS.UI.UpdateTradeSkillHelper(false)
-          end
+    if not DS.tsScanScheduled then
+      DS.tsScanScheduled = true
+      local runScan = function()
+        DS.tsScanScheduled = false
+        local autoShow = DS.tsScanPendingAutoShow
+        DS.tsScanPendingAutoShow = false
+        if not DS.ready then return end
+        DS.ScanTradeSkillCosts()
+        if DS.UI and DS.UI.UpdateTradeSkillHelper then
+          DS.UI.UpdateTradeSkillHelper(autoShow)
         end
-      end)
+      end
+      if C_Timer and C_Timer.After then
+        C_Timer.After(isShow and 0.15 or 0.25, runScan)
+      else
+        runScan()
+      end
     end
   elseif event == "CRAFT_SHOW" or event == "CRAFT_UPDATE" then
-    local n = DS.ScanCraftCosts()
-    if DS.UI and DS.UI.UpdateTradeSkillHelper and (event == "CRAFT_SHOW" and n > 0) then
-      DS.UI.UpdateTradeSkillHelper(true)
+    local isShow = (event == "CRAFT_SHOW")
+    if isShow then
+      DS.craftScanPendingAutoShow = true
+    end
+    if not DS.craftScanScheduled then
+      DS.craftScanScheduled = true
+      local runCraft = function()
+        DS.craftScanScheduled = false
+        local autoShow = DS.craftScanPendingAutoShow
+        DS.craftScanPendingAutoShow = false
+        if not DS.ready then return end
+        local n = DS.ScanCraftCosts()
+        if DS.UI and DS.UI.UpdateTradeSkillHelper and (autoShow and n > 0) then
+          DS.UI.UpdateTradeSkillHelper(true)
+        end
+      end
+      if C_Timer and C_Timer.After then
+        C_Timer.After(isShow and 0.15 or 0.25, runCraft)
+      else
+        runCraft()
+      end
     end
   elseif event == "TRADE_SKILL_CLOSE" or event == "CRAFT_CLOSE" then
     DS.activeTradeRecipes = nil

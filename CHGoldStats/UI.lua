@@ -4071,8 +4071,10 @@ function UI.RefreshMain()
     end
   end
   RefreshTop(DS.data.current)
-  if main.totalAssetBtn and main.totalAssetVal and DS.TotalAssetsValue then
-    local totalAll = DS.TotalAssetsValue(true) or 0
+  local bsAllCached = nil
+  if main.totalAssetBtn and main.totalAssetVal and DS.BankSummary then
+    bsAllCached = DS.BankSummary(true) or {}
+    local totalAll = bsAllCached.totalAssetsValue or 0
     main.totalAssetVal:SetText(C.gold .. DS.MoneyIcon(totalAll, false, 12) .. "|r")
     if main.kpiAssetTrend and DS.AssetTrend then
       local t7 = DS.AssetTrend(7)
@@ -4084,8 +4086,8 @@ function UI.RefreshMain()
         main.kpiAssetTrend:SetText(C.dim .. "详情 >|r")
       end
     end
-    if DS.BankSummary then
-      local bsAll = DS.BankSummary(true) or {}
+    do
+      local bsAll = bsAllCached
       local cash = math.max(0, bsAll.cashGold or 0)
       local bankV = math.max(0, bsAll.bankAllTotal or 0)
       local bagMailV = math.max(0, (bsAll.bagAllTotal or 0) + (bsAll.mailAllTotal or 0))
@@ -4158,7 +4160,7 @@ function UI.RefreshMain()
     RefreshBankUI()
   end
   if B.bank and DS.BankSummary then
-    local bs = DS.BankSummary(allChars)
+    local bs = allChars and bsAllCached or DS.BankSummary(false)
     local ico = UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13)
     if (bs.alertCount or 0) > 0 then
       B.bank:SetText(ico .. string.format("资产·%s%d|r", C.red, bs.alertCount))
