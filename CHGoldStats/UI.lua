@@ -51,6 +51,8 @@ local EXPENSE_STYLE = {
   repair   = { icon = "Interface\\Icons\\Trade_BlackSmithing",    col = "|cffff6b6b", rgb = { 0.94, 0.38, 0.38 }, short = "修装" },
   auction  = { icon = "Interface\\Icons\\INV_Misc_Coin_17",       col = "|cffffa433", rgb = { 0.96, 0.62, 0.22 }, short = "拍卖" },
   merchant = { icon = "Interface\\Icons\\INV_Misc_Bag_08",        col = "|cff6eb2ff", rgb = { 0.42, 0.68, 0.98 }, short = "采购" },
+  trainer  = { icon = "Interface\\Icons\\INV_Misc_Book_09",       col = "|cff5ce1e6", rgb = { 0.34, 0.84, 0.90 }, short = "技能" },
+  taxi     = { icon = "Interface\\Icons\\Ability_Mount_Wyvern_01", col = "|cff7ed957", rgb = { 0.50, 0.84, 0.38 }, short = "飞行" },
   trade    = { icon = "Interface\\Icons\\INV_Misc_Coin_05",       col = "|cffe07bff", rgb = { 0.86, 0.48, 0.96 }, short = "交易" },
   mail     = { icon = "Interface\\Icons\\INV_Letter_15",          col = "|cffaa99ff", rgb = { 0.66, 0.60, 0.98 }, short = "邮资" },
   other    = { icon = "Interface\\Icons\\INV_Misc_PocketWatch_02", col = "|cffb0b8c8", rgb = { 0.62, 0.68, 0.76 }, short = "其他" },
@@ -375,9 +377,12 @@ end
 -- 生成带专属图标与语义色的收支类别徽章（如 "[图标] 修理装备"）
 local function KindBadge(kind, isIncome, useShort)
   local tbl = isIncome and INCOME_STYLE or EXPENSE_STYLE
-  local st = tbl[kind] or tbl.other
-  local lbl = useShort and st.short or ((isIncome and DS.INCOME_LABEL[kind]) or (not isIncome and DS.EXPENSE_LABEL[kind]) or st.short)
-  return UI.IconTag(st.icon, 13) .. st.col .. L(lbl) .. "|r"
+  local st = tbl[kind]
+  local fb = tbl.other
+  local fullLbl = (isIncome and DS.INCOME_LABEL[kind]) or (not isIncome and DS.EXPENSE_LABEL[kind])
+  local lbl = useShort and ((st and st.short) or fullLbl or kind or fb.short) or (fullLbl or (st and st.short) or fb.short)
+  local draw = st or fb
+  return UI.IconTag(draw.icon, 13) .. draw.col .. L(lbl) .. "|r"
 end
 
 -- 去除收支明细列中与类别列重复的冗余前缀（保留物品链接、合并笔数与关键动作）
@@ -3483,19 +3488,46 @@ local function BuildPosterRows(map, orderKeys, labelTbl, styleTbl)
     local amt = tonumber(map and map[k]) or 0
     if amt > 0 then
       total = total + amt
-      local st = styleTbl and (styleTbl[k] or styleTbl.other) or nil
+      local st = styleTbl and styleTbl[k] or nil
+      local fb = styleTbl and styleTbl.other or nil
       rows[#rows + 1] = {
         key = k,
         amt = amt,
         label = (st and st.short) or (labelTbl and labelTbl[k]) or k,
-        icon = st and st.icon or nil,
-        rgb = (st and st.rgb) or { 0.45, 0.72, 0.96 },
-        col = (st and st.col) or C.blue,
+        icon = (st and st.icon) or (fb and fb.icon) or nil,
+        rgb = (st and st.rgb) or (fb and fb.rgb) or { 0.45, 0.72, 0.96 },
+        col = (st and st.col) or (fb and fb.col) or C.blue,
       }
     end
   end
   table.sort(rows, function(a, b) return a.amt > b.amt end)
   return rows, total
+end
+
+-- 海报紧凑副标数字格式化：舍弃铜币，≥10金取整，1~10金留1位小数，<1金写银，防止卡片截断
+local function PosterShortNum(copper, showPlus)
+  copper = tonumber(copper) or 0
+  local isNeg = copper < 0
+  local absC = math.abs(copper)
+  local sign = ""
+  if isNeg then
+    sign = "-"
+  elseif showPlus and absC >= 50 then
+    sign = "+"
+  end
+  local g = absC / 10000
+  if g >= 10 then
+    return string.format("%s%d", sign, math.floor(g + 0.5))
+  elseif g >= 1 then
+    local val = math.floor(g * 10 + 0.5) / 10
+    if val >= 10 or math.abs(val - math.floor(val)) < 0.01 then
+      return string.format("%s%d", sign, math.floor(val + 0.5))
+    end
+    return string.format("%s%.1f", sign, val)
+  end
+  local s = math.floor((absC + 50) / 100)
+  if s == 0 then return "0" end
+  return string.format("%s%d银", sign, s)
 end
 
 local function RefreshExportPoster(rd)
@@ -3505,37 +3537,50 @@ local function RefreshExportPoster(rd)
   pf.title:SetText(C.gold .. string.format("%s收支战报 · %s|r", rd.scopeLabel, rd.periodKey) .. "|r")
   pf.sub:SetText(C.grey .. rd.who .. "|r")
   if pf.badge then
-    pf.badge:SetText(C.gold .. "CHGoldStats v" .. tostring(DS.VERSION or "2.6.0") .. "|r")
+    pf.badge:SetText(C.gold .. "CHGoldStats v" .. tostring(DS.VERSION or "2.6.1") .. "|r")
   end
 
-  -- 1. 净盈余卡片
+  -- 1. 净盈余卡片（宽 218，内宽 202，完整展示日常/拍卖/交易三项无截断）
   local net = bd.net or 0
   if pf.kpiNetTop then
     pf.kpiNetTop:SetColorTexture(net >= 0 and 0.24 or 0.92, net >= 0 and 0.84 or 0.34, net >= 0 and 0.44 or 0.36, 0.95)
   end
   pf.kpiNetVal:SetText((net >= 0 and C.green or C.red) .. DS.MoneyIcon(net, true, 12) .. "|r")
-  pf.kpiNetSub:SetText(string.format("%s日常 %s  ·  拍卖 %s  ·  交易 %s|r",
-    C.dim, DS.Gold(bd.dailyNet or 0), DS.Gold(bd.ahNet or 0), DS.Gold(bd.tradeNet or 0)))
+  local hasAhTurn = (bd.ahIn or 0) > 0 or (bd.ahOut or 0) > 0
+  local hasTrTurn = (bd.tradeIn or 0) > 0 or (bd.tradeOut or 0) > 0
+  if hasAhTurn and hasTrTurn then
+    pf.kpiNetSub:SetText(string.format("%s日常%s · 拍%s · 交%s|r",
+      C.dim, PosterShortNum(bd.dailyNet or 0, false), PosterShortNum(bd.ahNet or 0, false), PosterShortNum(bd.tradeNet or 0, false)))
+  elseif hasAhTurn then
+    pf.kpiNetSub:SetText(string.format("%s日常 %s金 · 拍卖 %s金|r",
+      C.dim, PosterShortNum(bd.dailyNet or 0, true), PosterShortNum(bd.ahNet or 0, true)))
+  elseif hasTrTurn then
+    pf.kpiNetSub:SetText(string.format("%s日常 %s金 · 交易 %s金|r",
+      C.dim, PosterShortNum(bd.dailyNet or 0, true), PosterShortNum(bd.tradeNet or 0, true)))
+  else
+    pf.kpiNetSub:SetText(string.format("%s收入 +%s · 花费 -%s|r",
+      C.dim, PosterShortNum(bd.dailyIn or 0, false), PosterShortNum(bd.dailyOut or 0, false)))
+  end
 
-  -- 2. 副本战绩卡片
+  -- 2. 副本战绩卡片（宽 188，内宽 172）
   if curRun and curRun.count > 0 then
     pf.kpiRunVal:SetText(C.gold .. tostring(curRun.count) .. "|r" .. C.white .. " 次|r")
     local eff = (curRun.rateSecs and curRun.rateSecs > 0) and (DS.Gold(curRun.perHour) .. "/h") or "--"
-    pf.kpiRunSub:SetText(string.format("%s用时 %s  ·  效率 %s%s|r", C.dim, DS.Clock(curRun.secs or 0), C.gold, eff))
+    pf.kpiRunSub:SetText(string.format("%s用时 %s · %s%s|r", C.dim, DS.Clock(curRun.secs or 0), C.gold, eff))
   else
     pf.kpiRunVal:SetText(C.dim .. "0 次|r")
     pf.kpiRunSub:SetText(C.dim .. rd.scopeLabel .. "暂无副本记录|r")
   end
 
-  -- 3. 野外 Farm / 总资产卡片
+  -- 3. 野外 Farm / 总资产卡片（宽 178，内宽 162）
   if fm and fm.count > 0 then
     pf.kpiFarmLabel:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 12) .. C.header .. "野外 Farm|r")
     pf.kpiFarmVal:SetText(C.green .. tostring(fm.count) .. "|r" .. C.white .. " 次|r")
-    pf.kpiFarmSub:SetText(string.format("%s金币 +%s  ·  参考 %s|r", C.dim, DS.Gold(fm.coin or 0), DS.Gold(fm.loot or 0)))
+    pf.kpiFarmSub:SetText(string.format("%s金%s · 参考%s金|r", C.dim, PosterShortNum(fm.coin or 0, true), PosterShortNum(fm.loot or 0, false)))
   else
     pf.kpiFarmLabel:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 12) .. C.header .. (rd.allChars and "全号总资产" or "当前总资产") .. "|r")
     pf.kpiFarmVal:SetText(C.gold .. DS.MoneyIcon(rd.totalAssets or 0, false, 11) .. "|r")
-    pf.kpiFarmSub:SetText(C.dim .. "现金 + 银行 + 背包 + 邮箱|r")
+    pf.kpiFarmSub:SetText(C.dim .. "现金+银行+背包+邮箱|r")
   end
 
   -- 4. 日常收入横向进度条
@@ -3547,7 +3592,7 @@ local function RefreshExportPoster(rd)
     local it = incRows[i]
     if it then
       local pct = incSum > 0 and math.floor(it.amt * 100 / incSum + 0.5) or 0
-      local w = math.max(4, math.floor(116 * (it.amt / incMax) + 0.5))
+      local w = math.max(4, math.floor(106 * (it.amt / incMax) + 0.5))
       r.name:SetText((it.icon and UI.IconTag(it.icon, 11) or "") .. C.white .. it.label .. "|r")
       r.fill:SetWidth(w)
       r.fill:SetColorTexture(it.rgb[1], it.rgb[2], it.rgb[3], 0.92)
@@ -3569,7 +3614,7 @@ local function RefreshExportPoster(rd)
     local it = expRows[i]
     if it then
       local pct = expSum > 0 and math.floor(it.amt * 100 / expSum + 0.5) or 0
-      local w = math.max(4, math.floor(116 * (it.amt / expMax) + 0.5))
+      local w = math.max(4, math.floor(106 * (it.amt / expMax) + 0.5))
       r.name:SetText((it.icon and UI.IconTag(it.icon, 11) or "") .. C.white .. it.label .. "|r")
       r.fill:SetWidth(w)
       r.fill:SetColorTexture(it.rgb[1], it.rgb[2], it.rgb[3], 0.90)
@@ -3582,13 +3627,13 @@ local function RefreshExportPoster(rd)
   end
   pf.expEmpty:SetShown(#expRows == 0)
 
-  -- 6. 拍卖周转对比卡
+  -- 6. 拍卖周转对比卡（内宽 274）
   local ahIn, ahOut, ahNet = bd.ahIn or 0, bd.ahOut or 0, bd.ahNet or 0
   local ahTot = math.max(1, ahIn + ahOut)
   pf.ahNet:SetText((ahNet >= 0 and C.green or C.red) .. DS.Money(ahNet, true) .. "|r")
   if ahIn > 0 or ahOut > 0 then
-    local wIn = math.max(ahIn > 0 and 4 or 0, math.floor(266 * (ahIn / ahTot) + 0.5))
-    local wOut = math.max(0, 266 - wIn)
+    local wIn = math.max(ahIn > 0 and 4 or 0, math.floor(274 * (ahIn / ahTot) + 0.5))
+    local wOut = math.max(0, 274 - wIn)
     pf.ahBarIn:SetWidth(math.max(1, wIn))
     pf.ahBarIn:SetShown(wIn > 0)
     pf.ahBarOut:SetWidth(math.max(1, wOut))
@@ -3597,19 +3642,23 @@ local function RefreshExportPoster(rd)
     pf.ahBarIn:SetShown(false)
     pf.ahBarOut:SetShown(false)
   end
-  local ahSub = string.format("%s回款 +%s  ·  买料/押金 -%s|r", C.grey, DS.Gold(ahIn), DS.Gold(ahOut))
+  local ahSub
   if ah and ((ah.craftSoldCount or 0) > 0 or (ah.pendingCount or 0) > 0) then
-    ahSub = ahSub .. string.format("  ·  待售 %d 件", ah.pendingCount or 0)
+    ahSub = string.format("%s回款+%s金 · 买料-%s金 · 待售%d件|r",
+      C.grey, PosterShortNum(ahIn, false), PosterShortNum(ahOut, false), ah.pendingCount or 0)
+  else
+    ahSub = string.format("%s回款 +%s金 · 买料/押金 -%s金|r",
+      C.grey, PosterShortNum(ahIn, false), PosterShortNum(ahOut, false))
   end
   pf.ahSub:SetText(ahSub)
 
-  -- 7. 玩家交易对比卡
+  -- 7. 玩家交易对比卡（内宽 274）
   local trIn, trOut, trNet = bd.tradeIn or 0, bd.tradeOut or 0, bd.tradeNet or 0
   local trTot = math.max(1, trIn + trOut)
   pf.trNet:SetText((trNet >= 0 and C.green or C.red) .. DS.Money(trNet, true) .. "|r")
   if trIn > 0 or trOut > 0 then
-    local wIn = math.max(trIn > 0 and 4 or 0, math.floor(266 * (trIn / trTot) + 0.5))
-    local wOut = math.max(0, 266 - wIn)
+    local wIn = math.max(trIn > 0 and 4 or 0, math.floor(274 * (trIn / trTot) + 0.5))
+    local wOut = math.max(0, 274 - wIn)
     pf.trBarIn:SetWidth(math.max(1, wIn))
     pf.trBarIn:SetShown(wIn > 0)
     pf.trBarOut:SetWidth(math.max(1, wOut))
@@ -3618,7 +3667,8 @@ local function RefreshExportPoster(rd)
     pf.trBarIn:SetShown(false)
     pf.trBarOut:SetShown(false)
   end
-  pf.trSub:SetText(string.format("%s收金 +%s  ·  支出 -%s|r", C.grey, DS.Gold(trIn), DS.Gold(trOut)))
+  pf.trSub:SetText(string.format("%s收金 +%s金 · 支出 -%s金|r",
+    C.grey, PosterShortNum(trIn, false), PosterShortNum(trOut, false)))
 end
 
 local function RefreshExportBox()
@@ -3784,21 +3834,24 @@ function UI.ShowExport()
       c.topBar = topBar
       return c
     end
-    local c1 = MakeKpiCard(14, 196, 0.24, 0.84, 0.44)
+    local c1 = MakeKpiCard(14, 218, 0.24, 0.84, 0.44)
     pf.kpiNetTop = c1.topBar
-    AddText(c1, UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 12) .. C.header .. "实际净盈余|r", 10, 8, 176, 16, FS_SMALL)
-    pf.kpiNetVal = AddText(c1, "", 10, 28, 176, 28, FS_BIG)
-    pf.kpiNetSub = AddText(c1, "", 10, 60, 176, 16, FS_SMALL)
+    AddText(c1, UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 12) .. C.header .. "实际净盈余|r", 8, 8, 202, 16, FS_SMALL)
+    pf.kpiNetVal = AddText(c1, "", 8, 28, 202, 28, FS_BIG)
+    pf.kpiNetSub = AddText(c1, "", 8, 60, 202, 16, FS_SMALL - 1)
+    if pf.kpiNetSub.SetWordWrap then pcall(pf.kpiNetSub.SetWordWrap, pf.kpiNetSub, false) end
 
-    local c2 = MakeKpiCard(220, 194, 0.96, 0.78, 0.25)
-    AddText(c2, UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 12) .. C.header .. "副本战绩|r", 10, 8, 174, 16, FS_SMALL)
-    pf.kpiRunVal = AddText(c2, "", 10, 28, 174, 28, FS_BIG)
-    pf.kpiRunSub = AddText(c2, "", 10, 60, 174, 16, FS_SMALL)
+    local c2 = MakeKpiCard(240, 188, 0.96, 0.78, 0.25)
+    AddText(c2, UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 12) .. C.header .. "副本战绩|r", 8, 8, 172, 16, FS_SMALL)
+    pf.kpiRunVal = AddText(c2, "", 8, 28, 172, 28, FS_BIG)
+    pf.kpiRunSub = AddText(c2, "", 8, 60, 172, 16, FS_SMALL - 1)
+    if pf.kpiRunSub.SetWordWrap then pcall(pf.kpiRunSub.SetWordWrap, pf.kpiRunSub, false) end
 
-    local c3 = MakeKpiCard(424, 190, 0.30, 0.74, 0.96)
-    pf.kpiFarmLabel = AddText(c3, UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 12) .. C.header .. "野外 Farm|r", 10, 8, 170, 16, FS_SMALL)
-    pf.kpiFarmVal = AddText(c3, "", 10, 28, 170, 28, FS_BIG)
-    pf.kpiFarmSub = AddText(c3, "", 10, 60, 170, 16, FS_SMALL)
+    local c3 = MakeKpiCard(436, 178, 0.30, 0.74, 0.96)
+    pf.kpiFarmLabel = AddText(c3, UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 12) .. C.header .. "野外 Farm|r", 8, 8, 162, 16, FS_SMALL)
+    pf.kpiFarmVal = AddText(c3, "", 8, 28, 162, 28, FS_BIG)
+    pf.kpiFarmSub = AddText(c3, "", 8, 60, 162, 16, FS_SMALL - 1)
+    if pf.kpiFarmSub.SetWordWrap then pcall(pf.kpiFarmSub.SetWordWrap, pf.kpiFarmSub, false) end
 
     -- 第二层：双栏横向进度条构成图
     local function MakeBreakdownPanel(x, w)
@@ -3817,15 +3870,15 @@ function UI.ShowExport()
       local r = CreateFrame("Frame", nil, incP)
       r:SetSize(274, 24)
       r:SetPoint("TOPLEFT", incP, "TOPLEFT", 10, -(35 + (i - 1) * 27))
-      r.name = AddText(r, "", 0, 3, 62, 18, FS_SMALL)
+      r.name = AddText(r, "", 0, 3, 58, 18, FS_SMALL)
       local trk = CreateFrame("Frame", nil, r)
-      trk:SetSize(116, 10)
-      trk:SetPoint("LEFT", r, "LEFT", 64, 0)
+      trk:SetSize(106, 10)
+      trk:SetPoint("LEFT", r, "LEFT", 60, 0)
       Shade(trk, 0.13, 0.16, 0.22, 0.95)
       r.fill = trk:CreateTexture(nil, "ARTWORK")
       r.fill:SetPoint("LEFT", trk, "LEFT", 0, 0)
       r.fill:SetSize(4, 10)
-      r.val = AddText(r, "", 184, 3, 90, 18, FS_SMALL, "RIGHT")
+      r.val = AddText(r, "", 170, 3, 104, 18, FS_SMALL, "RIGHT")
       pf.incRows[i] = r
     end
     pf.incEmpty = AddText(incP, C.dim .. "暂无日常收入记录|r", 10, 76, 274, 20, FS_SMALL, "CENTER")
@@ -3838,15 +3891,15 @@ function UI.ShowExport()
       local r = CreateFrame("Frame", nil, expP)
       r:SetSize(274, 20)
       r:SetPoint("TOPLEFT", expP, "TOPLEFT", 10, -(34 + (i - 1) * 22))
-      r.name = AddText(r, "", 0, 1, 62, 18, FS_SMALL)
+      r.name = AddText(r, "", 0, 1, 58, 18, FS_SMALL)
       local trk = CreateFrame("Frame", nil, r)
-      trk:SetSize(116, 8)
-      trk:SetPoint("LEFT", r, "LEFT", 64, 0)
+      trk:SetSize(106, 8)
+      trk:SetPoint("LEFT", r, "LEFT", 60, 0)
       Shade(trk, 0.13, 0.16, 0.22, 0.95)
       r.fill = trk:CreateTexture(nil, "ARTWORK")
       r.fill:SetPoint("LEFT", trk, "LEFT", 0, 0)
       r.fill:SetSize(4, 8)
-      r.val = AddText(r, "", 184, 1, 90, 18, FS_SMALL, "RIGHT")
+      r.val = AddText(r, "", 170, 1, 104, 18, FS_SMALL, "RIGHT")
       pf.expRows[i] = r
     end
     pf.expEmpty = AddText(expP, C.dim .. "暂无日常花费记录|r", 10, 76, 274, 20, FS_SMALL, "CENTER")
@@ -3861,8 +3914,8 @@ function UI.ShowExport()
       AddText(t, UI.IconTag(iconPath, 12) .. C.header .. titleText .. "|r", 10, 8, 130, 18, FS_SMALL)
       local netTxt = AddText(t, "", 144, 8, 140, 18, FS_SMALL, "RIGHT")
       local trk = CreateFrame("Frame", nil, t)
-      trk:SetSize(266, 8)
-      trk:SetPoint("TOPLEFT", t, "TOPLEFT", 14, -32)
+      trk:SetSize(274, 8)
+      trk:SetPoint("TOPLEFT", t, "TOPLEFT", 10, -32)
       Shade(trk, 0.13, 0.16, 0.22, 0.95)
       local bIn = trk:CreateTexture(nil, "ARTWORK")
       bIn:SetPoint("LEFT", trk, "LEFT", 0, 0)
@@ -3872,7 +3925,8 @@ function UI.ShowExport()
       bOut:SetPoint("RIGHT", trk, "RIGHT", 0, 0)
       bOut:SetSize(1, 8)
       bOut:SetColorTexture(0.92, 0.34, 0.36, 0.94)
-      local subTxt = AddText(t, "", 14, 46, 266, 16, FS_SMALL)
+      local subTxt = AddText(t, "", 10, 46, 274, 16, FS_SMALL - 1)
+      if subTxt.SetWordWrap then pcall(subTxt.SetWordWrap, subTxt, false) end
       return t, netTxt, bIn, bOut, subTxt
     end
     _, pf.ahNet, pf.ahBarIn, pf.ahBarOut, pf.ahSub = MakeTurnCard(14, "拍卖行周转", "Interface\\Icons\\INV_Misc_Coin_17")
