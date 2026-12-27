@@ -79,10 +79,10 @@ UI.BOSS_FILTERS = { "all", "raid", "party" }
 UI.BOSS_FILTER_LABEL = { all = "全部", raid = "仅团本", party = "五人本" }
 UI.bossKillFilter = "all"
 UI.mainQuery = ""
-local RULE_PRESETS = { { 5, 60, false, false, false }, { 10, 60, false, false, false }, { 3, 60, false, false, false }, { 2, 60, false, true, false }, { 1, 60, false, false, false } }
+local RULE_PRESETS = { { 5, 60, false, false, false }, { 10, 60, false, false, false }, { 3, 60, false, false, false }, { 2, 60, false, true, true }, { 1, 60, false, false, false } }
 -- 爆本规则预设（右键菜单、设置窗口共用）：limit, window, 出本起算, 全本共享
 UI.RULE_CHOICES = {
-  { key = "infinite", label = "无限服：全本共享 2次/60分（进本起算）", limit = 2, window = 60, leave = false, global = true },
+  { key = "infinite", label = "无限服：过去60分最多2个进度（出本后释放）", limit = 2, window = 60, leave = true, global = true },
   { key = "classic", label = "怀旧服：同一副本 5次/60分", limit = 5, window = 60, leave = false, global = false },
   { key = "retail", label = "正式服：同一副本 10次/60分", limit = 10, window = 60, leave = false, global = false },
   { key = "strict", label = "严格：同一副本 1次/60分", limit = 1, window = 60, leave = false, global = false },
@@ -511,7 +511,9 @@ local function EntryTips(status, settings)
         end
       end
     end
-    tips[#tips + 1] = string.format("规则：%d 分钟内全账号最多 %d 个进度（%s）", settings.window, settings.limit, byLeave and "出本/重置后计时" or "进本后计时")
+    tips[#tips + 1] = byLeave
+      and string.format("规则：过去 %d 分钟内全账号最多 %d 个副本进度（出本后 %d 分钟滑出）", settings.window, settings.limit, settings.window)
+      or string.format("规则：%d 分钟内全账号最多 %d 个进度（进本后计时）", settings.window, settings.limit)
     return tips
   elseif status.slotRow then
     local byLeave = settings.lockByLeave == true
@@ -3266,7 +3268,13 @@ local function RefreshLock()
           end
           local innerW = pillW - 2
           local slot = slots[i]
-          if not slot then
+          if gAll.serverBlocked and not slot then
+            -- 服务器已明确拒本但本地记录未凑满（如存在其他设备/旧进度）：统一标红表示已满受限，不再亮绿格误导
+            if trkBg then trkBg:SetColorTexture(0.28, 0.12, 0.14, 0.90) end
+            p:SetSize(innerW, 8)
+            p:SetColorTexture(0.92, 0.34, 0.34, 0.92)
+            if cap then cap:Hide() end
+          elseif not slot then
             if trkBg then trkBg:SetColorTexture(0.10, 0.24, 0.16, 0.85) end
             p:SetSize(innerW, 8)
             p:SetColorTexture(0.24, 0.84, 0.44, 0.95)
@@ -3380,7 +3388,11 @@ local function RefreshLock()
           line.at:SetText(C.dim .. "随时可进|r")
         else
           local dot = status.blocked and (C.red .. "●|r ") or (C.orange .. "●|r ")
-          SetText(line.name, dot .. string.format("全本共享 (%d/%d)", status.used or 0, status.limit or 2))
+          if status.serverBlocked then
+            SetText(line.name, dot .. string.format("全本共享 (受限 · %d/%d)", status.limit or 2, status.limit or 2))
+          else
+            SetText(line.name, dot .. string.format("全本共享 (%d/%d)", status.used or 0, status.limit or 2))
+          end
           if status.blocked and status.nextAt then
             line.left:SetText(C.red .. DS.Clock(math.max(0, status.nextAt - now)) .. "|r")
             line.at:SetText(C.grey .. LeftMinsStr(status.nextAt) .. "|r")
@@ -3844,7 +3856,7 @@ function UI.ShowSettings()
     local LX, LW = 18, 300
     Section(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 13) .. "爆本规则", LX, 50, LW)
     local short = {
-      infinite = "无限服 全本共享2次/时(进本算)",
+      infinite = "无限服 过去60分最多2进度(出本算)",
       classic = "怀旧服 同副本5次/60分",
       retail = "正式服 同副本10次/60分",
       strict = "严格 同副本1次/60分",
@@ -4138,7 +4150,7 @@ function UI.RefreshMain()
   if B.hud then
     B.hud:SetText("面板：" .. (HUD_NAMES[s.hud] or s.hud))
   end
-  if s.lockGlobal and s.limit == 2 and not s.lockByLeave then
+  if s.lockGlobal and s.limit == 2 and s.lockByLeave then
     B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. "无限 2次/时")
   elseif s.lockByLeave then
     B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. string.format("出本 %d分%d次", s.window, s.limit))
@@ -6655,7 +6667,7 @@ local function BuildMain()
   B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 532, -(Y.LOCK_TITLE - 2))
   AttachTip(B.rule, {
     C.gold .. "爆本规则预设|r",
-    "默认「无限服」：全账号五人本共享 2次/60分（进本起算）",
+    "默认「无限服」：过去 60 分钟内全账号最多 2 个副本进度（出本后释放）",
     "玩怀旧服(5次/时)或正式服(10次/时)可点此切换或进「设置」修改",
   })
 
