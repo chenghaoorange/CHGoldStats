@@ -3474,9 +3474,156 @@ local function RefreshLock()
   end
 end
 
--- 战报导出弹窗：支持今日 / 本周 / 本月纯文本战报，支持弹窗内直接切换「当前角色 / 全账号」，自动全选方便 Ctrl+C 复制
+-- 战报导出弹窗：默认展示「海报级可视化分享卡片」（截图即发群/发帖），一键切换「纯文本」复制文字
+local exportViewMode = "poster" -- poster | text
+
+local function BuildPosterRows(map, orderKeys, labelTbl, styleTbl)
+  local rows, total = {}, 0
+  for _, k in ipairs(orderKeys) do
+    local amt = tonumber(map and map[k]) or 0
+    if amt > 0 then
+      total = total + amt
+      local st = styleTbl and (styleTbl[k] or styleTbl.other) or nil
+      rows[#rows + 1] = {
+        key = k,
+        amt = amt,
+        label = (st and st.short) or (labelTbl and labelTbl[k]) or k,
+        icon = st and st.icon or nil,
+        rgb = (st and st.rgb) or { 0.45, 0.72, 0.96 },
+        col = (st and st.col) or C.blue,
+      }
+    end
+  end
+  table.sort(rows, function(a, b) return a.amt > b.amt end)
+  return rows, total
+end
+
+local function RefreshExportPoster(rd)
+  local pf = exportFrame and exportFrame.poster
+  if not pf or not rd then return end
+  local bd, curRun, ah, fm = rd.bd, rd.run, rd.ah, rd.farm
+  pf.title:SetText(C.gold .. string.format("%s收支战报 · %s|r", rd.scopeLabel, rd.periodKey) .. "|r")
+  pf.sub:SetText(C.grey .. rd.who .. "|r")
+  if pf.badge then
+    pf.badge:SetText(C.gold .. "CHGoldStats v" .. tostring(DS.VERSION or "2.6.0") .. "|r")
+  end
+
+  -- 1. 净盈余卡片
+  local net = bd.net or 0
+  if pf.kpiNetTop then
+    pf.kpiNetTop:SetColorTexture(net >= 0 and 0.24 or 0.92, net >= 0 and 0.84 or 0.34, net >= 0 and 0.44 or 0.36, 0.95)
+  end
+  pf.kpiNetVal:SetText((net >= 0 and C.green or C.red) .. DS.MoneyIcon(net, true, 12) .. "|r")
+  pf.kpiNetSub:SetText(string.format("%s日常 %s  ·  拍卖 %s  ·  交易 %s|r",
+    C.dim, DS.Gold(bd.dailyNet or 0), DS.Gold(bd.ahNet or 0), DS.Gold(bd.tradeNet or 0)))
+
+  -- 2. 副本战绩卡片
+  if curRun and curRun.count > 0 then
+    pf.kpiRunVal:SetText(C.gold .. tostring(curRun.count) .. "|r" .. C.white .. " 次|r")
+    local eff = (curRun.rateSecs and curRun.rateSecs > 0) and (DS.Gold(curRun.perHour) .. "/h") or "--"
+    pf.kpiRunSub:SetText(string.format("%s用时 %s  ·  效率 %s%s|r", C.dim, DS.Clock(curRun.secs or 0), C.gold, eff))
+  else
+    pf.kpiRunVal:SetText(C.dim .. "0 次|r")
+    pf.kpiRunSub:SetText(C.dim .. rd.scopeLabel .. "暂无副本记录|r")
+  end
+
+  -- 3. 野外 Farm / 总资产卡片
+  if fm and fm.count > 0 then
+    pf.kpiFarmLabel:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 12) .. C.header .. "野外 Farm|r")
+    pf.kpiFarmVal:SetText(C.green .. tostring(fm.count) .. "|r" .. C.white .. " 次|r")
+    pf.kpiFarmSub:SetText(string.format("%s金币 +%s  ·  参考 %s|r", C.dim, DS.Gold(fm.coin or 0), DS.Gold(fm.loot or 0)))
+  else
+    pf.kpiFarmLabel:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 12) .. C.header .. (rd.allChars and "全号总资产" or "当前总资产") .. "|r")
+    pf.kpiFarmVal:SetText(C.gold .. DS.MoneyIcon(rd.totalAssets or 0, false, 11) .. "|r")
+    pf.kpiFarmSub:SetText(C.dim .. "现金 + 银行 + 背包 + 邮箱|r")
+  end
+
+  -- 4. 日常收入横向进度条
+  local incRows, incSum = BuildPosterRows(bd.incByKind, { "vendor", "quest", "loot", "mail" }, DS.INCOME_LABEL, INCOME_STYLE)
+  pf.incTitle:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 12) .. C.header .. "日常收入|r  " .. C.green .. "+" .. DS.Money(bd.dailyIn or 0) .. "|r")
+  local incMax = incRows[1] and incRows[1].amt or 1
+  for i = 1, 4 do
+    local r = pf.incRows[i]
+    local it = incRows[i]
+    if it then
+      local pct = incSum > 0 and math.floor(it.amt * 100 / incSum + 0.5) or 0
+      local w = math.max(4, math.floor(116 * (it.amt / incMax) + 0.5))
+      r.name:SetText((it.icon and UI.IconTag(it.icon, 11) or "") .. C.white .. it.label .. "|r")
+      r.fill:SetWidth(w)
+      r.fill:SetColorTexture(it.rgb[1], it.rgb[2], it.rgb[3], 0.92)
+      r.fill:Show()
+      r.val:SetText(string.format("%s%s|r %s%d%%|r", C.green, DS.Gold(it.amt), C.dim, pct))
+      r:Show()
+    else
+      r:Hide()
+    end
+  end
+  pf.incEmpty:SetShown(#incRows == 0)
+
+  -- 5. 日常花费横向进度条
+  local expRows, expSum = BuildPosterRows(bd.expByKind, { "repair", "merchant", "trainer", "taxi", "mail", "other" }, DS.EXPENSE_LABEL, EXPENSE_STYLE)
+  pf.expTitle:SetText(UI.IconTag("Interface\\Icons\\Trade_BlackSmithing", 12) .. C.header .. "日常花费|r  " .. C.red .. "-" .. DS.Money(bd.dailyOut or 0) .. "|r")
+  local expMax = expRows[1] and expRows[1].amt or 1
+  for i = 1, 5 do
+    local r = pf.expRows[i]
+    local it = expRows[i]
+    if it then
+      local pct = expSum > 0 and math.floor(it.amt * 100 / expSum + 0.5) or 0
+      local w = math.max(4, math.floor(116 * (it.amt / expMax) + 0.5))
+      r.name:SetText((it.icon and UI.IconTag(it.icon, 11) or "") .. C.white .. it.label .. "|r")
+      r.fill:SetWidth(w)
+      r.fill:SetColorTexture(it.rgb[1], it.rgb[2], it.rgb[3], 0.90)
+      r.fill:Show()
+      r.val:SetText(string.format("%s%s|r %s%d%%|r", C.red, DS.Gold(it.amt), C.dim, pct))
+      r:Show()
+    else
+      r:Hide()
+    end
+  end
+  pf.expEmpty:SetShown(#expRows == 0)
+
+  -- 6. 拍卖周转对比卡
+  local ahIn, ahOut, ahNet = bd.ahIn or 0, bd.ahOut or 0, bd.ahNet or 0
+  local ahTot = math.max(1, ahIn + ahOut)
+  pf.ahNet:SetText((ahNet >= 0 and C.green or C.red) .. DS.Money(ahNet, true) .. "|r")
+  if ahIn > 0 or ahOut > 0 then
+    local wIn = math.max(ahIn > 0 and 4 or 0, math.floor(266 * (ahIn / ahTot) + 0.5))
+    local wOut = math.max(0, 266 - wIn)
+    pf.ahBarIn:SetWidth(math.max(1, wIn))
+    pf.ahBarIn:SetShown(wIn > 0)
+    pf.ahBarOut:SetWidth(math.max(1, wOut))
+    pf.ahBarOut:SetShown(wOut > 0)
+  else
+    pf.ahBarIn:SetShown(false)
+    pf.ahBarOut:SetShown(false)
+  end
+  local ahSub = string.format("%s回款 +%s  ·  买料/押金 -%s|r", C.grey, DS.Gold(ahIn), DS.Gold(ahOut))
+  if ah and ((ah.craftSoldCount or 0) > 0 or (ah.pendingCount or 0) > 0) then
+    ahSub = ahSub .. string.format("  ·  待售 %d 件", ah.pendingCount or 0)
+  end
+  pf.ahSub:SetText(ahSub)
+
+  -- 7. 玩家交易对比卡
+  local trIn, trOut, trNet = bd.tradeIn or 0, bd.tradeOut or 0, bd.tradeNet or 0
+  local trTot = math.max(1, trIn + trOut)
+  pf.trNet:SetText((trNet >= 0 and C.green or C.red) .. DS.Money(trNet, true) .. "|r")
+  if trIn > 0 or trOut > 0 then
+    local wIn = math.max(trIn > 0 and 4 or 0, math.floor(266 * (trIn / trTot) + 0.5))
+    local wOut = math.max(0, 266 - wIn)
+    pf.trBarIn:SetWidth(math.max(1, wIn))
+    pf.trBarIn:SetShown(wIn > 0)
+    pf.trBarOut:SetWidth(math.max(1, wOut))
+    pf.trBarOut:SetShown(wOut > 0)
+  else
+    pf.trBarIn:SetShown(false)
+    pf.trBarOut:SetShown(false)
+  end
+  pf.trSub:SetText(string.format("%s收金 +%s  ·  支出 -%s|r", C.grey, DS.Gold(trIn), DS.Gold(trOut)))
+end
+
 local function RefreshExportBox()
   if not exportFrame then return end
+  local rd = DS.ReportData and DS.ReportData(exportAllChars, nil, exportScope) or nil
   local report = DS.TodayReport(exportAllChars, nil, exportScope)
   exportFrame.text = report
   if exportFrame.title then
@@ -3501,11 +3648,41 @@ local function RefreshExportBox()
       SetTabButton(btn, active)
     end
   end
+  if exportFrame.modeBtns then
+    for k, btn in pairs(exportFrame.modeBtns) do
+      local txt = (k == "poster") and "海报图" or "纯文本"
+      local active = (k == exportViewMode)
+      btn.plain = txt
+      btn:SetText(active and (C.gold .. txt .. "|r") or txt)
+      SetTabButton(btn, active)
+    end
+  end
+  if exportFrame.poster then
+    exportFrame.poster:SetShown(exportViewMode == "poster")
+    if exportViewMode == "poster" and rd then
+      RefreshExportPoster(rd)
+    end
+  end
+  if exportFrame.boxBg then
+    exportFrame.boxBg:SetShown(exportViewMode == "text")
+  end
+  if exportFrame.hintTxt then
+    if exportViewMode == "poster" then
+      exportFrame.hintTxt:SetText(C.grey .. "按 Win+Shift+S / 微信截图 直接分享海报  ·  按 ESC 关闭|r")
+    else
+      exportFrame.hintTxt:SetText(C.grey .. "按 Ctrl+C 复制纯文本，按 ESC 关闭|r")
+    end
+  end
+  if exportFrame.selectAllBtn then
+    exportFrame.selectAllBtn:SetText(exportViewMode == "poster" and "复制文本" or "全选文本")
+  end
   if exportFrame.box and exportFrame.box.SetText then
     pcall(exportFrame.box.SetText, exportFrame.box, report)
-    if exportFrame.box.SetFocus then pcall(exportFrame.box.SetFocus, exportFrame.box) end
-    if exportFrame.box.HighlightText then
-      pcall(exportFrame.box.HighlightText, exportFrame.box)
+    if exportViewMode == "text" then
+      if exportFrame.box.SetFocus then pcall(exportFrame.box.SetFocus, exportFrame.box) end
+      if exportFrame.box.HighlightText then
+        pcall(exportFrame.box.HighlightText, exportFrame.box)
+      end
     end
   end
 end
@@ -3513,11 +3690,11 @@ end
 function UI.ShowExport()
   exportAllChars = allChars
   if not exportFrame then
-    exportFrame = Panel("CHGoldStatsExportFrame", UIParent, 540, 300)
+    exportFrame = Panel("CHGoldStatsExportFrame", UIParent, 660, 520)
     exportFrame:SetFrameStrata("FULLSCREEN_DIALOG")
     if exportFrame.SetFrameLevel then pcall(exportFrame.SetFrameLevel, exportFrame, 100) end
     ShadeInset(exportFrame, 3, 0.05, 0.06, 0.09, 0.99)
-    exportFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+    exportFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 10)
     MakeDraggable(exportFrame, "exportPos")
     if type(UISpecialFrames) == "table" then
       table.insert(UISpecialFrames, "CHGoldStatsExportFrame")
@@ -3527,8 +3704,8 @@ function UI.ShowExport()
     hdr:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 3, -3)
     hdr:SetPoint("TOPRIGHT", exportFrame, "TOPRIGHT", -3, -3)
     hdr:SetHeight(36)
-    Rule(exportFrame, 3, 39, 534, C.accent[1], C.accent[2], C.accent[3], 0.45)
-    exportFrame.title = AddText(exportFrame, C.gold .. "今日收支战报|r", 16, 11, 148, 22, FS_SECTION)
+    Rule(exportFrame, 3, 39, 654, C.accent[1], C.accent[2], C.accent[3], 0.45)
+    exportFrame.title = AddText(exportFrame, C.gold .. "今日收支战报|r", 16, 11, 136, 22, FS_SECTION)
     exportFrame.scopeBtns = {}
     for i, item in ipairs({ { "today", "今日" }, { "week", "本周" }, { "month", "本月" } }) do
       local key, label = item[1], item[2]
@@ -3536,7 +3713,7 @@ function UI.ShowExport()
         exportScope = key
         RefreshExportBox()
       end)
-      sb:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 172 + (i - 1) * 52, -9)
+      sb:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 158 + (i - 1) * 52, -9)
       exportFrame.scopeBtns[key] = sb
     end
     exportFrame.charBtns = {}
@@ -3544,32 +3721,183 @@ function UI.ShowExport()
       exportAllChars = false
       RefreshExportBox()
     end)
-    btnSelf:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 334, -9)
+    btnSelf:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 322, -9)
     exportFrame.charBtns.self = btnSelf
-    local btnAll = Button(exportFrame, "全账号", 58, 24, function()
+    local btnAll = Button(exportFrame, "全账号", 56, 24, function()
       exportAllChars = true
       RefreshExportBox()
     end)
-    btnAll:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 406, -9)
+    btnAll:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 394, -9)
     exportFrame.charBtns.all = btnAll
+
+    exportFrame.modeBtns = {}
+    local btnPoster = Button(exportFrame, "海报图", 58, 24, function()
+      exportViewMode = "poster"
+      RefreshExportBox()
+    end)
+    btnPoster:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 464, -9)
+    exportFrame.modeBtns.poster = btnPoster
+    local btnText = Button(exportFrame, "纯文本", 58, 24, function()
+      exportViewMode = "text"
+      RefreshExportBox()
+    end)
+    btnText:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 526, -9)
+    exportFrame.modeBtns.text = btnText
+
     local close = Button(exportFrame, "X", 30, 24, function()
       exportFrame:Hide()
     end)
     close:SetPoint("TOPRIGHT", exportFrame, "TOPRIGHT", -12, -9)
+
+    -- 海报级可视化战报卡片（628 × 422）
+    local pf = CreateFrame("Frame", nil, exportFrame)
+    pf:SetSize(628, 422)
+    pf:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 16, -48)
+    Shade(pf, 0.06, 0.08, 0.12, 0.99)
+    ThinBorder(pf, C.accent[1], C.accent[2], C.accent[3], 0.65)
+    local pTopGlow = pf:CreateTexture(nil, "OVERLAY")
+    pTopGlow:SetPoint("TOPLEFT", pf, "TOPLEFT", 1, -1)
+    pTopGlow:SetPoint("TOPRIGHT", pf, "TOPRIGHT", -1, -1)
+    pTopGlow:SetHeight(2)
+    pTopGlow:SetColorTexture(0.96, 0.78, 0.25, 0.95)
+    local pLogo = pf:CreateTexture(nil, "ARTWORK")
+    pLogo:SetSize(30, 30)
+    pLogo:SetPoint("TOPLEFT", pf, "TOPLEFT", 14, -12)
+    pcall(pLogo.SetTexture, pLogo, "Interface\\AddOns\\CHGoldStats\\icon")
+    pf.title = AddText(pf, "", 52, 10, 390, 22, FS_TITLE)
+    pf.sub = AddText(pf, "", 52, 33, 390, 16, FS_SMALL)
+    pf.badge = AddText(pf, "", 452, 17, 160, 18, FS_SMALL, "RIGHT")
+    Rule(pf, 14, 54, 600, C.accent[1], C.accent[2], C.accent[3], 0.35)
+
+    -- 第一层：3 大核心 KPI 卡片
+    local function MakeKpiCard(x, w, r, g, b)
+      local c = CreateFrame("Frame", nil, pf)
+      c:SetSize(w, 82)
+      c:SetPoint("TOPLEFT", pf, "TOPLEFT", x, -64)
+      Shade(c, 0.09, 0.11, 0.16, 0.96)
+      ThinBorder(c, C.border[1], C.border[2], C.border[3], 0.45)
+      local topBar = c:CreateTexture(nil, "OVERLAY")
+      topBar:SetPoint("TOPLEFT", c, "TOPLEFT", 1, -1)
+      topBar:SetPoint("TOPRIGHT", c, "TOPRIGHT", -1, -1)
+      topBar:SetHeight(2)
+      topBar:SetColorTexture(r, g, b, 0.92)
+      c.topBar = topBar
+      return c
+    end
+    local c1 = MakeKpiCard(14, 196, 0.24, 0.84, 0.44)
+    pf.kpiNetTop = c1.topBar
+    AddText(c1, UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 12) .. C.header .. "实际净盈余|r", 10, 8, 176, 16, FS_SMALL)
+    pf.kpiNetVal = AddText(c1, "", 10, 28, 176, 28, FS_BIG)
+    pf.kpiNetSub = AddText(c1, "", 10, 60, 176, 16, FS_SMALL)
+
+    local c2 = MakeKpiCard(220, 194, 0.96, 0.78, 0.25)
+    AddText(c2, UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 12) .. C.header .. "副本战绩|r", 10, 8, 174, 16, FS_SMALL)
+    pf.kpiRunVal = AddText(c2, "", 10, 28, 174, 28, FS_BIG)
+    pf.kpiRunSub = AddText(c2, "", 10, 60, 174, 16, FS_SMALL)
+
+    local c3 = MakeKpiCard(424, 190, 0.30, 0.74, 0.96)
+    pf.kpiFarmLabel = AddText(c3, UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 12) .. C.header .. "野外 Farm|r", 10, 8, 170, 16, FS_SMALL)
+    pf.kpiFarmVal = AddText(c3, "", 10, 28, 170, 28, FS_BIG)
+    pf.kpiFarmSub = AddText(c3, "", 10, 60, 170, 16, FS_SMALL)
+
+    -- 第二层：双栏横向进度条构成图
+    local function MakeBreakdownPanel(x, w)
+      local p = CreateFrame("Frame", nil, pf)
+      p:SetSize(w, 152)
+      p:SetPoint("TOPLEFT", pf, "TOPLEFT", x, -156)
+      Shade(p, 0.08, 0.10, 0.15, 0.94)
+      ThinBorder(p, C.border[1], C.border[2], C.border[3], 0.40)
+      return p
+    end
+    local incP = MakeBreakdownPanel(14, 294)
+    pf.incTitle = AddText(incP, "", 10, 8, 274, 18, FS_BODY)
+    Rule(incP, 10, 28, 274, C.border[1], C.border[2], C.border[3], 0.30)
+    pf.incRows = {}
+    for i = 1, 4 do
+      local r = CreateFrame("Frame", nil, incP)
+      r:SetSize(274, 24)
+      r:SetPoint("TOPLEFT", incP, "TOPLEFT", 10, -(35 + (i - 1) * 27))
+      r.name = AddText(r, "", 0, 3, 62, 18, FS_SMALL)
+      local trk = CreateFrame("Frame", nil, r)
+      trk:SetSize(116, 10)
+      trk:SetPoint("LEFT", r, "LEFT", 64, 0)
+      Shade(trk, 0.13, 0.16, 0.22, 0.95)
+      r.fill = trk:CreateTexture(nil, "ARTWORK")
+      r.fill:SetPoint("LEFT", trk, "LEFT", 0, 0)
+      r.fill:SetSize(4, 10)
+      r.val = AddText(r, "", 184, 3, 90, 18, FS_SMALL, "RIGHT")
+      pf.incRows[i] = r
+    end
+    pf.incEmpty = AddText(incP, C.dim .. "暂无日常收入记录|r", 10, 76, 274, 20, FS_SMALL, "CENTER")
+
+    local expP = MakeBreakdownPanel(320, 294)
+    pf.expTitle = AddText(expP, "", 10, 8, 274, 18, FS_BODY)
+    Rule(expP, 10, 28, 274, C.border[1], C.border[2], C.border[3], 0.30)
+    pf.expRows = {}
+    for i = 1, 5 do
+      local r = CreateFrame("Frame", nil, expP)
+      r:SetSize(274, 20)
+      r:SetPoint("TOPLEFT", expP, "TOPLEFT", 10, -(34 + (i - 1) * 22))
+      r.name = AddText(r, "", 0, 1, 62, 18, FS_SMALL)
+      local trk = CreateFrame("Frame", nil, r)
+      trk:SetSize(116, 8)
+      trk:SetPoint("LEFT", r, "LEFT", 64, 0)
+      Shade(trk, 0.13, 0.16, 0.22, 0.95)
+      r.fill = trk:CreateTexture(nil, "ARTWORK")
+      r.fill:SetPoint("LEFT", trk, "LEFT", 0, 0)
+      r.fill:SetSize(4, 8)
+      r.val = AddText(r, "", 184, 1, 90, 18, FS_SMALL, "RIGHT")
+      pf.expRows[i] = r
+    end
+    pf.expEmpty = AddText(expP, C.dim .. "暂无日常花费记录|r", 10, 76, 274, 20, FS_SMALL, "CENTER")
+
+    -- 第三层：拍卖周转 & 玩家交易双向比例对比双卡
+    local function MakeTurnCard(x, titleText, iconPath)
+      local t = CreateFrame("Frame", nil, pf)
+      t:SetSize(294, 70)
+      t:SetPoint("TOPLEFT", pf, "TOPLEFT", x, -318)
+      Shade(t, 0.08, 0.10, 0.15, 0.94)
+      ThinBorder(t, C.border[1], C.border[2], C.border[3], 0.40)
+      AddText(t, UI.IconTag(iconPath, 12) .. C.header .. titleText .. "|r", 10, 8, 130, 18, FS_SMALL)
+      local netTxt = AddText(t, "", 144, 8, 140, 18, FS_SMALL, "RIGHT")
+      local trk = CreateFrame("Frame", nil, t)
+      trk:SetSize(266, 8)
+      trk:SetPoint("TOPLEFT", t, "TOPLEFT", 14, -32)
+      Shade(trk, 0.13, 0.16, 0.22, 0.95)
+      local bIn = trk:CreateTexture(nil, "ARTWORK")
+      bIn:SetPoint("LEFT", trk, "LEFT", 0, 0)
+      bIn:SetSize(1, 8)
+      bIn:SetColorTexture(0.24, 0.84, 0.44, 0.94)
+      local bOut = trk:CreateTexture(nil, "ARTWORK")
+      bOut:SetPoint("RIGHT", trk, "RIGHT", 0, 0)
+      bOut:SetSize(1, 8)
+      bOut:SetColorTexture(0.92, 0.34, 0.36, 0.94)
+      local subTxt = AddText(t, "", 14, 46, 266, 16, FS_SMALL)
+      return t, netTxt, bIn, bOut, subTxt
+    end
+    _, pf.ahNet, pf.ahBarIn, pf.ahBarOut, pf.ahSub = MakeTurnCard(14, "拍卖行周转", "Interface\\Icons\\INV_Misc_Coin_17")
+    _, pf.trNet, pf.trBarIn, pf.trBarOut, pf.trSub = MakeTurnCard(320, "玩家当面交易", "Interface\\Icons\\INV_Misc_Coin_05")
+
+    Rule(pf, 14, 396, 600, C.border[1], C.border[2], C.border[3], 0.30)
+    AddText(pf, C.dim .. "数据收支严格守恒 · 自动剔除号内互转与假0冲正|r", 14, 401, 330, 16, FS_SMALL)
+    AddText(pf, C.gold .. "新手盒子 / 小黑盒 搜索「CH 收支账本」|r", 344, 401, 270, 16, FS_SMALL, "RIGHT")
+    exportFrame.poster = pf
+
+    -- 纯文本复制模式（保留原功能）
     local boxBg = CreateFrame("Frame", nil, exportFrame)
-    boxBg:SetSize(508, 202)
+    boxBg:SetSize(628, 422)
     boxBg:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 16, -48)
     Shade(boxBg, 0.04, 0.05, 0.08, 0.95)
     ThinBorder(boxBg, C.border[1], C.border[2], C.border[3], 0.5)
     local okE, box = pcall(CreateFrame, "EditBox", nil, boxBg)
     if okE and box then
-      box:SetSize(492, 188)
-      box:SetPoint("TOPLEFT", boxBg, "TOPLEFT", 8, -7)
+      box:SetSize(608, 404)
+      box:SetPoint("TOPLEFT", boxBg, "TOPLEFT", 10, -9)
       if box.SetMultiLine then pcall(box.SetMultiLine, box, true) end
-      if box.SetAutoFocus then pcall(box.SetAutoFocus, box, true) end
+      if box.SetAutoFocus then pcall(box.SetAutoFocus, box, false) end
       if box.SetFont then
         local font, _, flags = GameFontHighlight:GetFont()
-        pcall(box.SetFont, box, font, FS_SMALL, flags)
+        pcall(box.SetFont, box, font, FS_BODY, flags)
       end
       if box.SetScript then
         pcall(box.SetScript, box, "OnEscapePressed", function()
@@ -3578,14 +3906,21 @@ function UI.ShowExport()
       end
       exportFrame.box = box
     end
-    AddText(exportFrame, C.grey .. "按 Ctrl+C 复制，按 ESC 关闭|r", 16, 262, 260, 20, FS_SMALL)
-    local selectAll = Button(exportFrame, "全选文本", 86, 26, function()
+    exportFrame.boxBg = boxBg
+
+    exportFrame.hintTxt = AddText(exportFrame, C.grey .. "按 Win+Shift+S / 微信截图 直接分享海报  ·  按 ESC 关闭|r", 16, 484, 420, 20, FS_SMALL)
+    local selectAll = Button(exportFrame, "复制文本", 92, 26, function()
+      if exportViewMode ~= "text" then
+        exportViewMode = "text"
+        RefreshExportBox()
+      end
       if exportFrame.box then
         if exportFrame.box.SetFocus then pcall(exportFrame.box.SetFocus, exportFrame.box) end
         if exportFrame.box.HighlightText then pcall(exportFrame.box.HighlightText, exportFrame.box) end
       end
     end)
     selectAll:SetPoint("BOTTOMRIGHT", exportFrame, "BOTTOMRIGHT", -16, 12)
+    exportFrame.selectAllBtn = selectAll
   end
   UI.exportFrame = exportFrame
   RefreshExportBox()

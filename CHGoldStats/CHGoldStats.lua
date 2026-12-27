@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.5.6"
+  return "2.6.0"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -6349,9 +6349,8 @@ function DS.PeriodBreakdown(scope, now, allChars)
   }
 end
 
--- 生成一段可复制的战报纯文本（支持 today / week / month，发群/记账用）
--- 将「实际净盈余（日常打金净收）」与「拍卖行/玩家交易本金周转流水」清晰分层展示，各分项之和严格守恒
-function DS.TodayReport(allChars, now, scope)
+-- 抽取战报结构化数据（海报可视化卡片与纯文本战报共用同一份 100% 守恒数据源）
+function DS.ReportData(allChars, now, scope)
   now = now or time()
   scope = (scope == "week" or scope == "month") and scope or "today"
   local periodKind = scope == "today" and "day" or scope
@@ -6377,6 +6376,44 @@ function DS.TodayReport(allChars, now, scope)
       break
     end
   end
+  local ah = DS.AuctionTradeStats(scope, now, allChars)
+  local fCnt, fSecs, fCoin, fLoot = 0, 0, 0, 0
+  local function scanFarms(cd)
+    for _, f in ipairs((cd and cd.farms) or {}) do
+      if DS.PeriodKey(f.at, periodKind) == periodKey then
+        fCnt = fCnt + 1
+        fSecs = fSecs + (f.secs or 0)
+        fCoin = fCoin + (f.coin or 0)
+        fLoot = fLoot + (f.loot or 0)
+      end
+    end
+  end
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do if type(cd) == "table" then scanFarms(cd) end end
+  else
+    scanFarms(DS.data)
+  end
+  return {
+    scope = scope,
+    scopeLabel = scopeLabel,
+    periodKind = periodKind,
+    periodKey = periodKey,
+    who = who,
+    allChars = allChars and true or false,
+    bd = bd,
+    run = curRun,
+    ah = ah,
+    farm = { count = fCnt, secs = fSecs, coin = fCoin, loot = fLoot },
+    totalAssets = DS.TotalAssetsValue and (DS.TotalAssetsValue(allChars) or 0) or 0,
+  }
+end
+
+-- 生成一段可复制的战报纯文本（支持 today / week / month，发群/记账用）
+-- 将「实际净盈余（日常打金净收）」与「拍卖行/玩家交易本金周转流水」清晰分层展示，各分项之和严格守恒
+function DS.TodayReport(allChars, now, scope)
+  local rd = DS.ReportData(allChars, now, scope)
+  local bd, curRun, ah, fm = rd.bd, rd.run, rd.ah, rd.farm
+  local scopeLabel, periodKey, who = rd.scopeLabel, rd.periodKey, rd.who
   local lines = {
     string.format("【CH 收支账本 · %s %s】%s", scopeLabel, periodKey, who),
   }
@@ -6425,7 +6462,6 @@ function DS.TodayReport(allChars, now, scope)
     lines[#lines + 1] = string.format("日常花费 (-%s)：%s", DS.Money(bd.dailyOut), table.concat(dailyOutParts, "，"))
   end
 
-  local ah = DS.AuctionTradeStats(scope, now, allChars)
   if hasAhTurn or (ah and ah.pendingCount > 0) then
     local ahLine = string.format("拍卖周转 (净 %s)：回款 +%s  |  买料/押金 -%s",
       DS.Money(bd.ahNet, true), DS.Money(bd.ahIn), DS.Money(bd.ahOut))
@@ -6441,25 +6477,9 @@ function DS.TodayReport(allChars, now, scope)
       DS.Money(bd.tradeNet, true), DS.Money(bd.tradeIn), DS.Money(bd.tradeOut))
   end
 
-  local fCnt, fSecs, fCoin, fLoot = 0, 0, 0, 0
-  local function scanFarms(cd)
-    for _, f in ipairs((cd and cd.farms) or {}) do
-      if DS.PeriodKey(f.at, periodKind) == periodKey then
-        fCnt = fCnt + 1
-        fSecs = fSecs + (f.secs or 0)
-        fCoin = fCoin + (f.coin or 0)
-        fLoot = fLoot + (f.loot or 0)
-      end
-    end
-  end
-  if allChars and DS.db and type(DS.db.chars) == "table" then
-    for _, cd in pairs(DS.db.chars) do if type(cd) == "table" then scanFarms(cd) end end
-  else
-    scanFarms(DS.data)
-  end
-  if fCnt > 0 then
+  if fm.count > 0 then
     lines[#lines + 1] = string.format("野外Farm：%d 次，总用时 %s，金币 +%s，拾取参考 %s",
-      fCnt, DS.Clock(fSecs), DS.Money(fCoin), DS.Money(fLoot))
+      fm.count, DS.Clock(fm.secs), DS.Money(fm.coin), DS.Money(fm.loot))
   end
   return PlainText(table.concat(lines, "\n"))
 end
