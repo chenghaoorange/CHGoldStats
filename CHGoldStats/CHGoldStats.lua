@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.5.1"
+  return "2.5.2"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -590,10 +590,13 @@ function DS.OnLogin()
   if DS.BackfillCraftCosts then
     DS.BackfillCraftCosts()
   end
-  -- v2.4.18 一次性历史脏数据自检与清洗：修正漏算现金的旧资产快照、剔除 cash=0 假快照、清理陈年银行基准
-  if DS.AuditAndCleanOldData and not DS.db.dataCleanV2418 then
+  -- v2.4.18 & v2.5.2 历史脏数据自检与清洗：修正漏算现金的旧资产快照、清洗旧版切图假 0 对称冲正脏流水、补标同账号内部邮件转账
+  if DS.AuditAndCleanOldData and (not DS.db.dataCleanV2418 or not DS.db.dataCleanV252) then
     DS.db.dataCleanV2418 = true
+    DS.db.dataCleanV252 = true
     DS.AuditAndCleanOldData(false)
+  elseif DS.MarkHistoricalInternalTransfers then
+    DS.MarkHistoricalInternalTransfers()
   end
   -- 自动归档清理：每 7 天最多自动执行一次，将超过 90 天的零散明细压缩为按天统计
   if DS.ArchiveOldRecords and (not DS.db.lastArchiveAt or (now - DS.db.lastArchiveAt) >= 7 * 86400) then
@@ -2390,7 +2393,7 @@ end
 -- ---------------------------------------------------------------------------
 
 local LEDGER_KEEP_DAYS = 60 -- 背包按天台账最多留多少天
-local MAX_EXPENSES = 500 -- 最多保留多少条花费/收入明细
+local MAX_EXPENSES = 2000 -- 最多保留多少条花费/收入明细（扩容至 2000 防止高频拍卖制造角色月内挤掉早期明细）
 local ARCHIVE_KEEP_DAYS = 90 -- 超过 90 天的零散明细自动/手动归档压缩
 local EXPENSE_MERGE_WINDOW = 300 -- 5 分钟内同类别、同地点的连续收支（如连续卖灰/买材料/多次上架）合并为一条
 
@@ -2448,9 +2451,54 @@ local function MoneyCategory(delta)
   return "loot"
 end
 
+-- 截取字符串中全角“（”或半角“(”之前的部分（避免在 Lua 字节级 [...] 字符集里放多字节中文括号导致误截汉字如“爱”）
+local function BeforeParen(str)
+  if type(str) ~= "string" then return nil end
+  local p1 = str:find("（", 1, true)
+  local p2 = str:find("(", 1, true)
+  local cut = (p1 and p2 and math.min(p1, p2)) or p1 or p2
+  return cut and str:sub(1, cut - 1) or str
+end
+
+-- 提取干净的角色短名（剥离颜色码、首尾空白、括号后缀、服务器后缀与头衔空格）
+function DS.CleanCharShortName(name)
+  if not Text(name) then return nil end
+  local s = tostring(name):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+  s = DS.Trim(BeforeParen(s) or s)
+  if s == "" then return nil end
+  local short = s:match("^([^%-%s]+)") or s
+  short = DS.Trim(short)
+  return (short ~= "" and short ~= "?") and short or nil
+end
+
+-- 判断角色名是否属于本账号下的其他已记录角色（用于识别大小号邮件互寄内部转账）
+function DS.IsOwnAltName(name, excludeKey)
+  local want = DS.CleanCharShortName(name)
+  if not want or not DS.db or type(DS.db.chars) ~= "table" then
+    return false, nil
+  end
+  local exShort = excludeKey and DS.CleanCharShortName(excludeKey) or nil
+  for k, cd in pairs(DS.db.chars) do
+    if type(k) == "string" and type(cd) == "table" and k ~= excludeKey then
+      local ks = DS.CleanCharShortName(k)
+      if ks and ks == want and ks ~= exShort then
+        return true, k
+      end
+    end
+  end
+  return false, nil
+end
+
 -- 记录最近一次花费/收入动作的线索（通过安全的 hooksecurefunc 捕获：修理、商人买卖、拍卖行、邮件等）
-function DS.NoteSpendHint(kind, detail, itemID, qty)
-  DS.lastSpendHint = { kind = kind, detail = detail, itemID = tonumber(itemID) or nil, qty = tonumber(qty) or nil, at = time() }
+function DS.NoteSpendHint(kind, detail, itemID, qty, internal)
+  DS.lastSpendHint = {
+    kind = kind,
+    detail = detail,
+    itemID = tonumber(itemID) or nil,
+    qty = tonumber(qty) or nil,
+    internal = internal and true or nil,
+    at = time(),
+  }
 end
 
 -- 从拍卖收入 detail/itemName 中提取纯净物品名（去掉方括号、数量后缀与“拍卖成功：”等前缀）
@@ -2654,8 +2702,17 @@ function DS.SyncSoldPrices()
   return synced
 end
 
-function DS.NoteIncomeHint(kind, detail, itemID, qty, quality, itemName)
-  local h = { kind = kind, detail = detail, itemID = tonumber(itemID) or nil, qty = tonumber(qty) or nil, quality = quality, itemName = itemName, at = time() }
+function DS.NoteIncomeHint(kind, detail, itemID, qty, quality, itemName, internal)
+  local h = {
+    kind = kind,
+    detail = detail,
+    itemID = tonumber(itemID) or nil,
+    qty = tonumber(qty) or nil,
+    quality = quality,
+    itemName = itemName,
+    internal = internal and true or nil,
+    at = time(),
+  }
   DS.lastIncomeHint = h
   DS.incomeHintQueue = DS.incomeHintQueue or {}
   local now = h.at
@@ -3459,6 +3516,23 @@ end
       end
     end)
   end
+  -- 5b2. 发件箱寄送邮件（自动识别寄给本账号其他角色的内部转账）
+  if type(SendMail) == "function" then
+    pcall(hooksecurefunc, "SendMail", function(recipient, subject)
+      local target = Text(recipient) and DS.Trim(recipient) or nil
+      DS.lastSendMailTarget = target
+      DS.lastSendMailAt = time()
+      if target and target ~= "" then
+        local isAlt = DS.IsOwnAltName and DS.IsOwnAltName(target, DS.key)
+        local subTxt = (Text(subject) and DS.Trim(subject) ~= "") and ("（" .. DS.Trim(subject) .. "）") or ""
+        if isAlt then
+          DS.NoteSpendHint("mail", "邮寄给本号角色 " .. (DS.CleanCharShortName(target) or target) .. subTxt, nil, nil, true)
+        else
+          DS.NoteSpendHint("mail", "寄送邮件给 " .. target .. subTxt)
+        end
+      end
+    end)
+  end
   -- 5c. 邮箱收款/取件（区分拍卖成功收款 vs 拍卖行撤销/到期/被超退回）
   local function IsAuctionReturnMail(subject, sender, invType)
     if invType == "seller" then
@@ -3528,10 +3602,12 @@ end
         DS.NoteIncomeHint("auction", subject, sID, 1, nil, sName)
         return
       end
-      if Text(sender) and sender ~= "" then
-        DS.NoteIncomeHint("mail", "收到邮件：" .. sender .. "（" .. subject .. "）")
-        return
-      end
+    end
+    if Text(sender) and sender ~= "" then
+      local isAlt = DS.IsOwnAltName and DS.IsOwnAltName(sender, DS.key)
+      local subPart = (Text(subject) and subject ~= "") and ("（" .. subject .. "）") or ""
+      DS.NoteIncomeHint("mail", "收到邮件：" .. sender .. subPart, nil, nil, nil, nil, isAlt)
+      return
     end
   end
   if type(TakeInboxMoney) == "function" then
@@ -4380,14 +4456,14 @@ local function ClassifyIncome(nowTime, cat)
       local qh = table.remove(DS.incomeHintQueue, 1)
       if qh and nowTime - (qh.at or 0) <= 5 then
         if DS.lastIncomeHint == qh then DS.lastIncomeHint = nil end
-        return qh.kind or cat or "loot", qh.detail or (DS.INCOME_LABEL[qh.kind] or "其他收入"), qh.quality, qh.itemID, qh.qty, qh.itemName
+        return qh.kind or cat or "loot", qh.detail or (DS.INCOME_LABEL[qh.kind] or "其他收入"), qh.quality, qh.itemID, qh.qty, qh.itemName, qh.internal
       end
     end
   end
   local hint = DS.lastIncomeHint
   if hint and nowTime - hint.at <= 5 then
     DS.lastIncomeHint = nil
-    return hint.kind or cat or "loot", hint.detail or (DS.INCOME_LABEL[hint.kind] or "其他收入"), hint.quality, hint.itemID, hint.qty, hint.itemName
+    return hint.kind or cat or "loot", hint.detail or (DS.INCOME_LABEL[hint.kind] or "其他收入"), hint.quality, hint.itemID, hint.qty, hint.itemName, hint.internal
   end
   if FrameShown("MailFrame") then
     return "mail", "邮箱收款"
@@ -4455,7 +4531,7 @@ local function MergeIncomeInto(prev, amt, detail, at)
   end
 end
 
-function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, itemName)
+function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, itemName, internal)
   local data = DS.data
   local amt = math.floor((tonumber(amount) or 0) + 0.5)
   if not data or amt <= 0 then
@@ -4467,7 +4543,7 @@ function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, it
   local d = detail or DS.INCOME_LABEL[k] or "其他收入"
   local zone = ZoneText(GetRealZoneText)
   local z = zone ~= "" and zone or nil
-  local mergeable = ShouldMergeIncome(k, amt, quality)
+  local mergeable = (not internal) and ShouldMergeIncome(k, amt, quality) or false
   local prev = data.incomes[#data.incomes]
   if mergeable and prev and prev.mergeable and prev.kind == k and prev.zone == z and math.abs(at - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
     MergeIncomeInto(prev, amt, d, at)
@@ -4501,6 +4577,7 @@ function DS.RecordIncome(amount, kind, detail, nowTime, quality, itemID, qty, it
     detail = d,
     zone = z,
     mergeable = mergeable or nil,
+    internal = internal and true or nil,
   }
   if totalMatched > 0 then
     if craftMatched > 0 then
@@ -4557,6 +4634,7 @@ function DS.AllIncomes(allChars, kindFilter)
             crafted = inc.crafted, resale = inc.resale, costSource = inc.costSource,
             cost = inc.cost, profit = inc.profit,
             itemID = inc.itemID, itemName = inc.itemName, qty = inc.qty, mats = inc.mats,
+            internal = inc.internal, internalPairAt = inc.internalPairAt, internalPairAmt = inc.internalPairAmt,
           }
         else
           out[#out + 1] = inc
@@ -5154,7 +5232,7 @@ local function ClassifyExpense(nowTime)
   local hint = DS.lastSpendHint
   if hint and nowTime - hint.at <= 5 then
     DS.lastSpendHint = nil
-    return hint.kind or "other", hint.detail or (DS.EXPENSE_LABEL[hint.kind] or "其他花费"), hint.itemID, hint.qty
+    return hint.kind or "other", hint.detail or (DS.EXPENSE_LABEL[hint.kind] or "其他花费"), hint.itemID, hint.qty, hint.internal
   end
   if FrameShown("MerchantFrame") then
     local repairing = type(InRepairMode) == "function" and InRepairMode() == true
@@ -5168,6 +5246,13 @@ local function ClassifyExpense(nowTime)
   end
   if FrameShown("MailFrame") then
     if FrameShown("SendMailFrame") then
+      local target = DS.lastSendMailTarget
+      if Text(target) and target ~= "" and (nowTime - (DS.lastSendMailAt or 0)) <= 10 then
+        if DS.IsOwnAltName and DS.IsOwnAltName(target, DS.key) then
+          return "mail", "邮寄给本号角色 " .. (DS.CleanCharShortName(target) or target), nil, nil, true
+        end
+        return "mail", "寄送邮件给 " .. target
+      end
       return "mail", "寄送邮件/金币"
     end
     return "mail", "邮箱邮费/付费取信"
@@ -5224,8 +5309,8 @@ local function MergeExpenseInto(prev, amt, detail, at)
   end
 end
 
--- 记一笔花费明细（5 分钟内同类别同地点自动合并，悬停可看逐项明细）
-function DS.RecordExpense(amount, kind, detail, nowTime)
+-- 记一笔花费明细（5 分钟内同类别同地点自动合并，悬停可看逐项明细；内部转账独立记录不与普通邮费合并）
+function DS.RecordExpense(amount, kind, detail, nowTime, internal)
   local data = DS.data
   local amt = math.floor((tonumber(amount) or 0) + 0.5)
   if not data or amt <= 0 then
@@ -5237,6 +5322,7 @@ function DS.RecordExpense(amount, kind, detail, nowTime)
   local d = detail or DS.EXPENSE_LABEL[k] or "其他花费"
   local zone = ZoneText(GetRealZoneText)
   local z = zone ~= "" and zone or nil
+  local isInt = internal == true
   local prev = data.expenses[#data.expenses]
   local function sameSubKind(d1, d2)
     if k ~= "auction" then return true end
@@ -5244,7 +5330,7 @@ function DS.RecordExpense(amount, kind, detail, nowTime)
     local s2 = tostring(d2 or ""):find("上架", 1, true) ~= nil
     return s1 == s2
   end
-  if prev and prev.kind == k and prev.zone == z and sameSubKind(prev.detail, d) and math.abs(at - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
+  if not isInt and prev and not prev.internal and prev.kind == k and prev.zone == z and sameSubKind(prev.detail, d) and math.abs(at - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
     MergeExpenseInto(prev, amt, d, at)
     return
   end
@@ -5254,6 +5340,7 @@ function DS.RecordExpense(amount, kind, detail, nowTime)
     kind = k,
     detail = d,
     zone = z,
+    internal = isInt or nil,
   }
   while #data.expenses > MAX_EXPENSES do
     table.remove(data.expenses, 1)
@@ -5274,7 +5361,7 @@ function DS.MergeRecentExpenses()
   for i = 2, #data.expenses do
     local cur = data.expenses[i]
     local prev = out[#out]
-    if prev and prev.kind == cur.kind and prev.zone == cur.zone
+    if prev and not prev.internal and not cur.internal and prev.kind == cur.kind and prev.zone == cur.zone
       and (cur.kind ~= "auction" or ((tostring(prev.detail or ""):find("上架", 1, true) ~= nil) == (tostring(cur.detail or ""):find("上架", 1, true) ~= nil)))
       and math.abs((cur.at or 0) - (prev.at or 0)) <= EXPENSE_MERGE_WINDOW then
       if type(cur.sub) == "table" then
@@ -5389,6 +5476,251 @@ end
 -- 某时段（today / week / month / all）的背包真实金币汇总：收支分离（income >= 0，expense >= 0，net = income - expense）
 -- 对于升级前还没有 ledger 台账的历史日期，用当天副本历史记录的现金收入自动补齐，保证切换本周/本月/合计有真实差异
 -- allChars 为真时汇总账号下全部角色
+-- 扫描全账号历史收支明细，幂等补标大小号之间的内部邮件互转（支持双向配对及早期被 500 条上限挤出的历史邮件对冲）
+function DS.MarkHistoricalInternalTransfers()
+  if not DS.db or type(DS.db.chars) ~= "table" then
+    return 0
+  end
+  local ownByShort = {}
+  local charCount = 0
+  for k, cd in pairs(DS.db.chars) do
+    if type(k) == "string" and type(cd) == "table" then
+      local short = DS.CleanCharShortName(k)
+      if short then
+        ownByShort[short] = k
+        charCount = charCount + 1
+      end
+    end
+  end
+  if charCount < 2 then
+    return 0
+  end
+  local newlyMarked = 0
+  for _, cd in pairs(DS.db.chars) do
+    if type(cd) == "table" then
+      for _, ex in ipairs(cd.expenses or {}) do
+        ex._paired = nil
+      end
+      for _, inc in ipairs(cd.incomes or {}) do
+        inc._paired = nil
+      end
+    end
+  end
+  -- 1. 从收件方邮件标题反查发件角色（如“收到邮件：星成浩宇...”）并配对发件方支出
+  for charKey, cd in pairs(DS.db.chars) do
+    if type(cd) == "table" then
+      for _, inc in ipairs(cd.incomes or {}) do
+        local iAmt = tonumber(inc.amount) or 0
+        if inc.kind == "mail" and iAmt > 0 then
+          local d = tostring(inc.detail or "")
+          local afterColon = d:match("^收到邮件：(.+)$") or d:match("^收到邮件:%s*(.+)$")
+          local rawSender = afterColon and BeforeParen(afterColon) or nil
+          local senderShort = rawSender and DS.CleanCharShortName(rawSender) or nil
+          local senderKey = senderShort and ownByShort[senderShort] or nil
+          if senderKey and senderKey ~= charKey then
+            if not inc.internal then
+              newlyMarked = newlyMarked + 1
+            end
+            inc.internal = true
+            inc.internalFrom = senderKey
+            local senderCD = DS.db.chars[senderKey]
+            local bestEx, bestDt = nil, nil
+            for _, ex in ipairs((senderCD and senderCD.expenses) or {}) do
+              if ex.kind == "mail" and not ex._paired then
+                local dt = (tonumber(inc.at) or 0) - (tonumber(ex.at) or 0)
+                local da = (tonumber(ex.amount) or 0) - iAmt
+                if dt >= -120 and dt <= 86400 * 30 and da >= -100 and da <= 5000 then
+                  local adt = math.abs(dt)
+                  if not bestDt or adt < bestDt then
+                    bestEx, bestDt = ex, adt
+                  end
+                end
+              end
+            end
+            if bestEx then
+              if not bestEx.internal then
+                newlyMarked = newlyMarked + 1
+              end
+              bestEx._paired = true
+              inc._paired = true
+              bestEx.internal = true
+              local pairAmt = math.min(tonumber(bestEx.amount) or 0, iAmt)
+              bestEx.internalTransferAmt = pairAmt
+              bestEx.internalPairAt = inc.at
+              bestEx.internalUnpairedAmt = nil
+              inc.internalPairAt = bestEx.at
+              inc.internalPairAmt = pairAmt
+            end
+          end
+        end
+      end
+    end
+  end
+  -- 2. 反向兜底：发件方已明确记录“邮寄给本号角色 XXX”，收件方无主题邮件补配对
+  for charKey, cd in pairs(DS.db.chars) do
+    if type(cd) == "table" then
+      for _, ex in ipairs(cd.expenses or {}) do
+        local eAmt = tonumber(ex.amount) or 0
+        if ex.internal and not ex._paired and ex.kind == "mail" and eAmt > 0 then
+          local d = tostring(ex.detail or "")
+          local afterPrefix = d:match("^邮寄给本号角色%s+(.+)$")
+          local rawTarget = afterPrefix and BeforeParen(afterPrefix) or nil
+          local targetShort = rawTarget and DS.CleanCharShortName(rawTarget) or nil
+          local targetKey = targetShort and ownByShort[targetShort] or nil
+          if targetKey and targetKey ~= charKey then
+            local targetCD = DS.db.chars[targetKey]
+            local bestInc, bestDt = nil, nil
+            for _, inc in ipairs((targetCD and targetCD.incomes) or {}) do
+              local iAmt = tonumber(inc.amount) or 0
+              if inc.kind == "mail" and not inc._paired and iAmt > 0 then
+                local dt = (tonumber(inc.at) or 0) - (tonumber(ex.at) or 0)
+                local da = eAmt - iAmt
+                if dt >= -120 and dt <= 86400 * 30 and da >= -100 and da <= 5000 then
+                  local adt = math.abs(dt)
+                  if not bestDt or adt < bestDt then
+                    bestInc, bestDt = inc, adt
+                  end
+                end
+              end
+            end
+            if bestInc then
+              if not bestInc.internal then
+                newlyMarked = newlyMarked + 1
+              end
+              ex._paired = true
+              bestInc._paired = true
+              bestInc.internal = true
+              bestInc.internalFrom = charKey
+              local pairAmt = math.min(eAmt, tonumber(bestInc.amount) or 0)
+              ex.internalTransferAmt = pairAmt
+              ex.internalPairAt = bestInc.at
+              ex.internalUnpairedAmt = nil
+              bestInc.internalPairAt = ex.at
+              bestInc.internalPairAmt = pairAmt
+            end
+          end
+        end
+      end
+    end
+  end
+  -- 3. 早期收件角色 incomes 已被旧 500 条上限顶出的大额整金内转补标（需另一角色同日台账 mail 渠道实证到账）
+  for charKey, cd in pairs(DS.db.chars) do
+    if type(cd) == "table" then
+      for _, ex in ipairs(cd.expenses or {}) do
+        local eAmt = tonumber(ex.amount) or 0
+        if not ex._paired and ex.kind == "mail" and eAmt >= 500000 and ex.at then
+          local d = tostring(ex.detail or "")
+          if d == "寄送邮件/金币" or d:find("邮寄给本号角色", 1, true) then
+            local xfer = math.floor(eAmt / 10000) * 10000
+            if xfer >= 500000 and (eAmt - xfer) <= 5000 then
+              local dayKey = DS.PeriodKey(ex.at, "day")
+              for otherKey, otherCD in pairs(DS.db.chars) do
+                if otherKey ~= charKey and type(otherCD) == "table" then
+                  local firstIncAt = (type(otherCD.incomes) == "table" and otherCD.incomes[1] and tonumber(otherCD.incomes[1].at)) or math.huge
+                  if tonumber(ex.at) < firstIncAt then
+                    local otherL = type(otherCD.ledger) == "table" and otherCD.ledger[dayKey]
+                    if type(otherL) == "table" and (tonumber(otherL.income) or 0) >= xfer then
+                      local otherMailAhOut = 0
+                      for _, oex in ipairs(otherCD.expenses or {}) do
+                        if oex.at and DS.PeriodKey(oex.at, "day") == dayKey and (oex.kind == "mail" or oex.kind == "auction") then
+                          otherMailAhOut = otherMailAhOut + (tonumber(oex.amount) or 0)
+                        end
+                      end
+                      local otherMailAhIn = (tonumber(otherL.mail) or 0) + otherMailAhOut
+                      if otherMailAhIn >= xfer * 0.9 then
+                        if not ex.internal or ex.internalUnpairedAmt ~= xfer then
+                          newlyMarked = newlyMarked + 1
+                        end
+                        ex.internal = true
+                        ex.internalUnpairedAmt = xfer
+                        ex.internalRecvChar = otherKey
+                        break
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  for _, cd in pairs(DS.db.chars) do
+    if type(cd) == "table" then
+      for _, ex in ipairs(cd.expenses or {}) do
+        ex._paired = nil
+      end
+      for _, inc in ipairs(cd.incomes or {}) do
+        inc._paired = nil
+      end
+    end
+  end
+  return newlyMarked
+end
+
+-- 计算指定周期内（today / week / month / all）全账号大小号内部邮件互转的已对冲本金
+function DS.CalcInternalOffsets(which, now)
+  if not DS.db or type(DS.db.chars) ~= "table" then
+    return 0
+  end
+  DS.MarkHistoricalInternalTransfers()
+  which = which or "today"
+  now = now or time()
+  local total = 0
+  for _, cd in pairs(DS.db.chars) do
+    if type(cd) == "table" then
+      for _, inc in ipairs(cd.incomes or {}) do
+        if inc.internal and (tonumber(inc.amount) or 0) > 0 and inc.at and inc.internalPairAt then
+          if MatchDayKey(which, DS.PeriodKey(inc.at, "day"), now)
+            and MatchDayKey(which, DS.PeriodKey(inc.internalPairAt, "day"), now) then
+            total = total + (tonumber(inc.internalPairAmt) or tonumber(inc.amount) or 0)
+          end
+        end
+      end
+      for _, ex in ipairs(cd.expenses or {}) do
+        if ex.internal and (tonumber(ex.internalUnpairedAmt) or 0) > 0 and ex.at then
+          if MatchDayKey(which, DS.PeriodKey(ex.at, "day"), now) then
+            total = total + tonumber(ex.internalUnpairedAmt)
+          end
+        end
+      end
+    end
+  end
+  return total
+end
+
+-- 按时段键（day / week / month）汇总全账号内部邮件互转对冲本金映射表 { [periodKey] = copper }
+function DS.CalcInternalOffsetsByPeriod(periodKind)
+  local map = {}
+  if not DS.db or type(DS.db.chars) ~= "table" then
+    return map
+  end
+  DS.MarkHistoricalInternalTransfers()
+  periodKind = periodKind or "day"
+  for _, cd in pairs(DS.db.chars) do
+    if type(cd) == "table" then
+      for _, inc in ipairs(cd.incomes or {}) do
+        if inc.internal and (tonumber(inc.amount) or 0) > 0 and inc.at and inc.internalPairAt then
+          local pkIn = DS.PeriodKey(inc.at, periodKind)
+          local pkOut = DS.PeriodKey(inc.internalPairAt, periodKind)
+          if pkIn == pkOut then
+            local amt = tonumber(inc.internalPairAmt) or tonumber(inc.amount) or 0
+            map[pkIn] = (map[pkIn] or 0) + amt
+          end
+        end
+      end
+      for _, ex in ipairs(cd.expenses or {}) do
+        if ex.internal and (tonumber(ex.internalUnpairedAmt) or 0) > 0 and ex.at then
+          local pk = DS.PeriodKey(ex.at, periodKind)
+          map[pk] = (map[pk] or 0) + tonumber(ex.internalUnpairedAmt)
+        end
+      end
+    end
+  end
+  return map
+end
+
 function DS.BagLedger(which, now, allChars)
   which = which or "today"
   now = now or time()
@@ -5442,6 +5774,15 @@ function DS.BagLedger(which, now, allChars)
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for _, charData in pairs(DS.db.chars) do
       addChar(charData)
+    end
+    local off = DS.CalcInternalOffsets(which, now)
+    if off > 0 then
+      local deduct = math.min(out.income, out.expense, off)
+      if deduct > 0 then
+        out.income = out.income - deduct
+        out.expense = out.expense - deduct
+        out.internalOffset = deduct
+      end
     end
   else
     addChar(DS.data)
@@ -5525,7 +5866,12 @@ function DS.AllExpenses(allChars, kindFilter)
     for _, ex in ipairs(list or {}) do
       if wantAll or ex.kind == kindFilter then
         if charName then
-          out[#out + 1] = { at = ex.at, amount = ex.amount, kind = ex.kind, detail = ex.detail, count = ex.count, sub = ex.sub, zone = ex.zone, char = charName }
+          out[#out + 1] = {
+            at = ex.at, amount = ex.amount, kind = ex.kind, detail = ex.detail,
+            count = ex.count, sub = ex.sub, zone = ex.zone, char = charName,
+            internal = ex.internal, internalPairAt = ex.internalPairAt,
+            internalTransferAmt = ex.internalTransferAmt, internalUnpairedAmt = ex.internalUnpairedAmt,
+          }
         else
           out[#out + 1] = ex
         end
@@ -5556,15 +5902,248 @@ local function PlainText(s)
   return s
 end
 
+-- 按天对齐还原指定周期（today / week / month / all）的完整分类收支构成，确保：
+-- 1) 不会错误使用正负抵消后的 bag.loot / bag.mail / bag.trade 导致吞没拍卖、交易与拾取；
+-- 2) 即使早期 incomes 明细曾被旧 500 条上限挤出，也能结合单日台账精确回填各渠道正向收入；
+-- 3) 全账号模式下自动扣除大小号内部邮件互转本金，且严格满足：各收入分类之和 == income、各花费分类之和 == expense、income - expense == net。
+function DS.PeriodBreakdown(scope, now, allChars)
+  now = now or time()
+  scope = (scope == "week" or scope == "month" or scope == "all") and scope or "today"
+  local bag = DS.BagLedger(scope, now, allChars)
+  local incByKind = { vendor = 0, quest = 0, loot = 0, mail = 0, auction = 0, trade = 0 }
+  local expByKind = { repair = 0, merchant = 0, auction = 0, mail = 0, trade = 0, trainer = 0, taxi = 0, other = 0 }
+
+  -- 预收集早期被 500 条上限挤出的内部收件角色单日收款额度（用于精确归入 mail 渠道对冲）
+  local unpairedRecv = {}
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" then
+        for _, ex in ipairs(cd.expenses or {}) do
+          local uAmt = tonumber(ex.internalUnpairedAmt) or 0
+          if ex.internal and uAmt > 0 and ex.at and ex.internalRecvChar then
+            local dk = DS.PeriodKey(ex.at, "day")
+            if MatchDayKey(scope, dk, now) then
+              unpairedRecv[ex.internalRecvChar] = unpairedRecv[ex.internalRecvChar] or {}
+              unpairedRecv[ex.internalRecvChar][dk] = (unpairedRecv[ex.internalRecvChar][dk] or 0) + uAmt
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local function processChar(charKey, cd)
+    if type(cd) ~= "table" then return end
+    local days = {}
+    local incDay, expDay, runDay = {}, {}, {}
+    for _, inc in ipairs(cd.incomes or {}) do
+      if inc.at then
+        local dk = DS.PeriodKey(inc.at, "day")
+        if MatchDayKey(scope, dk, now) then
+          days[dk] = true
+          local b = incDay[dk]
+          if not b then
+            b = { vendor = 0, quest = 0, loot = 0, mail = 0, auction = 0, trade = 0 }
+            incDay[dk] = b
+          end
+          local k = (b[inc.kind] ~= nil) and inc.kind or "loot"
+          b[k] = b[k] + (tonumber(inc.amount) or 0)
+        end
+      end
+    end
+    for _, ex in ipairs(cd.expenses or {}) do
+      if ex.at then
+        local dk = DS.PeriodKey(ex.at, "day")
+        if MatchDayKey(scope, dk, now) then
+          days[dk] = true
+          local b = expDay[dk]
+          if not b then
+            b = { repair = 0, merchant = 0, auction = 0, mail = 0, trade = 0, trainer = 0, taxi = 0, other = 0 }
+            expDay[dk] = b
+          end
+          local k = (b[ex.kind] ~= nil) and ex.kind or "other"
+          b[k] = b[k] + (tonumber(ex.amount) or 0)
+        end
+      end
+    end
+    if type(cd.ledger) == "table" then
+      for dk, l in pairs(cd.ledger) do
+        if type(l) == "table" and MatchDayKey(scope, dk, now) then
+          days[dk] = true
+        end
+      end
+    end
+    for _, rec in ipairs(cd.runs or {}) do
+      if rec.at then
+        local dk = DS.PeriodKey(rec.at, "day")
+        if MatchDayKey(scope, dk, now) then
+          days[dk] = true
+          local rb = runDay[dk]
+          if not rb then
+            rb = { posCoin = 0, posQuest = 0, negCash = 0 }
+            runDay[dk] = rb
+          end
+          local c = tonumber(rec.coin) or 0
+          local q = tonumber(rec.quest) or 0
+          local cash = c + q
+          if cash > 0 then
+            if c >= 0 and q >= 0 then
+              rb.posCoin = rb.posCoin + c
+              rb.posQuest = rb.posQuest + q
+            elseif q > 0 then
+              rb.posQuest = rb.posQuest + cash
+            else
+              rb.posCoin = rb.posCoin + cash
+            end
+          elseif cash < 0 then
+            rb.negCash = rb.negCash + (-cash)
+          end
+        end
+      end
+    end
+
+    for dk in pairs(days) do
+      local dIn = incDay[dk] or { vendor = 0, quest = 0, loot = 0, mail = 0, auction = 0, trade = 0 }
+      local dOut = expDay[dk] or { repair = 0, merchant = 0, auction = 0, mail = 0, trade = 0, trainer = 0, taxi = 0, other = 0 }
+      local l = type(cd.ledger) == "table" and cd.ledger[dk] or nil
+      if type(l) == "table" then
+        NormalizeLedgerDay(l)
+        local targetIn = tonumber(l.income) or 0
+        local targetOut = tonumber(l.expense) or 0
+        -- 1. 花费分项与单日台账对齐
+        local sumOut = dOut.repair + dOut.merchant + dOut.auction + dOut.mail + dOut.trade + dOut.trainer + dOut.taxi + dOut.other
+        if targetOut > sumOut then
+          local miss = targetOut - sumOut
+          local addRep = math.min(miss, math.max(0, -(tonumber(l.repair) or 0) - dOut.repair - dOut.merchant))
+          dOut.repair = dOut.repair + addRep; miss = miss - addRep
+          local addTr = math.min(miss, math.max(0, -(tonumber(l.trade) or 0) - dOut.trade))
+          dOut.trade = dOut.trade + addTr; miss = miss - addTr
+          local addAh = math.min(miss, math.max(0, -(tonumber(l.mail) or 0) - dOut.auction - dOut.mail))
+          dOut.auction = dOut.auction + addAh; miss = miss - addAh
+          if miss > 0 then dOut.other = dOut.other + miss end
+        elseif sumOut > targetOut then
+          local over = sumOut - targetOut
+          for _, ok in ipairs({ "other", "auction", "mail", "trade", "merchant", "trainer", "taxi", "repair" }) do
+            if over <= 0 then break end
+            local cut = math.min(dOut[ok], over)
+            dOut[ok] = dOut[ok] - cut
+            over = over - cut
+          end
+        end
+        -- 2. 收入分项与单日台账对齐（精确补回早期被 500 条上限挤出的卖店/任务/交易/拍卖/拾取收入）
+        local sumIn = dIn.vendor + dIn.quest + dIn.loot + dIn.mail + dIn.auction + dIn.trade
+        if targetIn > sumIn then
+          local miss = targetIn - sumIn
+          local addV = math.min(miss, math.max(0, (tonumber(l.vendor) or 0) - dIn.vendor))
+          dIn.vendor = dIn.vendor + addV; miss = miss - addV
+          local addQ = math.min(miss, math.max(0, (tonumber(l.quest) or 0) - dIn.quest))
+          dIn.quest = dIn.quest + addQ; miss = miss - addQ
+          local addT = math.min(miss, math.max(0, (tonumber(l.trade) or 0) + dOut.trade - dIn.trade))
+          dIn.trade = dIn.trade + addT; miss = miss - addT
+          local addMA = math.min(miss, math.max(0, (tonumber(l.mail) or 0) + dOut.auction + dOut.mail - dIn.mail - dIn.auction))
+          if addMA > 0 then
+            local uNeed = (charKey and unpairedRecv[charKey] and unpairedRecv[charKey][dk]) or 0
+            local toMail = math.min(addMA, uNeed)
+            dIn.mail = dIn.mail + toMail
+            dIn.auction = dIn.auction + (addMA - toMail)
+            miss = miss - addMA
+          end
+          if miss > 0 then
+            dIn.loot = dIn.loot + miss
+          end
+        elseif sumIn > targetIn then
+          local over = sumIn - targetIn
+          for _, ik in ipairs({ "loot", "auction", "mail", "vendor", "trade", "quest" }) do
+            if over <= 0 then break end
+            local cut = math.min(dIn[ik], over)
+            dIn[ik] = dIn[ik] - cut
+            over = over - cut
+          end
+        end
+      elseif runDay[dk] then
+        local rb = runDay[dk]
+        dIn = { vendor = 0, quest = rb.posQuest or 0, loot = rb.posCoin or 0, mail = 0, auction = 0, trade = 0 }
+        dOut = { repair = 0, merchant = 0, auction = 0, mail = 0, trade = 0, trainer = 0, taxi = 0, other = rb.negCash or 0 }
+      end
+      for k, v in pairs(dIn) do
+        incByKind[k] = (incByKind[k] or 0) + v
+      end
+      for k, v in pairs(dOut) do
+        expByKind[k] = (expByKind[k] or 0) + v
+      end
+    end
+  end
+
+  if allChars and DS.db and type(DS.db.chars) == "table" then
+    for ck, cd in pairs(DS.db.chars) do
+      processChar(ck, cd)
+    end
+    local off = tonumber(bag.internalOffset) or 0
+    if off > 0 then
+      local remOut = off
+      for _, ok in ipairs({ "mail", "other", "auction" }) do
+        if remOut <= 0 then break end
+        local cut = math.min(expByKind[ok] or 0, remOut)
+        expByKind[ok] = (expByKind[ok] or 0) - cut
+        remOut = remOut - cut
+      end
+      local remIn = off
+      for _, ik in ipairs({ "mail", "auction", "loot" }) do
+        if remIn <= 0 then break end
+        local cut = math.min(incByKind[ik] or 0, remIn)
+        incByKind[ik] = (incByKind[ik] or 0) - cut
+        remIn = remIn - cut
+      end
+    end
+  else
+    processChar(DS.key, DS.data)
+  end
+
+  local dailyIn = incByKind.vendor + incByKind.quest + incByKind.loot + incByKind.mail
+  local dailyOut = expByKind.repair + expByKind.merchant + expByKind.trainer + expByKind.taxi + expByKind.mail + expByKind.other
+  local ahIn = incByKind.auction
+  local ahOut = expByKind.auction
+  local tradeIn = incByKind.trade
+  local tradeOut = expByKind.trade
+  return {
+    income = bag.income or 0,
+    expense = bag.expense or 0,
+    net = bag.net or 0,
+    internalOffset = bag.internalOffset or 0,
+    incByKind = incByKind,
+    expByKind = expByKind,
+    dailyIn = dailyIn,
+    dailyOut = dailyOut,
+    dailyNet = dailyIn - dailyOut,
+    ahIn = ahIn,
+    ahOut = ahOut,
+    ahNet = ahIn - ahOut,
+    tradeIn = tradeIn,
+    tradeOut = tradeOut,
+    tradeNet = tradeIn - tradeOut,
+  }
+end
+
 -- 生成一段可复制的战报纯文本（支持 today / week / month，发群/记账用）
+-- 将「实际净盈余（日常打金净收）」与「拍卖行/玩家交易本金周转流水」清晰分层展示，各分项之和严格守恒
 function DS.TodayReport(allChars, now, scope)
   now = now or time()
   scope = (scope == "week" or scope == "month") and scope or "today"
   local periodKind = scope == "today" and "day" or scope
   local periodKey = DS.PeriodKey(now, periodKind)
   local scopeLabel = scope == "week" and "本周" or (scope == "month" and "本月" or "今日")
-  local who = allChars and "全账号" or (DS.key or "当前角色")
-  local bag = DS.BagLedger(scope, now, allChars)
+  local bd = DS.PeriodBreakdown(scope, now, allChars)
+  local who
+  if allChars then
+    if (bd.internalOffset or 0) > 0 then
+      who = string.format("全账号（已剔除号内互转 %s）", DS.Money(bd.internalOffset))
+    else
+      who = "全账号"
+    end
+  else
+    local short = DS.CleanCharShortName(DS.key)
+    who = short and ("角色：" .. short) or "当前角色"
+  end
   local periods = DS.Periods(periodKind, now, allChars)
   local curRun
   for _, p in ipairs(periods) do
@@ -5582,39 +6161,61 @@ function DS.TodayReport(allChars, now, scope)
   else
     lines[#lines + 1] = string.format("副本：%s暂无记录", scopeLabel)
   end
-  lines[#lines + 1] = string.format("%s收入：%s  |  %s花费：%s  |  净盈余：%s",
-    scopeLabel, DS.Money(bag.income, true), scopeLabel, DS.Money(bag.expense), DS.Money(bag.net, true))
-  local incParts = {}
-  if (bag.loot or 0) > 0 then incParts[#incParts + 1] = "拾取 " .. DS.Money(bag.loot) end
-  if (bag.quest or 0) > 0 then incParts[#incParts + 1] = "任务 " .. DS.Money(bag.quest) end
-  if (bag.vendor or 0) > 0 then incParts[#incParts + 1] = "卖店 " .. DS.Money(bag.vendor) end
-  if (bag.mail or 0) > 0 then incParts[#incParts + 1] = "邮件/AH " .. DS.Money(bag.mail) end
-  if (bag.trade or 0) > 0 then incParts[#incParts + 1] = "玩家交易 " .. DS.Money(bag.trade) end
-  if #incParts > 0 then
-    lines[#lines + 1] = "收入构成：" .. table.concat(incParts, "，")
+
+  local hasAhTurn = (bd.ahIn > 0 or bd.ahOut > 0)
+  local hasTradeTurn = (bd.tradeIn > 0 or bd.tradeOut > 0)
+  if hasAhTurn or hasTradeTurn then
+    local subParts = { "日常净收 " .. DS.Money(bd.dailyNet, true) }
+    if hasAhTurn then
+      subParts[#subParts + 1] = "拍卖净额 " .. DS.Money(bd.ahNet, true)
+    end
+    if hasTradeTurn then
+      subParts[#subParts + 1] = "交易净额 " .. DS.Money(bd.tradeNet, true)
+    end
+    lines[#lines + 1] = string.format("%s净盈余：%s（%s）",
+      scopeLabel, DS.Money(bd.net, true), table.concat(subParts, "  |  "))
+  else
+    lines[#lines + 1] = string.format("%s净盈余：%s（日常收入 %s  |  日常花费 %s）",
+      scopeLabel, DS.Money(bd.net, true), DS.Money(bd.dailyIn, true), DS.Money(bd.dailyOut))
   end
-  -- 统计该时段花费分类
-  local byKind = {}
-  local expList = DS.AllExpenses(allChars, nil)
-  for _, ex in ipairs(expList) do
-    if DS.PeriodKey(ex.at, periodKind) == periodKey then
-      byKind[ex.kind] = (byKind[ex.kind] or 0) + (ex.amount or 0)
+
+  local dailyInParts = {}
+  local ik = bd.incByKind
+  if (ik.vendor or 0) > 0 then dailyInParts[#dailyInParts + 1] = "卖店 " .. DS.Money(ik.vendor) end
+  if (ik.quest or 0) > 0 then dailyInParts[#dailyInParts + 1] = "任务 " .. DS.Money(ik.quest) end
+  if (ik.loot or 0) > 0 then dailyInParts[#dailyInParts + 1] = "拾取 " .. DS.Money(ik.loot) end
+  if (ik.mail or 0) > 0 then dailyInParts[#dailyInParts + 1] = "邮件 " .. DS.Money(ik.mail) end
+  if #dailyInParts > 0 then
+    lines[#lines + 1] = string.format("日常收入 (+%s)：%s", DS.Money(bd.dailyIn), table.concat(dailyInParts, "，"))
+  end
+
+  local dailyOutParts = {}
+  local ek = bd.expByKind
+  for _, k in ipairs({ "repair", "merchant", "trainer", "taxi", "mail", "other" }) do
+    if (ek[k] or 0) > 0 then
+      dailyOutParts[#dailyOutParts + 1] = (DS.EXPENSE_LABEL[k] or k) .. " " .. DS.Money(ek[k])
     end
   end
-  local expParts = {}
-  for _, k in ipairs({ "repair", "auction", "merchant", "trade", "mail", "trainer", "taxi", "other" }) do
-    if (byKind[k] or 0) > 0 then
-      expParts[#expParts + 1] = (DS.EXPENSE_LABEL[k] or k) .. " " .. DS.Money(byKind[k])
-    end
+  if #dailyOutParts > 0 then
+    lines[#lines + 1] = string.format("日常花费 (-%s)：%s", DS.Money(bd.dailyOut), table.concat(dailyOutParts, "，"))
   end
-  if #expParts > 0 then
-    lines[#lines + 1] = "花费去向：" .. table.concat(expParts, "，")
-  end
+
   local ah = DS.AuctionTradeStats(scope, now, allChars)
-  if ah.soldTotal > 0 or ah.buyTotal > 0 or ah.pendingCount > 0 then
-    lines[#lines + 1] = string.format("拍卖行买卖：卖出 +%s  |  买入 -%s  |  制造净赚 %s（待售 %d 件，成本 %s）",
-      DS.Money(ah.soldTotal), DS.Money(ah.buyTotal), DS.Money(ah.craftProfit, true), ah.pendingCount, DS.Money(ah.pendingCost))
+  if hasAhTurn or (ah and ah.pendingCount > 0) then
+    local ahLine = string.format("拍卖周转 (净 %s)：回款 +%s  |  买料/押金 -%s",
+      DS.Money(bd.ahNet, true), DS.Money(bd.ahIn), DS.Money(bd.ahOut))
+    if ah and ((ah.craftSoldCount or 0) > 0 or (ah.pendingCount or 0) > 0) then
+      ahLine = ahLine .. string.format("  |  已售制造净赚 %s（待售 %d 件，成本 %s）",
+        DS.Money(ah.craftProfit, true), ah.pendingCount, DS.Money(ah.pendingCost))
+    end
+    lines[#lines + 1] = ahLine
   end
+
+  if hasTradeTurn then
+    lines[#lines + 1] = string.format("玩家交易 (净 %s)：收金 +%s  |  支出 -%s",
+      DS.Money(bd.tradeNet, true), DS.Money(bd.tradeIn), DS.Money(bd.tradeOut))
+  end
+
   local fCnt, fSecs, fCoin, fLoot = 0, 0, 0, 0
   local function scanFarms(cd)
     for _, f in ipairs((cd and cd.farms) or {}) do
@@ -5727,8 +6328,8 @@ function DS.OnMoney()
     DS.CommitPendingTrade(nowTime)
   end
   if delta < 0 then
-    local kind, detail, itemID, qty = ClassifyExpense(nowTime)
-    DS.RecordExpense(-delta, kind, detail, nowTime)
+    local kind, detail, itemID, qty, internal = ClassifyExpense(nowTime)
+    DS.RecordExpense(-delta, kind, detail, nowTime, internal)
     if kind == "auction" then
       local buyName = detail:match("^拍卖行购买%s+(.-)%s*[×x]%d+$") or detail:match("^拍卖行购买%s+(.+)$")
       local bq = math.max(1, tonumber(qty) or 1)
@@ -5740,8 +6341,8 @@ function DS.OnMoney()
       end
     end
   else
-    local kind, detail, quality, itemID, qty, itemName = ClassifyIncome(nowTime, cat)
-    DS.RecordIncome(delta, kind, detail, nowTime, quality, itemID, qty, itemName)
+    local kind, detail, quality, itemID, qty, itemName, internal = ClassifyIncome(nowTime, cat)
+    DS.RecordIncome(delta, kind, detail, nowTime, quality, itemID, qty, itemName, internal)
     if kind == "vendor" or FrameShown("MerchantFrame") then
       DS.OnMerchantIncome(nowTime)
     elseif kind == "auction" then
@@ -7354,7 +7955,7 @@ function DS.AuditAndCleanOldData(silent)
     return 0, 0
   end
   local snaps = DS.db.assetSnapshots
-  local fixedSnaps, removedSnaps, cleanedBank = 0, 0, 0
+  local fixedSnaps, removedSnaps, cleanedBank, cleanedBogus, markedInternal = 0, 0, 0, 0, 0
   if type(snaps) == "table" then
     local chars = (type(DS.db.chars) == "table" and DS.db.chars) or {}
     local toRemove = {}
@@ -7429,15 +8030,118 @@ function DS.AuditAndCleanOldData(silent)
       end
     end
   end
+  -- 清理旧版（v2.4.12 前）GetMoney()=0 切图读条造成的对称假扣/假拾取脏流水，并补标账号内小号互转
+  if type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" then
+        local exps = type(cd.expenses) == "table" and cd.expenses or nil
+        local incs = type(cd.incomes) == "table" and cd.incomes or nil
+        if exps then
+          local rmExp, rmInc = {}, {}
+          local firstIncAt = (incs and incs[1] and tonumber(incs[1].at)) or math.huge
+          -- 情况 A：5 分钟内同金额成对出现的无来源假扣（other >= 50金）与假拾取（loot）
+          if incs then
+            for ei, ex in ipairs(exps) do
+              local eAmt = tonumber(ex.amount) or 0
+              local eAt = tonumber(ex.at) or 0
+              if ex.kind == "other" and (ex.detail == "其他花费" or ex.detail == nil)
+                and (tonumber(ex.count) or 1) == 1 and eAmt >= 500000 and eAt > 0 then
+                local bestII, bestDt = nil, nil
+                for ii, inc in ipairs(incs) do
+                  if not rmInc[ii] and inc.kind == "loot" and (inc.detail == "拾取金币" or inc.detail == nil) then
+                    local iAmt = tonumber(inc.amount) or 0
+                    local dt = math.abs((tonumber(inc.at) or 0) - eAt)
+                    if dt <= 300 and math.abs(iAmt - eAmt) <= 100 then
+                      if not bestDt or dt < bestDt then
+                        bestII, bestDt = ii, dt
+                      end
+                    end
+                  end
+                end
+                if bestII then
+                  rmExp[ei] = true
+                  rmInc[bestII] = true
+                  local inc = incs[bestII]
+                  local iAmt = tonumber(inc.amount) or eAmt
+                  local eDay = DS.PeriodKey(eAt, "day")
+                  local iDay = DS.PeriodKey(inc.at, "day")
+                  if type(cd.ledger) == "table" then
+                    local le = cd.ledger[eDay]
+                    if type(le) == "table" then
+                      NormalizeLedgerDay(le)
+                      le.expense = math.max(0, (le.expense or 0) - eAmt)
+                      le.loot = (le.loot or 0) + eAmt
+                      le.net = (le.income or 0) - le.expense
+                    end
+                    local li = cd.ledger[iDay]
+                    if type(li) == "table" then
+                      NormalizeLedgerDay(li)
+                      li.income = math.max(0, (li.income or 0) - iAmt)
+                      li.loot = (li.loot or 0) - iAmt
+                      li.net = li.income - (li.expense or 0)
+                    end
+                  end
+                  cleanedBogus = cleanedBogus + 1
+                end
+              end
+            end
+          end
+          -- 情况 B：早期 incomes 已被旧 500 条上限挤掉，但当日台账 loot 渠道实证存在等额反向假拾取冲正（如 12-04 ±515G；安全跳过 12-11 -600G 真实支出）
+          for ei, ex in ipairs(exps) do
+            if not rmExp[ei] then
+              local eAmt = tonumber(ex.amount) or 0
+              local eAt = tonumber(ex.at) or 0
+              if ex.kind == "other" and (ex.detail == "其他花费" or ex.detail == nil)
+                and (tonumber(ex.count) or 1) == 1 and eAmt >= 1000000 and eAt > 0 and eAt < firstIncAt then
+                local dk = DS.PeriodKey(eAt, "day")
+                local l = type(cd.ledger) == "table" and cd.ledger[dk] or nil
+                if type(l) == "table" then
+                  NormalizeLedgerDay(l)
+                  local dayOtherOut = 0
+                  for ej, ox in ipairs(exps) do
+                    if not rmExp[ej] and ox.at and DS.PeriodKey(ox.at, "day") == dk
+                      and (ox.kind == "other" or ox.kind == "trainer" or ox.kind == "taxi") then
+                      dayOtherOut = dayOtherOut + (tonumber(ox.amount) or 0)
+                    end
+                  end
+                  local impliedLootIn = (tonumber(l.loot) or 0) + dayOtherOut
+                  if (l.income or 0) >= eAmt and (l.expense or 0) >= eAmt and impliedLootIn >= eAmt * 0.9 then
+                    rmExp[ei] = true
+                    l.income = math.max(0, (l.income or 0) - eAmt)
+                    l.expense = math.max(0, (l.expense or 0) - eAmt)
+                    l.net = l.income - l.expense
+                    cleanedBogus = cleanedBogus + 1
+                  end
+                end
+              end
+            end
+          end
+          if next(rmExp) then
+            for i = #exps, 1, -1 do
+              if rmExp[i] then table.remove(exps, i) end
+            end
+          end
+          if incs and next(rmInc) then
+            for i = #incs, 1, -1 do
+              if rmInc[i] then table.remove(incs, i) end
+            end
+          end
+        end
+      end
+    end
+  end
+  if DS.MarkHistoricalInternalTransfers then
+    markedInternal = DS.MarkHistoricalInternalTransfers() or 0
+  end
   -- 刷新一条准确的今日快照
   if DS.ready and DS.data then
     DS.RecordAssetSnapshot(time(), true)
   end
-  if not silent and (fixedSnaps > 0 or removedSnaps > 0 or cleanedBank > 0) then
-    DS.Print(string.format("已自动清理旧版异常数据：校正快照 %d 天、移除假快照 %d 天、清理失效银行基准 %d 项。",
-      fixedSnaps, removedSnaps, cleanedBank))
+  if not silent and (fixedSnaps > 0 or removedSnaps > 0 or cleanedBank > 0 or cleanedBogus > 0 or markedInternal > 0) then
+    DS.Print(string.format("已自动清理旧版异常数据：清除假0冲正流水 %d 组、识别号内互转 %d 笔、校正快照 %d 天、移除假快照 %d 天、清理失效银行基准 %d 项。",
+      cleanedBogus, markedInternal, fixedSnaps, removedSnaps, cleanedBank))
   end
-  return fixedSnaps, removedSnaps, cleanedBank
+  return fixedSnaps, removedSnaps, cleanedBank, cleanedBogus, markedInternal
 end
 
 -- 查询最近 days 天（默认 7 天，支持 30 天）的全账号净值趋势及涨跌对比
@@ -7745,7 +8449,19 @@ function DS.Periods(kind, now, allChars)
   table.sort(order, function(a, b)
     return a.start > b.start
   end)
+  local internalMap = allChars and DS.CalcInternalOffsetsByPeriod(kind) or nil
   for _, r in ipairs(order) do
+    if internalMap and r.hasLedger then
+      local off = internalMap[r.key] or 0
+      if off > 0 then
+        local deduct = math.min(r.ledgerIncome or 0, r.ledgerExpense or 0, off)
+        if deduct > 0 then
+          r.ledgerIncome = (r.ledgerIncome or 0) - deduct
+          r.ledgerExpense = (r.ledgerExpense or 0) - deduct
+          r.internalOffset = deduct
+        end
+      end
+    end
     r.real = r.coin + r.quest
     r.yield = r.real + r.vendorLoot
     r.total = r.real
@@ -10641,9 +11357,9 @@ function DS.Slash(input)
       DS.Print("当前没有正在进行的野外 Farm 统计（在野外拾取金币或物品会自动开始）。")
     end
   elseif cmd == "clean" then
-    local f, rm, cb = DS.AuditAndCleanOldData(false)
-    if (f or 0) == 0 and (rm or 0) == 0 and (cb or 0) == 0 then
-      DS.Print("自检完成：没有发现异常资产快照或失效银行基准。")
+    local f, rm, cb, bogus, markInt = DS.AuditAndCleanOldData(false)
+    if (f or 0) == 0 and (rm or 0) == 0 and (cb or 0) == 0 and (bogus or 0) == 0 and (markInt or 0) == 0 then
+      DS.Print("自检完成：没有发现异常流水、资产快照或失效银行基准。")
     end
     DS.Refresh()
   elseif cmd == "price" then

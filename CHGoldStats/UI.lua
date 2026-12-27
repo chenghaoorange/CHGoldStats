@@ -66,6 +66,7 @@ local PALETTE_HEX = {
 
 local main, hud, minimapBtn, exportFrame, settingsFrame, unsoldFrame, RefreshUnsoldUI, bankFrame, RefreshBankUI
 local exportScope = "today"
+local exportAllChars = false
 local tab, page = "history", 1
 local allChars = false -- 主窗口视角：false 当前角色，true 全部角色
 local expenseFilter, incomeFilter = "all", "all" -- 明细筛选
@@ -3461,10 +3462,10 @@ local function RefreshLock()
   end
 end
 
--- 战报导出弹窗：支持今日 / 本周 / 本月纯文本战报，自动全选方便 Ctrl+C 复制
+-- 战报导出弹窗：支持今日 / 本周 / 本月纯文本战报，支持弹窗内直接切换「当前角色 / 全账号」，自动全选方便 Ctrl+C 复制
 local function RefreshExportBox()
   if not exportFrame then return end
-  local report = DS.TodayReport(allChars, nil, exportScope)
+  local report = DS.TodayReport(exportAllChars, nil, exportScope)
   exportFrame.text = report
   if exportFrame.title then
     local label = exportScope == "week" and "本周收支战报" or (exportScope == "month" and "本月收支战报" or "今日收支战报")
@@ -3472,11 +3473,20 @@ local function RefreshExportBox()
   end
   if exportFrame.scopeBtns then
     for k, btn in pairs(exportFrame.scopeBtns) do
-      if k == exportScope then
-        btn:SetText(C.gold .. (k == "today" and "今日" or (k == "week" and "本周" or "本月")) .. "|r")
-      else
-        btn:SetText(k == "today" and "今日" or (k == "week" and "本周" or "本月"))
-      end
+      local txt = k == "today" and "今日" or (k == "week" and "本周" or "本月")
+      local active = (k == exportScope)
+      btn.plain = txt
+      btn:SetText(active and (C.gold .. txt .. "|r") or txt)
+      SetTabButton(btn, active)
+    end
+  end
+  if exportFrame.charBtns then
+    for k, btn in pairs(exportFrame.charBtns) do
+      local txt = (k == "all") and "全账号" or "当前角色"
+      local active = (k == "all" and exportAllChars) or (k == "self" and not exportAllChars)
+      btn.plain = txt
+      btn:SetText(active and (C.gold .. txt .. "|r") or txt)
+      SetTabButton(btn, active)
     end
   end
   if exportFrame.box and exportFrame.box.SetText then
@@ -3489,8 +3499,9 @@ local function RefreshExportBox()
 end
 
 function UI.ShowExport()
+  exportAllChars = allChars
   if not exportFrame then
-    exportFrame = Panel("CHGoldStatsExportFrame", UIParent, 460, 250)
+    exportFrame = Panel("CHGoldStatsExportFrame", UIParent, 540, 300)
     exportFrame:SetFrameStrata("FULLSCREEN_DIALOG")
     if exportFrame.SetFrameLevel then pcall(exportFrame.SetFrameLevel, exportFrame, 100) end
     ShadeInset(exportFrame, 3, 0.05, 0.06, 0.09, 0.99)
@@ -3504,8 +3515,8 @@ function UI.ShowExport()
     hdr:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 3, -3)
     hdr:SetPoint("TOPRIGHT", exportFrame, "TOPRIGHT", -3, -3)
     hdr:SetHeight(36)
-    Rule(exportFrame, 3, 39, 454, C.accent[1], C.accent[2], C.accent[3], 0.45)
-    exportFrame.title = AddText(exportFrame, C.gold .. "今日收支战报|r", 16, 11, 180, 22, FS_SECTION)
+    Rule(exportFrame, 3, 39, 534, C.accent[1], C.accent[2], C.accent[3], 0.45)
+    exportFrame.title = AddText(exportFrame, C.gold .. "今日收支战报|r", 16, 11, 148, 22, FS_SECTION)
     exportFrame.scopeBtns = {}
     for i, item in ipairs({ { "today", "今日" }, { "week", "本周" }, { "month", "本月" } }) do
       local key, label = item[1], item[2]
@@ -3513,21 +3524,34 @@ function UI.ShowExport()
         exportScope = key
         RefreshExportBox()
       end)
-      sb:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 206 + (i - 1) * 52, -9)
+      sb:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 172 + (i - 1) * 52, -9)
       exportFrame.scopeBtns[key] = sb
     end
+    exportFrame.charBtns = {}
+    local btnSelf = Button(exportFrame, "当前角色", 68, 24, function()
+      exportAllChars = false
+      RefreshExportBox()
+    end)
+    btnSelf:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 334, -9)
+    exportFrame.charBtns.self = btnSelf
+    local btnAll = Button(exportFrame, "全账号", 58, 24, function()
+      exportAllChars = true
+      RefreshExportBox()
+    end)
+    btnAll:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 406, -9)
+    exportFrame.charBtns.all = btnAll
     local close = Button(exportFrame, "X", 30, 24, function()
       exportFrame:Hide()
     end)
     close:SetPoint("TOPRIGHT", exportFrame, "TOPRIGHT", -12, -9)
     local boxBg = CreateFrame("Frame", nil, exportFrame)
-    boxBg:SetSize(428, 152)
+    boxBg:SetSize(508, 202)
     boxBg:SetPoint("TOPLEFT", exportFrame, "TOPLEFT", 16, -48)
     Shade(boxBg, 0.04, 0.05, 0.08, 0.95)
     ThinBorder(boxBg, C.border[1], C.border[2], C.border[3], 0.5)
     local okE, box = pcall(CreateFrame, "EditBox", nil, boxBg)
     if okE and box then
-      box:SetSize(412, 138)
+      box:SetSize(492, 188)
       box:SetPoint("TOPLEFT", boxBg, "TOPLEFT", 8, -7)
       if box.SetMultiLine then pcall(box.SetMultiLine, box, true) end
       if box.SetAutoFocus then pcall(box.SetAutoFocus, box, true) end
@@ -3542,7 +3566,7 @@ function UI.ShowExport()
       end
       exportFrame.box = box
     end
-    AddText(exportFrame, C.grey .. "按 Ctrl+C 复制，按 ESC 关闭|r", 16, 212, 260, 20, FS_SMALL)
+    AddText(exportFrame, C.grey .. "按 Ctrl+C 复制，按 ESC 关闭|r", 16, 262, 260, 20, FS_SMALL)
     local selectAll = Button(exportFrame, "全选文本", 86, 26, function()
       if exportFrame.box then
         if exportFrame.box.SetFocus then pcall(exportFrame.box.SetFocus, exportFrame.box) end
@@ -3551,8 +3575,10 @@ function UI.ShowExport()
     end)
     selectAll:SetPoint("BOTTOMRIGHT", exportFrame, "BOTTOMRIGHT", -16, 12)
   end
+  UI.exportFrame = exportFrame
   RefreshExportBox()
   exportFrame:Show()
+  return exportFrame
 end
 
 -- 可视化设置窗口：把常用的爆本规则、估值、提醒和面板外观集中到一页，零命令上手
@@ -4215,14 +4241,26 @@ local function CollectDayCash(dayKey)
     if rec.at and DS.PeriodKey(rec.at, "day") == dayKey then
       incs[#incs + 1] = rec
       local k = rec.kind or "other"
-      incByKind[k] = (incByKind[k] or 0) + (tonumber(rec.amount) or 0)
+      local amt = tonumber(rec.amount) or 0
+      if allChars and rec.internal and rec.internalPairAt and DS.PeriodKey(rec.internalPairAt, "day") == dayKey then
+        amt = math.max(0, amt - (tonumber(rec.internalPairAmt) or amt))
+      end
+      incByKind[k] = (incByKind[k] or 0) + amt
     end
   end
   for _, rec in ipairs(DS.AllExpenses(allChars) or {}) do
     if rec.at and DS.PeriodKey(rec.at, "day") == dayKey then
       exps[#exps + 1] = rec
       local k = rec.kind or "other"
-      expByKind[k] = (expByKind[k] or 0) + (tonumber(rec.amount) or 0)
+      local amt = tonumber(rec.amount) or 0
+      if allChars and rec.internal then
+        if rec.internalPairAt and DS.PeriodKey(rec.internalPairAt, "day") == dayKey then
+          amt = math.max(0, amt - (tonumber(rec.internalTransferAmt) or amt))
+        elseif (tonumber(rec.internalUnpairedAmt) or 0) > 0 then
+          amt = math.max(0, amt - tonumber(rec.internalUnpairedAmt))
+        end
+      end
+      expByKind[k] = (expByKind[k] or 0) + amt
     end
   end
   return incs, exps, incByKind, expByKind
@@ -4291,6 +4329,15 @@ local function CollectDayLedgerTotals(dayKey)
   end
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for _, cd in pairs(DS.db.chars) do add(cd) end
+    if DS.CalcInternalOffsetsByPeriod then
+      local offMap = DS.CalcInternalOffsetsByPeriod("day")
+      local off = offMap and offMap[dayKey] or 0
+      if off > 0 then
+        local deduct = math.min(inc, exp, off)
+        inc = inc - deduct
+        exp = exp - deduct
+      end
+    end
   else
     add(DS.data)
   end
@@ -5296,7 +5343,7 @@ RefreshBankUI = function()
         end
       end
       row.tip = tipLines
-      row.btnReset:SetShown(not allChars)
+      row.btnReset:SetShown(not useAll and (not filterKey or filterKey == (DS.CharKey and DS.CharKey())))
       row:Show()
     else
       row.item = nil
@@ -6476,8 +6523,8 @@ local function BuildMain()
   end
   main.totalAssetLabel = AddText(main.totalAssetBtn, "", 12, 77, 260, 16, FS_SMALL, "LEFT")
   main.totalAssetBtn:SetScript("OnClick", DS.Try("全账号资产", function()
-    allChars = true
-    UI.RefreshMain()
+    bankState.charKey = "all"
+    bankState.page = 1
     UI.ShowBank()
   end))
   AttachTip(main.totalAssetBtn, function()
