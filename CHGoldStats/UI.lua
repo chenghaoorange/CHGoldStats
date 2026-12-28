@@ -1727,6 +1727,18 @@ local function HistoryTip(rec)
     local bosses = table.concat(rec.bossNames or {}, "、")
     lines[#lines + 1] = string.format("首领 %d%s  ·  拾取 %d 件", rec.bosses or 0, bosses ~= "" and ("：" .. bosses) or "", f.items)
   end
+  if type(rec.group) == "table" and #rec.group > 0 then
+    local maxShowM = math.min(#rec.group, 6)
+    local mParts = {}
+    for idx = 1, maxShowM do
+      local m = rec.group[idx]
+      local hex = DS.ClassHex and DS.ClassHex(m.class) or C.white
+      local clsLbl = DS.ClassLabel and DS.ClassLabel(m.class) or ""
+      mParts[#mParts + 1] = string.format("%s%s|r%s", hex, m.name or "?", clsLbl ~= "" and (C.dim .. "(" .. clsLbl .. ")|r") or "")
+    end
+    local more = #rec.group > maxShowM and (C.dim .. string.format(" 等%d人|r", #rec.group)) or ""
+    lines[#lines + 1] = string.format("%s队友 (%d)|r：%s%s", C.header, #rec.group, table.concat(mParts, "、"), more)
+  end
   if (rec.loot or 0) > 0 or (rec.unpriced or 0) > 0 then
     local unp = (rec.unpriced or 0) > 0 and string.format(" · 未定价 %d件", rec.unpriced) or ""
     lines[#lines + 1] = string.format("%s拾取参考|r %s %s%s", C.header, DS.Money(rec.loot or 0), PriceBadgeTag(), C.dim .. unp .. "|r")
@@ -2439,6 +2451,14 @@ local function FilterMainList(tName, srcList)
       if not hit and type(item.items) == "table" and DS.ItemName then
         for id in pairs(item.items) do
           if MatchQuery(q, DS.ItemName(id)) then hit = true break end
+        end
+      end
+      if not hit and type(item.group) == "table" then
+        for _, m in ipairs(item.group) do
+          if type(m) == "table" and MatchQuery(q, m.name, DS.ClassLabel and DS.ClassLabel(m.class) or m.class) then
+            hit = true
+            break
+          end
         end
       end
     elseif tName == "summary" then
@@ -5344,17 +5364,20 @@ UI.RefreshRunDetail = function()
   f.subSummary:SetText(C.dim .. table.concat(detailParts, "  ·  ") .. "|r")
 
   if f.tabs then
+    local grpList = type(target.group) == "table" and target.group or {}
     local counts = {
       all = #incs + #exps,
       income = #incs,
       expense = #exps,
       loot = #lootItems + #bossRows,
+      group = #grpList,
     }
     local names = {
-      all = "收支流水",
-      income = "收入明细",
-      expense = "支出明细",
-      loot = "拾取与首领",
+      all = "收支",
+      income = "收入",
+      expense = "支出",
+      loot = "掉落首领",
+      group = "队友",
     }
     for _, td in ipairs(f.tabs) do
       local active = (td.key == st.tab)
@@ -5374,6 +5397,11 @@ UI.RefreshRunDetail = function()
     for _, b in ipairs(bossRows) do list[#list + 1] = b end
     for _, it in ipairs(lootItems) do list[#list + 1] = it end
     f.tipLine:SetText(C.dim .. "首领耗时与拾取估价 · 左键点击物品查看属性|r")
+  elseif st.tab == "group" then
+    for idx, m in ipairs(type(target.group) == "table" and target.group or {}) do
+      list[#list + 1] = { idx = idx, name = m.name or "?", class = m.class }
+    end
+    f.tipLine:SetText(C.dim .. "本趟共同战斗过的队友（按进本与中途换人自动去重记录）|r")
   else
     if st.tab == "all" or st.tab == "income" then
       for _, rec in ipairs(incs) do
@@ -5398,7 +5426,20 @@ UI.RefreshRunDetail = function()
     local entry = list[startIdx + i]
     if entry then
       row.tip, row.itemID, row.cashEntry = nil, nil, nil
-      if st.tab == "loot" then
+      if st.tab == "group" then
+        local hex = DS.ClassHex and DS.ClassHex(entry.class) or C.white
+        local clsLbl = DS.ClassLabel and DS.ClassLabel(entry.class) or "未知"
+        local roleTag = (target.type == "raid") and "团本" or "小队"
+        row.time:SetText(C.dim .. ("#" .. tostring(entry.idx)) .. "|r")
+        row.cat:SetText(hex .. clsLbl .. "|r")
+        row.name:SetText(hex .. tostring(entry.name) .. "|r")
+        row.price:SetText(C.grey .. roleTag .. "队友|r")
+        row.tip = {
+          hex .. tostring(entry.name) .. "|r",
+          "职业：" .. hex .. clsLbl .. "|r",
+          C.dim .. "（可在主界面「历史」搜索框直接搜队友名或职业）|r",
+        }
+      elseif st.tab == "loot" then
         if entry.kind == "boss" then
           row.time:SetText("|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:12:12:0:0|t " .. C.orange .. "首领|r")
           row.cat:SetText(entry.isRecord and (C.gold .. "★新纪录|r") or (C.dim .. "击杀|r"))
@@ -5439,6 +5480,8 @@ UI.RefreshRunDetail = function()
   if #list == 0 then
     if st.tab == "loot" then
       f.empty:SetText(C.dim .. "本趟暂无掉落或首领记录|r")
+    elseif st.tab == "group" then
+      f.empty:SetText(C.dim .. "本趟为单人刷本，或为旧版本未记录队友的历史记录|r")
     elseif st.tab == "income" then
       f.empty:SetText(C.dim .. "本趟时段内暂无逐笔收入记录|r")
     elseif st.tab == "expense" then
@@ -5480,13 +5523,14 @@ function UI.ShowRunDetail(runOrRec, isLive)
     f.subSummary = AddText(f, "", 18, 66, 604, 18, FS_SMALL)
     f.tabs = {}
     local defs = {
-      { key = "all", text = "收支流水", x = 18 },
-      { key = "income", text = "收入明细", x = 148 },
-      { key = "expense", text = "支出明细", x = 278 },
-      { key = "loot", text = "拾取与首领", x = 408 },
+      { key = "all", text = "收支", x = 18 },
+      { key = "income", text = "收入", x = 140 },
+      { key = "expense", text = "支出", x = 262 },
+      { key = "loot", text = "掉落首领", x = 384 },
+      { key = "group", text = "队友", x = 506 },
     }
     for _, td in ipairs(defs) do
-      local tb = Button(f, td.text, 122, 24, function()
+      local tb = Button(f, td.text, 114, 24, function()
         UI.runDetailState.tab = td.key
         UI.runDetailState.page = 1
         UI.RefreshRunDetail()

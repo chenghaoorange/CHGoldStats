@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.6.2"
+  return "2.6.3"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -1771,6 +1771,7 @@ local function ReopenRun(rec, info, sameCD, now, curMoney)
   end
   local bossNames = CopyTable(rec.bossNames or {})
   local bossKills = CopyTable(rec.bossKills or {})
+  local group = CopyTable(rec.group or {})
   local bossDone = {}
   local prevBossDone = {}
   for _, bname in ipairs(bossNames) do
@@ -1798,6 +1799,7 @@ local function ReopenRun(rec, info, sameCD, now, curMoney)
     entries = math.max(1, rec.entries or 1), coin = rec.coin or 0, quest = rec.quest or 0,
     vendor = 0, repair = 0, startMoney = curMoney,
     bosses = rec.bosses or 0, bossNames = bossNames, bossKills = bossKills, bossSeen = {}, bossDone = bossDone, bossAt = {},
+    group = group,
     items = items, valuablesRecorded = recorded,
     subZones = CopyTable(sameCD.subZones or {}),
     reopenSnap = snap,
@@ -1904,9 +1906,11 @@ local function Begin(info, first, noEntry)
     startedAt = now, secs = 0, syncAt = now, outsideSince = nil, inside = true,
     entries = 0, coin = 0, quest = 0, vendor = 0, repair = 0, startMoney = curMoney,
     bosses = 0, bossNames = {}, bossKills = {}, bossSeen = {}, bossDone = {}, bossAt = {},
+    group = {},
     items = {},
   }
   DS.data.current = run
+  DS.CaptureGroup(run)
   RecordSubZone(run)
   DS.ApplyAutoSwitchScope(true)
   if noEntry then
@@ -2074,13 +2078,134 @@ function DS.OnPlayerDead()
   end
 end
 
+-- 职业中文名与标准职业色兜底（用于副本队友记录展示）
+DS.CLASS_LABEL = {
+  WARRIOR = "战士",
+  PALADIN = "圣骑士",
+  HUNTER = "猎人",
+  ROGUE = "潜行者",
+  PRIEST = "牧师",
+  DEATHKNIGHT = "死亡骑士",
+  SHAMAN = "萨满",
+  MAGE = "法师",
+  WARLOCK = "术士",
+  MONK = "武僧",
+  DRUID = "德鲁伊",
+  DEMONHUNTER = "恶魔猎手",
+  EVOKER = "唤魔师",
+}
+
+local CLASS_HEX_FALLBACK = {
+  WARRIOR = "|cffc79c6e",
+  PALADIN = "|cfff58cba",
+  HUNTER = "|cffabd473",
+  ROGUE = "|cfffff569",
+  PRIEST = "|cffffffff",
+  DEATHKNIGHT = "|cffc41f3b",
+  SHAMAN = "|cff0070de",
+  MAGE = "|cff69ccf0",
+  WARLOCK = "|cff9482c9",
+  MONK = "|cff00ff96",
+  DRUID = "|cffff7d0a",
+  DEMONHUNTER = "|cffa330c9",
+  EVOKER = "|cff33937f",
+}
+
+function DS.ClassLabel(classFile)
+  if type(classFile) ~= "string" or classFile == "" then return "未知" end
+  local up = string.upper(classFile)
+  return DS.CLASS_LABEL[up] or classFile
+end
+
+function DS.ClassHex(classFile)
+  if type(classFile) ~= "string" or classFile == "" then return "|cffc8d0dc" end
+  local up = string.upper(classFile)
+  if type(RAID_CLASS_COLORS) == "table" and type(RAID_CLASS_COLORS[up]) == "table" then
+    local c = RAID_CLASS_COLORS[up]
+    if c.colorStr and c.colorStr ~= "" then
+      return "|c" .. c.colorStr
+    end
+    local r = math.floor(math.max(0, math.min(1, tonumber(c.r) or 1)) * 255 + 0.5)
+    local g = math.floor(math.max(0, math.min(1, tonumber(c.g) or 1)) * 255 + 0.5)
+    local b = math.floor(math.max(0, math.min(1, tonumber(c.b) or 1)) * 255 + 0.5)
+    return string.format("|cff%02x%02x%02x", r, g, b)
+  end
+  return CLASS_HEX_FALLBACK[up] or "|cffc8d0dc"
+end
+
+-- 将 src 中的队友按角色 ID 去重合并进 dst（保留顺序，上限 45 人覆盖 40 人团换人）
+local function MergeGroupList(dst, src)
+  if type(dst) ~= "table" then dst = {} end
+  if type(src) ~= "table" then return dst end
+  local idx = {}
+  for i, m in ipairs(dst) do
+    if type(m) == "table" and m.name and m.name ~= "" then
+      idx[m.name] = i
+    end
+  end
+  for _, m in ipairs(src) do
+    if type(m) == "table" and type(m.name) == "string" and m.name ~= "" then
+      local pos = idx[m.name]
+      if pos then
+        if (not dst[pos].class or dst[pos].class == "") and type(m.class) == "string" and m.class ~= "" then
+          dst[pos].class = string.upper(m.class)
+        end
+      elseif #dst < 45 then
+        dst[#dst + 1] = {
+          name = m.name,
+          class = (type(m.class) == "string" and m.class ~= "") and string.upper(m.class) or nil,
+        }
+        idx[m.name] = #dst
+      end
+    end
+  end
+  return dst
+end
+
+-- 采集当前队伍/团队中的队友 ID 与职业（排除自己，跨服拼接 服务器名 防重名）
+function DS.CaptureGroup(run)
+  if type(run) ~= "table" then return end
+  if type(GetNumGroupMembers) ~= "function" then return end
+  local n = tonumber(GetNumGroupMembers()) or 0
+  if n <= 1 then return end
+  local isRaid = type(IsInRaid) == "function" and IsInRaid()
+  local prefix = isRaid and "raid" or "party"
+  local maxUnits = isRaid and n or math.min(4, n)
+  local found = {}
+  for i = 1, maxUnits do
+    local unit = prefix .. i
+    local exists = (type(UnitExists) ~= "function") or UnitExists(unit)
+    local isSelf = (type(UnitIsUnit) == "function") and UnitIsUnit(unit, "player")
+    if exists and not isSelf and type(UnitName) == "function" then
+      local okN, name, realm = pcall(UnitName, unit)
+      if okN and type(name) == "string" and name ~= "" and name ~= "未知目标" and name ~= "Unknown" then
+        local fullName = (type(realm) == "string" and realm ~= "") and (name .. "-" .. realm) or name
+        local classFile
+        if type(UnitClass) == "function" then
+          local okC, _, cf = pcall(UnitClass, unit)
+          if okC and type(cf) == "string" and cf ~= "" then
+            classFile = string.upper(cf)
+          end
+        end
+        found[#found + 1] = { name = fullName, class = classFile }
+      end
+    end
+  end
+  if #found > 0 then
+    run.group = MergeGroupList(run.group, found)
+  end
+end
+
 -- 只有从队伍中完全离开（有队 -> 单人）且不在副本内时，才清除原队伍留下的 CD 缓存；
 -- 队伍里正常拉人/加人/换人（如 3->4->5 或 0->2）不清空 activeCD，避免回同 CD 被误拆成新爆本
 local lastGroupCount
 function DS.OnGroupChanged()
   local n = (type(GetNumGroupMembers) == "function" and GetNumGroupMembers()) or 0
+  local run = DS.data and DS.data.current
+  if run and run.inside and n > 1 then
+    DS.CaptureGroup(run)
+  end
   if lastGroupCount ~= nil and lastGroupCount > 0 and n == 0 then
-    local run = DS.data and DS.data.current
     if run and run.inside then
       DS.leftGroupInside = true
     else
@@ -2114,11 +2239,14 @@ function DS.Finish(run, quiet)
   end
   local loot, items, unpriced = DS.ValueItems(run)
   local vendorLoot = DS.VendorLootValue(run)
+  DS.CaptureGroup(run)
+  local grp = (type(run.group) == "table" and #run.group > 0) and CopyTable(run.group) or nil
   local rec = {
     at = run.startedAt, endAt = time(), cdFirstAt = run.cdFirstAt or run.startedAt,
     name = run.name, type = run.type, diff = run.diff, id = run.id,
     secs = secs, coin = run.coin or 0, quest = run.quest or 0, vendorLoot = vendorLoot,
     bosses = run.bosses, bossNames = run.bossNames, bossKills = run.bossKills,
+    group = grp,
     loot = loot, items = items, unpriced = unpriced, entries = run.entries, itemCount = DS.ItemCount(run),
     valuables = #valuables > 0 and #valuables or nil, valuableGold = #valuables > 0 and valuableGold or nil, -- 高价值掉落几件、一共值多少
   }
@@ -9422,6 +9550,9 @@ function DS.MergeSameCDRuns(maxGapMins)
         for _, bk in ipairs(cur.bossKills) do
           prev.bossKills[#prev.bossKills + 1] = bk
         end
+      end
+      if type(cur.group) == "table" and #cur.group > 0 then
+        prev.group = MergeGroupList(prev.group, cur.group)
       end
       local itemMap = {}
       local function addItems(arr)
