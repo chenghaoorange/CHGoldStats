@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.6.3"
+  return "2.6.4"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS

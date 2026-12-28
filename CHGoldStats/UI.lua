@@ -2017,15 +2017,46 @@ local function TradeItemsText(tr)
   return table.concat(parts, "   ")
 end
 
+-- 从文本中提取全部物品链接（优先完整着色链接，其次裸 item:ID）
+local function ExtractItemLinks(raw)
+  local links = {}
+  if type(raw) ~= "string" or raw == "" then return links end
+  local resolved = DS.ResolveItemText and DS.ResolveItemText(raw) or raw
+  for l in string.gmatch(resolved, "(|c%x+|Hitem:[^|]+|h%[.-%]|h|r)") do
+    links[#links + 1] = l
+  end
+  if #links == 0 then
+    for l in string.gmatch(resolved, "(|Hitem:[^|]+|h%[.-%]|h)") do
+      links[#links + 1] = l
+    end
+  end
+  if #links == 0 then
+    for l in string.gmatch(resolved, "(item:%d+)") do
+      links[#links + 1] = l
+    end
+  end
+  return links
+end
+
 local function TradeTip(tr)
   local lines = { UI.IconTag("Interface\\Icons\\INV_Misc_Coin_05", 13) .. C.gold .. (tr.target or "未知玩家") .. "|r  " .. C.dim .. date("%Y-%m-%d %H:%M", tr.at) .. (tr.zone and (" · " .. tr.zone) or "") .. "|r" }
   local gm, tm = tr.giveMoney or 0, tr.takeMoney or 0
   if tm > 0 then lines[#lines + 1] = C.green .. "← 收到金币：+" .. DS.Money(tm) .. "|r" end
   if gm > 0 then lines[#lines + 1] = C.red .. "→ 给出金币：-" .. DS.Money(gm) .. "|r" end
-  if tr.takeItems and #tr.takeItems > 0 then lines[#lines + 1] = "← 收到物品：" .. table.concat(tr.takeItems, "、") end
-  if tr.giveItems and #tr.giveItems > 0 then lines[#lines + 1] = "→ 给出物品：" .. table.concat(tr.giveItems, "、") end
-  if not tr.char then
-    lines[#lines + 1] = C.dim .. "Shift + 右键：删除此条交易|r"
+  local hasItems = false
+  if tr.takeItems and #tr.takeItems > 0 then
+    hasItems = true
+    lines[#lines + 1] = "← 收到物品：" .. table.concat(tr.takeItems, "、")
+  end
+  if tr.giveItems and #tr.giveItems > 0 then
+    hasItems = true
+    lines[#lines + 1] = "→ 给出物品：" .. table.concat(tr.giveItems, "、")
+  end
+  local hintParts = {}
+  if hasItems then hintParts[#hintParts + 1] = "左键：查看物品属性" end
+  if not tr.char then hintParts[#hintParts + 1] = "Shift + 右键：删除此条交易" end
+  if #hintParts > 0 then
+    lines[#lines + 1] = C.dim .. table.concat(hintParts, "  ·  ") .. "|r"
   end
   return lines
 end
@@ -2045,11 +2076,7 @@ local function FillTrade(row, tr, maxAmt)
     SetText(row.cells[4], C.dim .. "物品互换|r")
   end
   row.tip = TradeTip(tr)
-  if not tr.char then
-    row.record, row.recordKind = tr, "trade"
-  else
-    row.record, row.recordKind = nil, nil
-  end
+  row.record, row.recordKind = tr, "trade"
   local absNet = math.abs(net)
   if maxAmt and maxAmt > 0 and absNet > 0 then
     if net > 0 then
@@ -4067,12 +4094,46 @@ local function RefreshSettingsUI()
   end
 end
 
-local function OpenItemPopup(id)
-  if not id then return end
-  local link = select(2, DS.ItemInfo(id)) or ("item:" .. tostring(id))
-  if link and type(SetItemRef) == "function" then
-    pcall(SetItemRef, link, link, "LeftButton")
+local function OpenItemPopup(idOrLink)
+  if not idOrLink then return false end
+  local rawLink, itemID
+  if type(idOrLink) == "number" then
+    itemID = idOrLink
+    local info = DS.GetItemInfo and DS.GetItemInfo(itemID)
+    rawLink = (type(info) == "table" and type(info.link) == "string" and info.link ~= "") and info.link or nil
+    if not rawLink and type(GetItemInfo) == "function" then
+      local ok, _, l = pcall(GetItemInfo, itemID)
+      if ok and type(l) == "string" and l ~= "" then rawLink = l end
+    end
+    rawLink = rawLink or ("item:" .. tostring(itemID))
+  elseif type(idOrLink) == "string" then
+    rawLink = idOrLink
+    itemID = tonumber(idOrLink:match("item:(%d+)"))
+  else
+    return false
   end
+  if not rawLink or rawLink == "" then return false end
+  -- SetItemRef 第 1 参数必须是裸超链接（item:ID:...），不能带 |c...|H...|h|r
+  local ref = rawLink:match("|H(item:[^|]+)|h") or rawLink:match("(item:[^|%s]+)") or (itemID and ("item:" .. tostring(itemID))) or rawLink
+  local irt = rawget(_G, "ItemRefTooltip")
+  if irt and type(irt.SetFrameStrata) == "function" then
+    pcall(irt.SetFrameStrata, irt, "TOOLTIP")
+  end
+  local shown = false
+  if type(SetItemRef) == "function" then
+    local ok = pcall(SetItemRef, ref, rawLink, "LeftButton")
+    if ok and irt and type(irt.IsShown) == "function" and irt:IsShown() then
+      shown = true
+    end
+  end
+  -- 兜底：若客户端 SetItemRef 静默未弹出，直接调用 ItemRefTooltip:SetHyperlink
+  if not shown and irt and type(irt.SetHyperlink) == "function" then
+    if type(ShowUIPanel) == "function" then pcall(ShowUIPanel, irt) end
+    if type(irt.SetOwner) == "function" then pcall(irt.SetOwner, irt, UIParent, "ANCHOR_PRESERVE") end
+    pcall(irt.SetHyperlink, irt, ref)
+    if type(irt.Show) == "function" then pcall(irt.Show, irt) end
+  end
+  return true
 end
 
 -- 统一的二级弹窗容器：强制使用高层级与 99% 不透明深色底，避免叠在主窗口上透出下层文字
@@ -7560,47 +7621,38 @@ local function BuildMain()
           self.dropCycle = ((self.dropCycle or 0) % #drops) + 1
           local d = drops[self.dropCycle]
           if d then
-            local link = d.link or (d.id and select(2, DS.ItemInfo(d.id))) or (d.id and ("item:" .. d.id))
-            if link and type(SetItemRef) == "function" then
-              pcall(SetItemRef, link, link, "LeftButton")
-            end
+            OpenItemPopup(d.link or d.id)
           end
         end
         return
       elseif button == "LeftButton" and self.recordKind == "valuable" then
-        local id = self.record.item
-        local link = id and (select(2, DS.ItemInfo(id)) or ("item:" .. tostring(id)))
-        if link and type(SetItemRef) == "function" then
-          pcall(SetItemRef, link, link, "LeftButton")
-        end
+        OpenItemPopup(self.record.link or self.record.item)
         return
       elseif button == "LeftButton" and (self.recordKind == "craftPending" or self.recordKind == "auctionItem") then
-        local id = self.record.itemID
-        local link = id and (select(2, DS.ItemInfo(id)) or ("item:" .. tostring(id)))
-        if link and type(SetItemRef) == "function" then
-          pcall(SetItemRef, link, link, "LeftButton")
-        end
+        OpenItemPopup(self.record.itemID)
         return
-      elseif button == "LeftButton" and (self.recordKind == "income" or self.recordKind == "expense") then
-        local raw = self.record.detail
-        if type(raw) == "string" and raw ~= "" then
-          local resolved = DS.ResolveItemText(raw)
-          local links = {}
-          for l in string.gmatch(resolved, "(|c%x+|Hitem:[^|]+|h%[.-%]|h|r)") do
-            links[#links + 1] = l
-          end
-          if #links == 0 then
-            for l in string.gmatch(resolved, "(item:%d+)") do
+      elseif button == "LeftButton" and self.recordKind == "trade" then
+        local links = {}
+        local function addFromList(arr)
+          if type(arr) ~= "table" then return end
+          for _, s in ipairs(arr) do
+            for _, l in ipairs(ExtractItemLinks(s)) do
               links[#links + 1] = l
             end
           end
-          if #links > 0 then
-            self.dropCycle = ((self.dropCycle or 0) % #links) + 1
-            local link = links[self.dropCycle]
-            if link and type(SetItemRef) == "function" then
-              pcall(SetItemRef, link, link, "LeftButton")
-            end
-          end
+        end
+        addFromList(self.record.takeItems)
+        addFromList(self.record.giveItems)
+        if #links > 0 then
+          self.dropCycle = ((self.dropCycle or 0) % #links) + 1
+          OpenItemPopup(links[self.dropCycle])
+        end
+        return
+      elseif button == "LeftButton" and (self.recordKind == "income" or self.recordKind == "expense") then
+        local links = ExtractItemLinks(self.record.detail)
+        if #links > 0 then
+          self.dropCycle = ((self.dropCycle or 0) % #links) + 1
+          OpenItemPopup(links[self.dropCycle])
         end
         return
       end
