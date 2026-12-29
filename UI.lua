@@ -8184,7 +8184,7 @@ end
 -- 使用 do...end 作用域包裹，严控顶层 local 数量不超过 Lua 5.1 上限 200
 -- ---------------------------------------------------------------------------
 (function()
-local DW_CARD_W, DW_CARD_H, DW_CARD_GAP, DW_ROWS = 342, 46, 4, 8
+local DW_CARD_W, DW_CARD_H, DW_CARD_GAP, DW_ROWS = 356, 46, 4, 8
 local dwHudRoot, dwBagMenuFrame
 local dwHudCards, dwState = {}, { page = 1 }
 
@@ -8283,35 +8283,62 @@ local function EnsureDWCard(idx)
   card.iconBtn = iconBtn
 
   -- 第 1 行：物品名 + 耗时（超精简不重复）
-  card.titleLine = AddText(card, "", 44, 6, 214, 17, FS_SMALL)
+  card.titleLine = AddText(card, "", 44, 6, 198, 17, FS_SMALL)
 
-  -- 右侧 3 颗迷你质感按钮：停/续、重、删
-  card.btnPause = DWRedBtn(card, "停", 22, 17, function()
+  -- 右侧迷你按钮：收/展、停/续、重、删、×（关闭仅隐藏不删数据）
+  card.btnFold = DWRedBtn(card, "收", 20, 17, function()
+    if card.entryID then
+      local e = DS.FindDropWatch and DS.FindDropWatch(card.entryID)
+      if e then
+        e.collapsed = not e.collapsed
+        UI.RefreshDropWatchHUD()
+      end
+    end
+  end)
+  card.btnFold.bg:SetColorTexture(0.14, 0.19, 0.28, 0.92)
+  card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -94, -6)
+
+  card.btnPause = DWRedBtn(card, "停", 20, 17, function()
     if card.entryID then
       DS.ToggleDropWatchPause(card.entryID)
       UI.RefreshDropWatchHUD()
       if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
     end
   end)
-  card.btnPause:SetPoint("TOPRIGHT", card, "TOPRIGHT", -56, -6)
+  card.btnPause:SetPoint("TOPRIGHT", card, "TOPRIGHT", -72, -6)
 
-  card.btnReset = DWRedBtn(card, "重", 22, 17, function()
+  card.btnReset = DWRedBtn(card, "重", 20, 17, function()
     if card.entryID then
       DS.ResetDropWatch(card.entryID)
       UI.RefreshDropWatchHUD()
       if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
     end
   end)
-  card.btnReset:SetPoint("TOPRIGHT", card, "TOPRIGHT", -31, -6)
+  card.btnReset:SetPoint("TOPRIGHT", card, "TOPRIGHT", -50, -6)
 
-  card.btnDel = DWRedBtn(card, "删", 22, 17, function()
+  card.btnDel = DWRedBtn(card, "删", 20, 17, function()
     if card.entryID then
       DS.RemoveDropWatch(card.entryID)
       UI.RefreshDropWatchHUD()
       if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
     end
   end)
-  card.btnDel:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
+  card.btnDel:SetPoint("TOPRIGHT", card, "TOPRIGHT", -28, -6)
+
+  card.btnClose = DWRedBtn(card, "×", 18, 17, function()
+    if card.entryID then
+      local e = DS.FindDropWatch and DS.FindDropWatch(card.entryID)
+      if e then
+        e.showCard = false
+        DS.Print("已隐藏悬浮卡：" .. (e.name or "?") .. "（可在「掉落监控」面板点「显示」恢复）")
+        UI.RefreshDropWatchHUD()
+        if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+      end
+    end
+  end)
+  card.btnClose.bg:SetColorTexture(0.18, 0.20, 0.26, 0.92)
+  card.btnClose.label:SetTextColor(0.85, 0.88, 0.94, 1)
+  card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
 
   -- 第 2 行：紧凑数据条（杀 / 掉 / 掉率 / 效率 / 库存）
   card.statLine = AddText(card, "", 44, 25, DW_CARD_W - 50, 16, FS_SMALL)
@@ -8391,8 +8418,8 @@ function UI.RefreshDropWatchHUD()
     local stMark = e.paused and (C.grey .. "[停]|r ") or ""
     card.entryID = e.id
     card.itemID = e.itemID
-    card.titleLine:SetText(string.format("%s%s%s|r  %s%s|r", stMark, C.gold, nm, C.dim, DWFormatClock(elapsed)))
     card.btnPause.label:SetText(e.paused and "续" or "停")
+    card.btnFold.label:SetText(e.collapsed and "展" or "收")
 
     local tex = e.icon
     if not tex and e.itemID then
@@ -8421,16 +8448,54 @@ function UI.RefreshDropWatchHUD()
     else
       stockTxt = C.dim .. "包0|r"
     end
-    card.statLine:SetText(string.format("杀%d 掉%d %s%.1f%%|r |cff60c5ff%.1f/时|r %s", kills, drops, C.gold, rate, perHour, stockTxt))
 
-    local mobSummary = DS.FormatDropWatchMobs and DS.FormatDropWatchMobs(e, 3) or ""
     local cardH = DW_CARD_H
-    if mobSummary ~= "" then
-      card.mobLine:SetText(C.dim .. "掉自: |r" .. C.white .. mobSummary .. "|r")
-      card.mobLine:Show()
-      cardH = DW_CARD_H + 17
-    else
+    if e.collapsed then
+      -- 收起态：单行超迷你胶囊条（仅留小图标 + 名称 + 掉数/进度 + 展/×）
+      card.iconBtn:SetSize(18, 18)
+      card.iconBtn:ClearAllPoints()
+      card.iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 7, -5)
+      card.titleLine:ClearAllPoints()
+      card.titleLine:SetPoint("TOPLEFT", card, "TOPLEFT", 30, -5)
+      card.titleLine:SetSize(256, 17)
+      card.titleLine:SetText(string.format("%s%s%s|r  掉%d  %s", stMark, C.gold, nm, drops, stockTxt))
+      card.statLine:Hide()
       card.mobLine:Hide()
+      card.btnPause:Hide()
+      card.btnReset:Hide()
+      card.btnDel:Hide()
+      card.btnFold:ClearAllPoints()
+      card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -28, -5)
+      card.btnClose:ClearAllPoints()
+      card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -5)
+      cardH = 28
+    else
+      -- 展开态：完整紧凑视图
+      card.iconBtn:SetSize(30, 30)
+      card.iconBtn:ClearAllPoints()
+      card.iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -8)
+      card.titleLine:ClearAllPoints()
+      card.titleLine:SetPoint("TOPLEFT", card, "TOPLEFT", 44, -6)
+      card.titleLine:SetSize(198, 17)
+      card.titleLine:SetText(string.format("%s%s%s|r  %s%s|r", stMark, C.gold, nm, C.dim, DWFormatClock(elapsed)))
+      card.btnPause:Show()
+      card.btnReset:Show()
+      card.btnDel:Show()
+      card.btnFold:ClearAllPoints()
+      card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -94, -6)
+      card.btnClose:ClearAllPoints()
+      card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
+      card.statLine:SetText(string.format("杀%d 掉%d %s%.1f%%|r |cff60c5ff%.1f/时|r %s", kills, drops, C.gold, rate, perHour, stockTxt))
+      card.statLine:Show()
+
+      local mobSummary = DS.FormatDropWatchMobs and DS.FormatDropWatchMobs(e, 3) or ""
+      if mobSummary ~= "" then
+        card.mobLine:SetText(C.dim .. "掉自: |r" .. C.white .. mobSummary .. "|r")
+        card.mobLine:Show()
+        cardH = DW_CARD_H + 17
+      else
+        card.mobLine:Hide()
+      end
     end
     card:SetHeight(cardH)
     card:ClearAllPoints()
