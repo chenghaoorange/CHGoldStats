@@ -12783,6 +12783,7 @@ function DS.ResetDropWatch(id)
   e.lastActiveAt = now
   e.mobs = {}
   e.mobDrops = {}
+  e.questDoneNotified = nil
   return true
 end
 
@@ -12864,6 +12865,104 @@ function DS.DropWatchStock(itemID)
     if cached > 0 then bankCnt = math.floor(cached) end
   end
   return bagCnt, bankCnt, bagCnt + bankCnt
+end
+
+-- 查询任务日志中是否存在包含该物品名的任务目标（兼容 C_QuestLog 与旧版 API，带 2 秒轻量缓存）
+local dwQuestCache, dwQuestCacheAt = {}, 0
+local function DWScanQuestObjectives()
+  local now = time()
+  if (now - dwQuestCacheAt) < 2 and next(dwQuestCache) ~= nil then
+    return dwQuestCache
+  end
+  dwQuestCacheAt = now
+  local res = {}
+  local function addObj(qTitle, text, fulfilled, required, finished)
+    if not Text(text) or text == "" then return end
+    local f, r = tonumber(fulfilled), tonumber(required)
+    if (not f or not r) then
+      local mf, mr = text:match("(%d+)%s*/%s*(%d+)")
+      if mf and mr then f, r = tonumber(mf), tonumber(mr) end
+    end
+    if f and r and r > 0 then
+      res[#res + 1] = {
+        questTitle = Text(qTitle) and qTitle or "",
+        text = text,
+        fulfilled = f,
+        required = r,
+        finished = (finished == true) or (f >= r),
+      }
+    end
+  end
+  if type(C_QuestLog) == "table" and type(C_QuestLog.GetNumQuestLogEntries) == "function" then
+    local okN, num = pcall(C_QuestLog.GetNumQuestLogEntries)
+    if okN and tonumber(num) then
+      for i = 1, num do
+        local okI, info = pcall(C_QuestLog.GetInfo, i)
+        if okI and type(info) == "table" and not info.isHeader and info.questID then
+          local okO, objs = pcall(C_QuestLog.GetQuestObjectives, info.questID)
+          if okO and type(objs) == "table" then
+            for _, o in ipairs(objs) do
+              if type(o) == "table" then
+                addObj(info.title, o.text, o.numFulfilled, o.numRequired, o.finished)
+              end
+            end
+          end
+        end
+      end
+    end
+  elseif type(GetNumQuestLogEntries) == "function" and type(GetQuestLogLeaderBoard) == "function" then
+    local okN, num = pcall(GetNumQuestLogEntries)
+    if okN and tonumber(num) then
+      for i = 1, num do
+        local okT, title, _, _, isHeader = pcall(GetQuestLogTitle, i)
+        if okT and not isHeader then
+          local okL, numObj = pcall(GetNumQuestLeaderBoards, i)
+          if okL and tonumber(numObj) then
+            for j = 1, numObj do
+              local okO, text, _, finished = pcall(GetQuestLogLeaderBoard, j, i)
+              if okO then addObj(title, text, nil, nil, finished) end
+            end
+          end
+        end
+      end
+    end
+  end
+  dwQuestCache = res
+  return res
+end
+
+function DS.DropWatchQuestInfo(itemName)
+  local nm = DS.Trim(tostring(itemName or ""))
+  if nm == "" then return nil end
+  for _, o in ipairs(DWScanQuestObjectives()) do
+    if o.text and o.text:find(nm, 1, true) then
+      return o
+    end
+  end
+  return nil
+end
+
+function DS.CheckDropWatchQuestDone(e)
+  if not e or e.paused or not e.name then return end
+  local q = DS.DropWatchQuestInfo(e.name)
+  if not q then return end
+  if q.finished then
+    if not e.questDoneNotified then
+      e.questDoneNotified = true
+      local msg = string.format("任务物品已齐：%s（%d/%d）· 可点击 [停] 停止监控",
+        tostring(e.name), q.fulfilled, q.required)
+      DS.Print("|cff34d399" .. msg .. "|r" .. (q.questTitle ~= "" and ("  [" .. q.questTitle .. "]") or ""))
+      if UIErrorsFrame and type(UIErrorsFrame.AddMessage) == "function" then
+        pcall(UIErrorsFrame.AddMessage, UIErrorsFrame, msg, 0.2, 1.0, 0.55, 1.0)
+      end
+      if (not DS.db or not DS.db.settings or DS.db.settings.soundAlert ~= false) and type(PlaySound) == "function" then
+        pcall(PlaySound, 8959, "Master")
+      end
+    end
+  else
+    -- 任务进度未满时允许下次满额再次提醒
+    e.questDoneNotified = nil
+  end
 end
 
 local function DWCountKill(guid, mobName, now)
@@ -13070,6 +13169,7 @@ function DS.OnDropWatchLoot(itemID, qty, itemLink, nowTime)
         if #filters == 0 or (not mobName) or DWMobMatches(e, mobName) then
           e.drops = (tonumber(e.drops) or 0) + n
           if mobName then DWRecordMobDrop(e, mobName, n) end
+          DS.CheckDropWatchQuestDone(e)
           changed = true
         end
       end
@@ -13092,6 +13192,7 @@ function DS.TickDropWatches(now)
       local dt = math.max(0, math.min(5, now - last))
       e.elapsed = (tonumber(e.elapsed) or 0) + dt
       e.lastActiveAt = now
+      DS.CheckDropWatchQuestDone(e)
       anyRunning = true
     elseif e then
       e.lastActiveAt = now

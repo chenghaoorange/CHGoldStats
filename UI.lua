@@ -8332,6 +8332,12 @@ local function EnsureDWCard(idx)
       string.format("当前库存：背包 %d  ·  银行 %d（共 %d）", bagCnt, bankCnt, totCnt),
       "耗时：" .. DWFormatClock(elapsed),
     }
+    local qInfo = DS.DropWatchQuestInfo and DS.DropWatchQuestInfo(e.name) or nil
+    if qInfo then
+      local qStatus = qInfo.finished and (C.green .. "已齐，可点击「停」停止监控!|r") or (C.gold .. "进行中|r")
+      lines[#lines + 1] = string.format("任务：%s（%d/%d %s）",
+        qInfo.questTitle ~= "" and qInfo.questTitle or "当前任务", qInfo.fulfilled, qInfo.required, qStatus)
+    end
     local mobFull = DS.FormatDropWatchMobs and DS.FormatDropWatchMobs(e) or ""
     if mobFull ~= "" then
       lines[#lines + 1] = "掉落来源：" .. C.gold .. mobFull .. "|r"
@@ -8403,7 +8409,12 @@ function UI.RefreshDropWatchHUD()
 
     local bagCnt, bankCnt = DS.DropWatchStock and DS.DropWatchStock(e.itemID) or 0, 0
     local stockTxt
-    if bankCnt > 0 then
+    local qInfo = DS.DropWatchQuestInfo and DS.DropWatchQuestInfo(e.name) or nil
+    if qInfo and qInfo.finished then
+      stockTxt = "|cff34d399已齐!|r"
+    elseif qInfo then
+      stockTxt = string.format("|cfffde68a任%d/%d|r", qInfo.fulfilled, qInfo.required)
+    elseif bankCnt > 0 then
       stockTxt = string.format("|cff6ee7b7包%d/银%d|r", bagCnt, bankCnt)
     elseif bagCnt > 0 then
       stockTxt = string.format("|cff6ee7b7包%d|r", bagCnt)
