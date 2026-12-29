@@ -8181,16 +8181,12 @@ end
 
 -- ---------------------------------------------------------------------------
 -- 物品掉落率监控（Drop Watch）：独立悬浮追踪卡片栈 + 极简管理弹窗
+-- 使用 do...end 作用域包裹，严控顶层 local 数量不超过 Lua 5.1 上限 200
 -- ---------------------------------------------------------------------------
-
-local DW_CARD_W = 528
-local DW_CARD_H = 74
-local DW_CARD_GAP = 6
-local DW_ROWS = 8
-local dwHudRoot
-local dwHudCards = {}
-local dwState = { page = 1 }
-local dwBagMenuFrame
+(function()
+local DW_CARD_W, DW_CARD_H, DW_CARD_GAP, DW_ROWS = 528, 74, 6, 8
+local dwHudRoot, dwBagMenuFrame
+local dwHudCards, dwState = {}, { page = 1 }
 
 local function DWFormatClock(secs)
   local s = math.max(0, math.floor(tonumber(secs) or 0))
@@ -8420,35 +8416,85 @@ function UI.RefreshDropWatchHUD()
   root:Show()
 end
 
--- 快速从当前背包挑选任意物品加入监控
+-- 统一处理光标抓着的物品拖放添加（支持背包/银行/拍卖行/装备栏）
+local function AcceptCursorDropItem()
+  if type(GetCursorInfo) ~= "function" then return false end
+  local kind, itemID, itemLink = GetCursorInfo()
+  if kind ~= "item" then return false end
+  local input = (type(itemLink) == "string" and itemLink ~= "") and itemLink or itemID
+  if type(ClearCursor) == "function" then ClearCursor() end
+  if not input then return false end
+  local mf = UI.dropWatchFrame and UI.dropWatchFrame.mobBox and DS.Trim(UI.dropWatchFrame.mobBox:GetText() or "") or ""
+  local e, err = DS.AddDropWatch(input, mf)
+  if e then
+    DS.Print("|cff34d399已加入掉落监控：|r" .. (e.name or tostring(e.itemID or "?")) .. "（悬浮卡已开启）")
+    if UI.dropWatchFrame and UI.dropWatchFrame.mobBox then UI.dropWatchFrame.mobBox:SetText("") end
+    UI.RefreshDropWatchHUD()
+    UI.RefreshDropWatch()
+    return true
+  else
+    DS.Print(err or "无法识别该物品")
+    return false
+  end
+end
+
+-- 快速从当前背包挑选任意物品加入监控（支持翻页查看全部背包物品，不再限 10 个）
+local function RefreshBagPickerPage(mf)
+  local items = mf.allItems or {}
+  local perPage = 16
+  local pages = math.max(1, math.ceil(#items / perPage))
+  if (mf.page or 1) > pages then mf.page = pages end
+  if (mf.page or 1) < 1 then mf.page = 1 end
+  local start = (mf.page - 1) * perPage
+  for i = 1, perPage do
+    local b = mf.btns[i]
+    local it = items[start + i]
+    if it then
+      b.itemLink = it.link
+      b:SetText(DS.ItemIconTag(it.id, 13) .. it.name)
+      b:Show()
+    else
+      b.itemLink = nil
+      b:Hide()
+    end
+  end
+  mf.pageTxt:SetText(string.format("%d/%d (%d件)", mf.page, pages, #items))
+  if mf.prevBtn.SetEnabled then mf.prevBtn:SetEnabled(mf.page > 1) end
+  if mf.nextBtn.SetEnabled then mf.nextBtn:SetEnabled(mf.page < pages) end
+end
+
 local function OpenBagPicker(anchor)
   if not dwBagMenuFrame then
     local mf = CreateFrame("Frame", "CHGoldStatsDWBagPicker", UIParent, "BackdropTemplate")
-    mf:SetSize(230, 286)
+    mf:SetSize(268, 466)
     mf:SetFrameStrata("DIALOG")
     mf:EnableMouse(true)
     mf:SetClampedToScreen(true)
-    ShadeInset(mf, 0, 0.06, 0.07, 0.10, 0.96)
-    ThinBorder(mf, 0.65, 0.56, 0.28, 0.85)
-    AddText(mf, C.gold .. "点击背包物品加入监控|r", 10, 8, 180, 18, FS_SMALL)
+    ShadeInset(mf, 0, 0.06, 0.07, 0.10, 0.97)
+    ThinBorder(mf, 0.78, 0.62, 0.28, 0.90)
+    AddText(mf, C.gold .. "点击任意背包物品直接监控|r", 12, 8, 220, 18, FS_SMALL)
     local cls = Button(mf, "×", 20, 18, function() mf:Hide() end)
     cls:SetPoint("TOPRIGHT", mf, "TOPRIGHT", -6, -6)
     mf.btns = {}
-    for i = 1, 10 do
-      local b = Button(mf, "", 210, 22, function(self)
+    for i = 1, 16 do
+      local b = Button(mf, "", 244, 22, function(self)
         if self.itemLink then
           local e = DS.AddDropWatch(self.itemLink)
           if e then
-            DS.Print("已添加掉落监控：" .. (e.name or "?"))
+            DS.Print("|cff34d399已加入掉落监控：|r" .. (e.name or "?"))
             UI.RefreshDropWatchHUD()
             UI.RefreshDropWatch()
           end
         end
-        mf:Hide()
       end)
-      b:SetPoint("TOPLEFT", mf, "TOPLEFT", 10, -30 - (i - 1) * 25)
+      b:SetPoint("TOPLEFT", mf, "TOPLEFT", 12, -32 - (i - 1) * 24)
       mf.btns[#mf.btns + 1] = b
     end
+    mf.prevBtn = Button(mf, "上一页", 60, 22, function() mf.page = (mf.page or 1) - 1; RefreshBagPickerPage(mf) end)
+    mf.prevBtn:SetPoint("BOTTOMLEFT", mf, "BOTTOMLEFT", 12, 10)
+    mf.pageTxt = AddText(mf, "1/1", 76, 436, 116, 18, FS_SMALL, "CENTER")
+    mf.nextBtn = Button(mf, "下一页", 60, 22, function() mf.page = (mf.page or 1) + 1; RefreshBagPickerPage(mf) end)
+    mf.nextBtn:SetPoint("BOTTOMRIGHT", mf, "BOTTOMRIGHT", -12, 10)
     dwBagMenuFrame = mf
   end
   if dwBagMenuFrame:IsShown() then
@@ -8469,28 +8515,17 @@ local function OpenBagPicker(anchor)
             if id and not seen[id] then
               seen[id] = true
               items[#items + 1] = { id = id, link = link, name = link:match("|h%[(.-)%]|h") or ("#" .. id) }
-              if #items >= 10 then break end
             end
           end
         end
       end
-      if #items >= 10 then break end
     end
   end
-  for i = 1, 10 do
-    local b = dwBagMenuFrame.btns[i]
-    local it = items[i]
-    if it then
-      b.itemLink = it.link
-      b:SetText(DS.ItemIconTag(it.id, 13) .. it.name)
-      b:Show()
-    else
-      b.itemLink = nil
-      b:Hide()
-    end
-  end
+  dwBagMenuFrame.allItems = items
+  dwBagMenuFrame.page = 1
+  RefreshBagPickerPage(dwBagMenuFrame)
   dwBagMenuFrame:ClearAllPoints()
-  dwBagMenuFrame:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -4)
+  dwBagMenuFrame:SetPoint("TOPRIGHT", anchor, "BOTTOMRIGHT", 0, -4)
   dwBagMenuFrame:Show()
 end
 
@@ -8502,7 +8537,7 @@ function UI.RefreshDropWatch()
   if f.btnHudToggle then
     f.btnHudToggle:SetText(showAll and ("悬浮卡：" .. C.green .. "开|r") or ("悬浮卡：" .. C.grey .. "关|r"))
   end
-  f.summary:SetText(string.format("正在监控 %s%d|r 个物品  ·  %s支持 Shift+左键点击背包/聊天物品直接填入输入框|r",
+  f.summary:SetText(string.format("正在监控 %s%d|r 个物品  ·  %s拖入物品到金色框，或 Shift+左键点任意物品即可秒加|r",
     C.gold, #list, C.dim))
 
   local pages = math.max(1, math.ceil(#list / DW_ROWS))
@@ -8553,34 +8588,67 @@ function UI.ShowDropWatch()
     AttachModalNav(f, "dropwatch")
     f.summary = AddText(f, "", 20, 44, 740, 18, FS_SMALL)
 
-    -- 顶部快速添加条
-    AddText(f, C.dim .. "物品:|r", 20, 72, 36, 20, FS_SMALL)
+    -- 整窗也接收物品拖放
+    f:SetScript("OnReceiveDrag", function() AcceptCursorDropItem() end)
+    f:SetScript("OnMouseUp", function(_, btn) if btn == "LeftButton" then AcceptCursorDropItem() end end)
+
+    -- 醒目金色拖放槽（最直观：拖进来或抓着物品点一下就添加！）
+    local dropSlot = CreateFrame("Button", "CHGoldStatsDWDropSlot", f)
+    dropSlot:SetSize(134, 28)
+    dropSlot:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -68)
+    ShadeInset(dropSlot, 1, 0.14, 0.11, 0.04, 0.92)
+    ThinBorder(dropSlot, 0.96, 0.77, 0.26, 0.95)
+    local dsTxt = dropSlot:CreateFontString(nil, "OVERLAY")
+    dsTxt:SetAllPoints()
+    dsTxt:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "OUTLINE")
+    dsTxt:SetJustifyH("CENTER")
+    dsTxt:SetJustifyV("MIDDLE")
+    dsTxt:SetText(C.gold .. "拖入物品到此处|r")
+    dropSlot:SetScript("OnReceiveDrag", function() AcceptCursorDropItem() end)
+    dropSlot:SetScript("OnClick", function()
+      if not AcceptCursorDropItem() then
+        DS.Print("把背包/银行里的任意物品直接拖进金色框即可加入监控！")
+      end
+    end)
+    AttachTip(dropSlot, {
+      C.gold .. "拖拽添加监控|r",
+      "1. 从背包/银行拖动任意物品到此处松手",
+      "2. 或抓着物品左键点一下此框/弹窗空白处",
+      "3. 物品不会被消耗或移动，自动安全放回原位",
+    })
+
+    -- 手动输入添加条（名称 / ID / 链接）
     local itemBox = CreateFrame("EditBox", "CHGoldStatsDWItemInput", f)
-    itemBox:SetSize(210, 24)
-    itemBox:SetPoint("TOPLEFT", f, "TOPLEFT", 58, -70)
-    ShadeInset(itemBox, 1, 0.04, 0.05, 0.08, 0.94)
-    ThinBorder(itemBox, C.border[1], C.border[2], C.border[3], 0.55)
+    itemBox:SetSize(166, 26)
+    itemBox:SetPoint("TOPLEFT", f, "TOPLEFT", 162, -69)
+    ShadeInset(itemBox, 1, 0.04, 0.05, 0.08, 0.96)
+    ThinBorder(itemBox, C.border[1], C.border[2], C.border[3], 0.65)
     if itemBox.SetAutoFocus then itemBox:SetAutoFocus(false) end
     if itemBox.SetMaxLetters then itemBox:SetMaxLetters(120) end
     if itemBox.SetTextInsets then itemBox:SetTextInsets(8, 8, 0, 0) end
-    if itemBox.SetFontObject and _G.GameFontHighlightSmall then
-      pcall(itemBox.SetFontObject, itemBox, _G.GameFontHighlightSmall)
-    end
+    if itemBox.SetFont then pcall(itemBox.SetFont, itemBox, STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "") end
+    if itemBox.SetTextColor then pcall(itemBox.SetTextColor, itemBox, 1, 1, 1, 1) end
+    itemBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    itemBox:SetScript("OnReceiveDrag", function() AcceptCursorDropItem() end)
     f.itemBox = itemBox
+    local iph = AddText(itemBox, C.dim .. "输入物品名/ID|r", 8, 5, 150, 16, FS_SMALL)
+    itemBox:SetScript("OnTextChanged", function(self) iph:SetShown((self:GetText() or "") == "") end)
 
-    AddText(f, C.dim .. "怪物过滤(可选):|r", 278, 72, 92, 20, FS_SMALL)
+    AddText(f, C.dim .. "过滤怪:|r", 336, 74, 46, 18, FS_SMALL)
     local mobBox = CreateFrame("EditBox", nil, f)
-    mobBox:SetSize(166, 24)
-    mobBox:SetPoint("TOPLEFT", f, "TOPLEFT", 372, -70)
-    ShadeInset(mobBox, 1, 0.04, 0.05, 0.08, 0.94)
-    ThinBorder(mobBox, C.border[1], C.border[2], C.border[3], 0.55)
+    mobBox:SetSize(128, 26)
+    mobBox:SetPoint("TOPLEFT", f, "TOPLEFT", 384, -69)
+    ShadeInset(mobBox, 1, 0.04, 0.05, 0.08, 0.96)
+    ThinBorder(mobBox, C.border[1], C.border[2], C.border[3], 0.65)
     if mobBox.SetAutoFocus then mobBox:SetAutoFocus(false) end
     if mobBox.SetMaxLetters then mobBox:SetMaxLetters(120) end
     if mobBox.SetTextInsets then mobBox:SetTextInsets(8, 8, 0, 0) end
-    if mobBox.SetFontObject and _G.GameFontHighlightSmall then
-      pcall(mobBox.SetFontObject, mobBox, _G.GameFontHighlightSmall)
-    end
+    if mobBox.SetFont then pcall(mobBox.SetFont, mobBox, STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "") end
+    if mobBox.SetTextColor then pcall(mobBox.SetTextColor, mobBox, 1, 1, 1, 1) end
+    mobBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
     f.mobBox = mobBox
+    local mph = AddText(mobBox, C.dim .. "留空=自动记录|r", 8, 5, 112, 16, FS_SMALL)
+    mobBox:SetScript("OnTextChanged", function(self) mph:SetShown((self:GetText() or "") == "") end)
 
     local function doAdd()
       local raw = DS.Trim(itemBox:GetText() or "")
@@ -8591,21 +8659,21 @@ function UI.ShowDropWatch()
         mobBox:SetText("")
         if itemBox.ClearFocus then itemBox:ClearFocus() end
         if mobBox.ClearFocus then mobBox:ClearFocus() end
-        DS.Print("已添加掉落监控：" .. (entry.name or "?"))
+        DS.Print("|cff34d399已加入掉落监控：|r" .. (entry.name or "?"))
         UI.RefreshDropWatchHUD()
         UI.RefreshDropWatch()
       else
-        DS.Print(err or "请输入物品名称、物品 ID 或 Shift+点击物品链接")
+        DS.Print(err or "请拖入物品、输入物品名/ID 或 Shift+左键点任意物品")
       end
     end
     itemBox:SetScript("OnEnterPressed", doAdd)
     mobBox:SetScript("OnEnterPressed", doAdd)
 
-    local btnAdd = Button(f, C.gold .. "+ 添加监控|r", 92, 24, doAdd)
-    btnAdd:SetPoint("TOPLEFT", f, "TOPLEFT", 548, -70)
+    local btnAdd = Button(f, C.gold .. "+ 添加监控|r", 92, 26, doAdd)
+    btnAdd:SetPoint("TOPLEFT", f, "TOPLEFT", 522, -69)
 
-    local btnBag = Button(f, "从背包选", 76, 24, function(self) OpenBagPicker(self) end)
-    btnBag:SetPoint("TOPLEFT", f, "TOPLEFT", 646, -70)
+    local btnBag = Button(f, "从背包选 ▾", 92, 26, function(self) OpenBagPicker(self) end)
+    btnBag:SetPoint("TOPLEFT", f, "TOPLEFT", 622, -69)
 
     -- 快捷控制行
     f.btnHudToggle = Button(f, "悬浮卡：开", 94, 22, function()
@@ -8700,15 +8768,28 @@ function UI.ShowDropWatch()
     f.nextBtn = Button(f, "下一页", 70, 24, function() dwState.page = dwState.page + 1; UI.RefreshDropWatch() end)
     f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 154, 14)
 
-    -- 挂钩 Shift+点击物品链接，方便玩家把任何物品一键填入输入框
-    if type(hooksecurefunc) == "function" and type(ChatEdit_InsertLink) == "function" then
-      pcall(hooksecurefunc, "ChatEdit_InsertLink", function(link)
-        if type(link) == "string" and UI.dropWatchFrame and UI.dropWatchFrame:IsShown() and UI.dropWatchFrame.itemBox then
-          if link:find("|Hitem:", 1, true) then
-            UI.dropWatchFrame.itemBox:SetText(link)
+    -- 双保险拦截 Shift+左键点击物品链接（无需先点输入框，直接秒加！）
+    local function handleShiftLink(link)
+      if type(link) == "string" and UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then
+        if link:find("|Hitem:", 1, true) then
+          local e = DS.AddDropWatch(link)
+          if e then
+            DS.Print("|cff34d399已加入掉落监控：|r" .. (e.name or "?"))
+            UI.RefreshDropWatchHUD()
+            UI.RefreshDropWatch()
           end
         end
-      end)
+      end
+    end
+    if type(hooksecurefunc) == "function" then
+      if type(ChatEdit_InsertLink) == "function" then
+        pcall(hooksecurefunc, "ChatEdit_InsertLink", handleShiftLink)
+      end
+      if type(HandleModifiedItemClick) == "function" then
+        pcall(hooksecurefunc, "HandleModifiedItemClick", function(link)
+          if IsShiftKeyDown and IsShiftKeyDown() then handleShiftLink(link) end
+        end)
+      end
     end
 
     UI.dropWatchFrame = f
@@ -8727,6 +8808,7 @@ function UI.ToggleDropWatch()
     UI.ShowDropWatch()
   end
 end
+end)() -- end Drop Watch closure
 
 UI.Rows = rows
 UI.COLS = COLS
