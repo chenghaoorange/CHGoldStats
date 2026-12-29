@@ -8184,7 +8184,7 @@ end
 -- 使用 do...end 作用域包裹，严控顶层 local 数量不超过 Lua 5.1 上限 200
 -- ---------------------------------------------------------------------------
 (function()
-local DW_CARD_W, DW_CARD_H, DW_CARD_GAP, DW_ROWS = 308, 46, 4, 8
+local DW_CARD_W, DW_CARD_H, DW_CARD_GAP, DW_ROWS = 342, 46, 4, 8
 local dwHudRoot, dwBagMenuFrame
 local dwHudCards, dwState = {}, { page = 1 }
 
@@ -8283,7 +8283,7 @@ local function EnsureDWCard(idx)
   card.iconBtn = iconBtn
 
   -- 第 1 行：物品名 + 耗时（超精简不重复）
-  card.titleLine = AddText(card, "", 44, 6, 182, 17, FS_SMALL)
+  card.titleLine = AddText(card, "", 44, 6, 214, 17, FS_SMALL)
 
   -- 右侧 3 颗迷你质感按钮：停/续、重、删
   card.btnPause = DWRedBtn(card, "停", 22, 17, function()
@@ -8322,9 +8322,11 @@ local function EnsureDWCard(idx)
     local e = DS.FindDropWatch and DS.FindDropWatch(self.entryID)
     if not e then return end
     local kills, drops, elapsed, rate, perHour = DS.DropWatchStats(e)
+    local bagCnt, bankCnt, totCnt = DS.DropWatchStock and DS.DropWatchStock(e.itemID) or 0, 0, 0
     local lines = {
       C.gold .. tostring(e.name or "物品") .. "|r" .. (e.paused and (C.grey .. " [已暂停]|r") or (C.green .. " [监控中]|r")),
       string.format("击杀：%d   掉落：%d   掉率：%.1f%%   效率：%.1f/小时", kills, drops, rate, perHour),
+      string.format("当前库存：背包 %d  ·  银行 %d（共 %d）", bagCnt, bankCnt, totCnt),
       "耗时：" .. DWFormatClock(elapsed),
     }
     if type(e.mobs) == "table" and #e.mobs > 0 then
@@ -8394,7 +8396,16 @@ function UI.RefreshDropWatchHUD()
     end
     pcall(card.iconTex.SetTexture, card.iconTex, tex or "Interface\\Icons\\INV_Misc_QuestionMark")
 
-    card.statLine:SetText(string.format("杀 %d  掉 %d  %s%.1f%%|r  |cff60c5ff%.1f/时|r", kills, drops, C.gold, rate, perHour))
+    local bagCnt, bankCnt = DS.DropWatchStock and DS.DropWatchStock(e.itemID) or 0, 0
+    local stockTxt
+    if bankCnt > 0 then
+      stockTxt = string.format("|cff6ee7b7包%d/银%d|r", bagCnt, bankCnt)
+    elseif bagCnt > 0 then
+      stockTxt = string.format("|cff6ee7b7包%d|r", bagCnt)
+    else
+      stockTxt = C.dim .. "包0|r"
+    end
+    card.statLine:SetText(string.format("杀%d 掉%d %s%.1f%%|r |cff60c5ff%.1f/时|r %s", kills, drops, C.gold, rate, perHour, stockTxt))
     card:Show()
   end
   for i = #list + 1, #dwHudCards do
@@ -8537,11 +8548,12 @@ function UI.RefreshDropWatch()
     local e = list[startIdx + i]
     if e then
       local kills, drops, elapsed, rate, perHour = DS.DropWatchStats(e)
+      local bagCnt, bankCnt, totCnt = DS.DropWatchStock and DS.DropWatchStock(e.itemID) or 0, 0, 0
       row.entryID = e.id
       row.itemID = e.itemID
       local iconTag = e.itemID and DS.ItemIconTag(e.itemID, 15) or ""
       local stTag = e.paused and (C.grey .. "[暂停]|r ") or (C.green .. "[运行]|r ")
-      row.name:SetText(stTag .. iconTag .. C.gold .. tostring(e.name or "物品") .. "|r")
+      row.name:SetText(stTag .. iconTag .. C.gold .. tostring(e.name or "物品") .. "|r" .. string.format(" %s(包%d/银%d)|r", C.dim, bagCnt, bankCnt))
       row.kills:SetText(string.format("%d", kills))
       row.drops:SetText(string.format("%d", drops))
       row.rate:SetText(string.format("%s%.1f%%|r", C.gold, rate))
@@ -8552,6 +8564,7 @@ function UI.RefreshDropWatch()
       row.tip = {
         C.gold .. tostring(e.name or "物品") .. "|r",
         string.format("击杀 %d  ·  掉落 %d  ·  掉率 %.1f%%  ·  效率 %.1f/小时", kills, drops, rate, perHour),
+        string.format("当前库存：背包 %d  ·  银行 %d（共 %d）", bagCnt, bankCnt, totCnt),
         "耗时：" .. DWFormatClock(elapsed),
         (type(e.mobs) == "table" and #e.mobs > 0) and ("目标怪物：" .. table.concat(e.mobs, "、")) or "目标怪物：自动记录中",
         (e.mobFilter and e.mobFilter ~= "") and ("怪物过滤：" .. e.mobFilter) or "怪物过滤：不限（统计全部击杀与掉落）",

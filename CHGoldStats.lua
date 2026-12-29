@@ -12795,6 +12795,29 @@ function DS.DropWatchStats(e)
   return kills, drops, elapsed, rate, perHour
 end
 
+-- 查询某监控物品当前的背包与银行库存数量（实时读背包 API + 银行缓存兜底）
+function DS.DropWatchStock(itemID)
+  local id = tonumber(itemID)
+  if not id then return 0, 0, 0 end
+  local bagCnt, bankCnt = 0, 0
+  local fn = (type(C_Item) == "table" and type(C_Item.GetItemCount) == "function" and C_Item.GetItemCount)
+    or (type(GetItemCount) == "function" and GetItemCount)
+  if fn then
+    local ok1, b = pcall(fn, id, false)
+    if ok1 and tonumber(b) then bagCnt = math.max(0, math.floor(tonumber(b))) end
+    local ok2, t = pcall(fn, id, true)
+    if ok2 and tonumber(t) then
+      local diff = math.floor(tonumber(t)) - bagCnt
+      if diff > 0 then bankCnt = diff end
+    end
+  end
+  if bankCnt == 0 and DS.data and type(DS.data.bank) == "table" and type(DS.data.bank.items) == "table" then
+    local cached = tonumber(DS.data.bank.items[tostring(id)] or DS.data.bank.items[id]) or 0
+    if cached > 0 then bankCnt = math.floor(cached) end
+  end
+  return bagCnt, bankCnt, bagCnt + bankCnt
+end
+
 local function DWCountKill(guid, mobName, now)
   if not DS.HasActiveDropWatch() then return end
   now = now or time()
