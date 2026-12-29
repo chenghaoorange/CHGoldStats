@@ -810,6 +810,8 @@ end
 function DS.ClearServerBlock()
   if DS.db then
     DS.db.lockBlockedUntil = nil
+    DS.db.lockBlockedAt = nil
+    DS.db.lockBlockedUsed = nil
     DS.db.lockBlockedReason = nil
   end
 end
@@ -1038,11 +1040,22 @@ function DS.GlobalLockStatus(now)
   local srvUntil = DS.GetServerBlockUntil(now)
   local serverBlocked = false
   if srvUntil then
-    serverBlocked = true
-    blocked = true
-    if not nextAt or srvUntil > nextAt then
-      nextAt = srvUntil
-      nextLeft = math.max(0, srvUntil - now)
+    -- 若触发受限时的本地占用数已满额(>= limit)，而现在已有老记录过期释放(used < limit)，自动解除陈旧的受限标记
+    local prevUsed = DS.db and tonumber(DS.db.lockBlockedUsed) or nil
+    if prevUsed and prevUsed >= limit and used < limit then
+      DS.ClearServerBlock()
+      srvUntil = nil
+    -- 兜底：若当前窗口内只剩 0~1 条记录且受限发生时间距离最早那条的 expiresAt 明显不符（如错锁到最新一条 +60 分钟）
+    elseif used < limit and #activeSlots > 0 and activeSlots[1].expiresAt and srvUntil >= activeSlots[1].expiresAt - 5 and not (DS.db and DS.db.lockBlockedUsed) then
+      DS.ClearServerBlock()
+      srvUntil = nil
+    else
+      serverBlocked = true
+      blocked = true
+      if not nextAt or srvUntil > nextAt then
+        nextAt = srvUntil
+        nextLeft = math.max(0, srvUntil - now)
+      end
     end
   end
   return {
@@ -1125,11 +1138,22 @@ function DS.LockStatus(group, now)
   local srvUntil = DS.GetServerBlockUntil(now)
   local serverBlocked = false
   if srvUntil then
-    serverBlocked = true
-    blocked = true
-    if not nextAt or srvUntil > nextAt then
-      nextAt = srvUntil
-      nextLeft = math.max(0, srvUntil - now)
+    -- 若触发受限时的本地占用数已满额(>= limit)，而现在已有老记录过期释放(used < limit)，自动解除陈旧的受限标记
+    local prevUsed = DS.db and tonumber(DS.db.lockBlockedUsed) or nil
+    if prevUsed and prevUsed >= limit and used < limit then
+      DS.ClearServerBlock()
+      srvUntil = nil
+    -- 兜底：若当前窗口内只剩 0~1 条记录且受限发生时间距离最早那条的 expiresAt 明显不符（如错锁到最新一条 +60 分钟）
+    elseif used < limit and #activeSlots > 0 and activeSlots[1].expiresAt and srvUntil >= activeSlots[1].expiresAt - 5 and not (DS.db and DS.db.lockBlockedUsed) then
+      DS.ClearServerBlock()
+      srvUntil = nil
+    else
+      serverBlocked = true
+      blocked = true
+      if not nextAt or srvUntil > nextAt then
+        nextAt = srvUntil
+        nextLeft = math.max(0, srvUntil - now)
+      end
     end
   end
   -- 自动重置：副本在“这一轮”第一次进本的 resetMinutes 分钟后重置，之后再进去就是新的一轮。
@@ -10931,6 +10955,8 @@ function DS.OnBlocked()
     local untilT = (gSt.nextAt and gSt.nextAt > now) and gSt.nextAt or fallbackUntil
     if DS.db then
       DS.db.lockBlockedUntil = untilT
+      DS.db.lockBlockedAt = now
+      DS.db.lockBlockedUsed = gSt.used or 0
       DS.db.lockBlockedReason = group or where
     end
     text = text .. string.format("按现在的规则（全本共享 %d 分钟 %d 次）已记 %d 次，", s.window, gSt.limit, gSt.used)
