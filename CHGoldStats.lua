@@ -12539,6 +12539,7 @@ local dwLastHostileName     -- 最近交战或选中的敌对怪物名称
 local dwLastHostileAt = 0   -- 最近记录敌对怪物名的时间戳
 local dwLastLootMobName     -- 最近拾取的尸体怪物名称
 local dwLastLootMobAt = 0
+local dwLootItemMob = {}    -- [itemID] = { name = 怪物名, at = 时间戳 }（LOOT_OPENED 精确绑定掉落怪）
 
 local function DWPruneSeen(now)
   for k, t in pairs(dwSeenKills) do
@@ -12600,6 +12601,52 @@ local function DWRecordMob(entry, mobName)
   if #entry.mobs < 8 then
     entry.mobs[#entry.mobs + 1] = m
   end
+end
+
+local function DWRecordMobDrop(entry, mobName, qty)
+  local m = DWCleanMobName(mobName)
+  if not m then return end
+  DWRecordMob(entry, m)
+  entry.mobDrops = type(entry.mobDrops) == "table" and entry.mobDrops or {}
+  entry.mobDrops[m] = (tonumber(entry.mobDrops[m]) or 0) + (tonumber(qty) or 1)
+end
+
+-- 输出按掉落数降序排列的怪物来源摘要（如：裂盾刺客×3、黑石斥候×2）
+function DS.FormatDropWatchMobs(entry, maxCount)
+  if not entry then return "" end
+  local md = type(entry.mobDrops) == "table" and entry.mobDrops or nil
+  local arr = {}
+  if md then
+    for nm, cnt in pairs(md) do
+      if type(nm) == "string" and nm ~= "" and (tonumber(cnt) or 0) > 0 then
+        arr[#arr + 1] = { name = nm, cnt = tonumber(cnt) or 0 }
+      end
+    end
+  end
+  if #arr > 0 then
+    table.sort(arr, function(a, b)
+      if a.cnt ~= b.cnt then return a.cnt > b.cnt end
+      return a.name < b.name
+    end)
+    local out = {}
+    local lim = maxCount and math.min(maxCount, #arr) or #arr
+    for i = 1, lim do
+      out[#out + 1] = string.format("%s×%d", arr[i].name, arr[i].cnt)
+    end
+    if maxCount and #arr > maxCount then
+      out[#out + 1] = "…"
+    end
+    return table.concat(out, "、")
+  end
+  if type(entry.mobs) == "table" and #entry.mobs > 0 then
+    local out = {}
+    local lim = maxCount and math.min(maxCount, #entry.mobs) or #entry.mobs
+    for i = 1, lim do
+      out[#out + 1] = entry.mobs[i]
+    end
+    return table.concat(out, "、")
+  end
+  return ""
 end
 
 function DS.DropWatchList()
@@ -12735,6 +12782,7 @@ function DS.ResetDropWatch(id)
   e.startedAt = now
   e.lastActiveAt = now
   e.mobs = {}
+  e.mobDrops = {}
   return true
 end
 
@@ -12928,30 +12976,43 @@ function DS.OnDropWatchLootOpened()
   DWPruneSeen(now)
   local okN, numSlots = pcall(GetNumLootItems)
   if not okN or not tonumber(numSlots) or numSlots <= 0 then return end
-  local mobName = nil
-  local targetGuid = nil
-  local okE, exists = pcall(UnitExists, "target")
-  if okE and DS.Usable(exists) and exists then
-    local okP, isPlayer = pcall(UnitIsPlayer, "target")
-    local okA, canAtk = pcall(UnitCanAttack, "player", "target")
-    local okD, isDead = pcall(UnitIsDead, "target")
-    if (not (okP and DS.Usable(isPlayer) and isPlayer))
-      and (okA and DS.Usable(canAtk) and canAtk)
-      and (okD and DS.Usable(isDead) and isDead)
-      and (not DWIsCritter("target")) then
-      local okNm, nm = pcall(UnitName, "target")
-      if okNm then mobName = DWCleanMobName(nm) end
-      if type(UnitGUID) == "function" then
-        local okG, g = pcall(UnitGUID, "target")
-        if okG and DS.Usable(g) and type(g) == "string" and g ~= "" then
-          targetGuid = g
-        end
-      end
+  -- 优先从 target 提取尸体怪物名（右键摸尸体时游戏自动选中）；次选 mouseover（自动拾取瞬间鼠标正指着尸体）
+  local function readDeadUnitName(u)
+    local okE, ex = pcall(UnitExists, u)
+    if not okE or not DS.Usable(ex) or not ex then return nil, nil end
+    local okP, isP = pcall(UnitIsPlayer, u)
+    if okP and DS.Usable(isP) and isP then return nil, nil end
+    if DWIsCritter(u) then return nil, nil end
+    local okD, isD = pcall(UnitIsDead, u)
+    if not (okD and DS.Usable(isD) and isD) then return nil, nil end
+    local nm, g = nil, nil
+    local okNm, rawNm = pcall(UnitName, u)
+    if okNm then nm = DWCleanMobName(rawNm) end
+    if type(UnitGUID) == "function" then
+      local okG, rawG = pcall(UnitGUID, u)
+      if okG and DS.Usable(rawG) and type(rawG) == "string" and rawG ~= "" then g = rawG end
     end
+    return nm, g
+  end
+  local mobName, targetGuid = readDeadUnitName("target")
+  if not mobName then
+    local mNm, mGuid = readDeadUnitName("mouseover")
+    if mNm then mobName = mNm end
+    if not targetGuid and mGuid then targetGuid = mGuid end
   end
   if mobName then
     dwLastLootMobName = mobName
     dwLastLootMobAt = now
+    -- 为拾取框里的每一件物品精确绑定掉落怪物名（支持 8 秒内 CHAT_MSG_LOOT 回调精确归属）
+    for slot = 1, numSlots do
+      local okL, lnk = pcall(GetLootSlotLink, slot)
+      if okL and Text(lnk) then
+        local lid = tonumber(lnk:match("|Hitem:(%-?%d+)"))
+        if lid then
+          dwLootItemMob[lid] = { name = mobName, at = now }
+        end
+      end
+    end
   end
   -- 若客户端已启用权威 PARTY_KILL 事件，拾取窗不再重复累加击杀（只更新最近拾取怪物名供掉落归属）
   if dwPartyKillActive then return end
@@ -12986,7 +13047,9 @@ function DS.OnDropWatchLoot(itemID, qty, itemLink, nowTime)
   local linkName = Text(itemLink) and itemLink:match("|h%[(.-)%]|h") or nil
   local info = id and DS.GetItemInfo and DS.GetItemInfo(id) or nil
   local itemName = linkName or (info and Text(info.name) and info.name) or nil
-  local mobName = ((now - (dwLastLootMobAt or 0) <= 8) and dwLastLootMobName)
+  local boundMob = id and dwLootItemMob[id] or nil
+  local mobName = (boundMob and (now - (boundMob.at or 0) <= 10) and boundMob.name)
+    or ((now - (dwLastLootMobAt or 0) <= 8) and dwLastLootMobName)
     or ((now - (dwLastHostileAt or 0) <= 8) and dwLastHostileName)
     or nil
   local changed = false
@@ -13006,7 +13069,7 @@ function DS.OnDropWatchLoot(itemID, qty, itemLink, nowTime)
         local filters = DWSplitFilter(e.mobFilter)
         if #filters == 0 or (not mobName) or DWMobMatches(e, mobName) then
           e.drops = (tonumber(e.drops) or 0) + n
-          if mobName then DWRecordMob(e, mobName) end
+          if mobName then DWRecordMobDrop(e, mobName, n) end
           changed = true
         end
       end

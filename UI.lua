@@ -8313,8 +8313,11 @@ local function EnsureDWCard(idx)
   end)
   card.btnDel:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
 
-  -- 第 2 行：紧凑数据条（杀 / 掉 / 掉率 / 效率）
+  -- 第 2 行：紧凑数据条（杀 / 掉 / 掉率 / 效率 / 库存）
   card.statLine = AddText(card, "", 44, 25, DW_CARD_W - 50, 16, FS_SMALL)
+  -- 第 3 行（仅当捕获到掉落怪时动态展开显示）：掉自: 怪A×3、怪B×2
+  card.mobLine = AddText(card, "", 10, 44, DW_CARD_W - 18, 16, FS_SMALL)
+  card.mobLine:Hide()
 
   -- 悬停查看完整怪物列表与快捷提示
   card:SetScript("OnEnter", function(self)
@@ -8329,7 +8332,10 @@ local function EnsureDWCard(idx)
       string.format("当前库存：背包 %d  ·  银行 %d（共 %d）", bagCnt, bankCnt, totCnt),
       "耗时：" .. DWFormatClock(elapsed),
     }
-    if type(e.mobs) == "table" and #e.mobs > 0 then
+    local mobFull = DS.FormatDropWatchMobs and DS.FormatDropWatchMobs(e) or ""
+    if mobFull ~= "" then
+      lines[#lines + 1] = "掉落来源：" .. C.gold .. mobFull .. "|r"
+    elseif type(e.mobs) == "table" and #e.mobs > 0 then
       lines[#lines + 1] = "目标怪物：" .. table.concat(e.mobs, "、")
     end
     if e.mobFilter and e.mobFilter ~= "" then
@@ -8364,8 +8370,7 @@ function UI.RefreshDropWatchHUD()
     return
   end
   local root = EnsureDropWatchHUD()
-  local totalH = #list * DW_CARD_H + (#list - 1) * DW_CARD_GAP
-  root:SetSize(DW_CARD_W, totalH)
+  local curY = 0
   for i, e in ipairs(list) do
     local card = EnsureDWCard(i)
     local kills, drops, elapsed, rate, perHour = DS.DropWatchStats(e)
@@ -8406,8 +8411,23 @@ function UI.RefreshDropWatchHUD()
       stockTxt = C.dim .. "包0|r"
     end
     card.statLine:SetText(string.format("杀%d 掉%d %s%.1f%%|r |cff60c5ff%.1f/时|r %s", kills, drops, C.gold, rate, perHour, stockTxt))
+
+    local mobSummary = DS.FormatDropWatchMobs and DS.FormatDropWatchMobs(e, 3) or ""
+    local cardH = DW_CARD_H
+    if mobSummary ~= "" then
+      card.mobLine:SetText(C.dim .. "掉自: |r" .. C.white .. mobSummary .. "|r")
+      card.mobLine:Show()
+      cardH = DW_CARD_H + 17
+    else
+      card.mobLine:Hide()
+    end
+    card:SetHeight(cardH)
+    card:ClearAllPoints()
+    card:SetPoint("TOPLEFT", root, "TOPLEFT", 0, -curY)
+    curY = curY + cardH + DW_CARD_GAP
     card:Show()
   end
+  root:SetSize(DW_CARD_W, math.max(DW_CARD_H, curY - DW_CARD_GAP))
   for i = #list + 1, #dwHudCards do
     dwHudCards[i]:Hide()
   end
