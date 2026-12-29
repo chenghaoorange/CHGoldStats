@@ -8672,7 +8672,7 @@ function UI.ShowDropWatch()
     local btnAdd = Button(f, C.gold .. "+ 添加监控|r", 92, 26, doAdd)
     btnAdd:SetPoint("TOPLEFT", f, "TOPLEFT", 522, -69)
 
-    local btnBag = Button(f, "从背包选 ▾", 92, 26, function(self) OpenBagPicker(self) end)
+    local btnBag = Button(f, "从背包选", 86, 26, function(self) OpenBagPicker(self) end)
     btnBag:SetPoint("TOPLEFT", f, "TOPLEFT", 622, -69)
 
     -- 快捷控制行
@@ -8760,7 +8760,34 @@ function UI.ShowDropWatch()
       f.rows[i] = row
     end
 
-    f.empty = AddText(f, C.dim .. "尚未添加任何物品监控 · 在上方输入物品名/ID、Shift+点物品链接或点「从背包选」即可开始|r", 20, 270, 740, 24, FS_BODY, "CENTER")
+    -- 空列表时的显眼大字拖放引导热区（本身也可直接拖入物品！）
+    local emptyBox = CreateFrame("Button", nil, f)
+    emptyBox:SetPoint("TOPLEFT", f, "TOPLEFT", 60, -210)
+    emptyBox:SetSize(660, 148)
+    ShadeInset(emptyBox, 1, 0.10, 0.08, 0.03, 0.86)
+    ThinBorder(emptyBox, 0.96, 0.77, 0.26, 0.75)
+    local ebTitle = emptyBox:CreateFontString(nil, "OVERLAY")
+    ebTitle:SetPoint("TOP", emptyBox, "TOP", 0, -34)
+    ebTitle:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", 22, "OUTLINE")
+    ebTitle:SetTextColor(1, 0.84, 0.24, 1)
+    ebTitle:SetText("把背包里的物品直接拖到这里")
+    local ebSub = emptyBox:CreateFontString(nil, "OVERLAY")
+    ebSub:SetPoint("TOP", emptyBox, "TOP", 0, -76)
+    ebSub:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", 14, "")
+    ebSub:SetTextColor(0.92, 0.94, 0.98, 1)
+    ebSub:SetText("松手即自动开启掉落率监控  ·  物品不会被消耗或移动")
+    local ebTip = emptyBox:CreateFontString(nil, "OVERLAY")
+    ebTip:SetPoint("TOP", emptyBox, "TOP", 0, -106)
+    ebTip:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", 12, "")
+    ebTip:SetTextColor(0.62, 0.68, 0.78, 1)
+    ebTip:SetText("也可以：Shift + 左键点击任意物品  /  点击上方「从背包选」  /  输入物品名或 ID")
+    emptyBox:SetScript("OnReceiveDrag", function() AcceptCursorDropItem() end)
+    emptyBox:SetScript("OnClick", function()
+      if not AcceptCursorDropItem() then
+        DS.Print("直接把背包/银行里的任意物品拖到中间金色大框里松手即可！")
+      end
+    end)
+    f.empty = emptyBox
 
     f.prevBtn = Button(f, "上一页", 70, 24, function() dwState.page = dwState.page - 1; UI.RefreshDropWatch() end)
     f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 20, 14)
