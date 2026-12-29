@@ -12532,7 +12532,9 @@ end
 -- 物品掉落率统计（Drop Watch）：支持任意物品自由添加监控、多源击杀去重、掉率与每小时效率
 -- ---------------------------------------------------------------------------
 
-local dwSeenKills = {}      -- [去重键] = 记录时间戳（滑动窗口防重复计数）
+local dwSeenKills = {}      -- [去重键] = 记录时间戳（10 分钟窗口防重复计数）
+local dwAliveHostile = {}   -- [guid或名字] = 最近看到活着的敌对单位时间（防止选中/鼠标滑过旧尸体误计）
+local dwPartyKillActive = false -- 若客户端触发过 PARTY_KILL，则作为权威主计数源
 local dwLastHostileName     -- 最近交战或选中的敌对怪物名称
 local dwLastHostileAt = 0   -- 最近记录敌对怪物名的时间戳
 local dwLastLootMobName     -- 最近拾取的尸体怪物名称
@@ -12540,8 +12542,13 @@ local dwLastLootMobAt = 0
 
 local function DWPruneSeen(now)
   for k, t in pairs(dwSeenKills) do
-    if (now - (t or 0)) > 120 then
+    if (now - (t or 0)) > 600 then
       dwSeenKills[k] = nil
+    end
+  end
+  for k, t in pairs(dwAliveHostile) do
+    if (now - (t or 0)) > 180 then
+      dwAliveHostile[k] = nil
     end
   end
 end
@@ -12825,32 +12832,55 @@ local function DWCountKill(guid, mobName, now)
   end
 end
 
+local function DWIsCritter(unit)
+  if type(UnitCreatureType) ~= "function" then return false end
+  local ok, ct = pcall(UnitCreatureType, unit)
+  if ok and Text(ct) then
+    return ct == "Critter" or ct == "小动物" or ct == "非战斗宠物" or ct == "Non-combat Pet"
+  end
+  return false
+end
+
 local function DWCheckUnitKill(unit)
-  if not DS.HasActiveDropWatch() then return end
+  if not DS.HasActiveDropWatch() or unit ~= "target" then return end
+  local now = time()
+  DWPruneSeen(now)
   local okE, exists = pcall(UnitExists, unit)
   if not okE or not DS.Usable(exists) or not exists then return end
   local okP, isPlayer = pcall(UnitIsPlayer, unit)
   if okP and DS.Usable(isPlayer) and isPlayer then return end
+  if DWIsCritter(unit) then return end
+  local okA, canAtk = pcall(UnitCanAttack, "player", unit)
+  if not (okA and DS.Usable(canAtk) and canAtk) then return end
   local okN, rawName = pcall(UnitName, unit)
   local mobName = (okN and DWCleanMobName(rawName)) or nil
-  local okA, canAtk = pcall(UnitCanAttack, "player", unit)
+  local guid = nil
+  if type(UnitGUID) == "function" then
+    local okG, g = pcall(UnitGUID, unit)
+    if okG and DS.Usable(g) and type(g) == "string" and g ~= "" then
+      guid = g
+    end
+  end
+  local aliveKey = guid or mobName
   local okD, isDead = pcall(UnitIsDead, unit)
-  if (okA and DS.Usable(canAtk) and canAtk) then
+  local dead = okD and DS.Usable(isDead) and isDead
+  if not dead then
+    -- 仅记录“亲眼见过它是活着的敌对怪”
+    if aliveKey then dwAliveHostile[aliveKey] = now end
     if mobName then
       dwLastHostileName = mobName
-      dwLastHostileAt = time()
+      dwLastHostileAt = now
     end
+    return
   end
-  if okD and DS.Usable(isDead) and isDead and (okA and DS.Usable(canAtk) and canAtk or mobName) then
-    local guid = nil
-    if type(UnitGUID) == "function" then
-      local okG, g = pcall(UnitGUID, unit)
-      if okG and DS.Usable(g) and type(g) == "string" and g ~= "" then
-        guid = g
-      end
-    end
-    DWCountKill(guid, mobName, time())
+  -- 已死亡：若客户端支持 PARTY_KILL 且已触发过，交由 PARTY_KILL 统一计数防重
+  if dwPartyKillActive then return end
+  -- 必须确认此前亲眼见过它是活着的敌对怪，严禁把地上早已躺着的旧尸体算成击杀！
+  if not aliveKey or not dwAliveHostile[aliveKey] then
+    return
   end
+  dwAliveHostile[aliveKey] = nil
+  DWCountKill(guid, mobName, now)
 end
 
 function DS.OnDropWatchTarget()
@@ -12858,19 +12888,21 @@ function DS.OnDropWatchTarget()
 end
 
 function DS.OnDropWatchMouseover()
-  DWCheckUnitKill("mouseover")
+  -- 故意留空：鼠标滑过地上旧尸体绝不应计为击杀
 end
 
 function DS.OnDropWatchPartyKill(_, targetGUID)
   if not DS.HasActiveDropWatch() then return end
+  dwPartyKillActive = true
   local g = (DS.Usable(targetGUID) and type(targetGUID) == "string" and targetGUID ~= "") and targetGUID or nil
-  local mobName = (time() - (dwLastHostileAt or 0) <= 5) and dwLastHostileName or nil
+  local mobName = (time() - (dwLastHostileAt or 0) <= 6) and dwLastHostileName or nil
   DWCountKill(g, mobName, time())
 end
 
 function DS.OnDropWatchLootOpened()
   if not DS.HasActiveDropWatch() then return end
   local now = time()
+  DWPruneSeen(now)
   local okN, numSlots = pcall(GetNumLootItems)
   if not okN or not tonumber(numSlots) or numSlots <= 0 then return end
   local mobName = nil
@@ -12878,8 +12910,12 @@ function DS.OnDropWatchLootOpened()
   local okE, exists = pcall(UnitExists, "target")
   if okE and DS.Usable(exists) and exists then
     local okP, isPlayer = pcall(UnitIsPlayer, "target")
+    local okA, canAtk = pcall(UnitCanAttack, "player", "target")
     local okD, isDead = pcall(UnitIsDead, "target")
-    if (not (okP and DS.Usable(isPlayer) and isPlayer)) and (okD and DS.Usable(isDead) and isDead) then
+    if (not (okP and DS.Usable(isPlayer) and isPlayer))
+      and (okA and DS.Usable(canAtk) and canAtk)
+      and (okD and DS.Usable(isDead) and isDead)
+      and (not DWIsCritter("target")) then
       local okNm, nm = pcall(UnitName, "target")
       if okNm then mobName = DWCleanMobName(nm) end
       if type(UnitGUID) == "function" then
@@ -12894,14 +12930,15 @@ function DS.OnDropWatchLootOpened()
     dwLastLootMobName = mobName
     dwLastLootMobAt = now
   end
+  -- 若客户端已启用权威 PARTY_KILL 事件，拾取窗不再重复累加击杀（只更新最近拾取怪物名供掉落归属）
+  if dwPartyKillActive then return end
   local seenInLoot = {}
   local foundSource = false
   if type(GetLootSourceInfo) == "function" then
     for slot = 1, numSlots do
       local okS, srcGuid = pcall(GetLootSourceInfo, slot)
       if okS and DS.Usable(srcGuid) and type(srcGuid) == "string" and srcGuid ~= "" then
-        -- 仅统计单位尸体（Creature/Vehicle），过滤宝箱/矿脉(GameObject)
-        if srcGuid:match("^Creature%-") or srcGuid:match("^Vehicle%-") or (not srcGuid:match("^GameObject%-")) then
+        if srcGuid:match("^Creature%-") or srcGuid:match("^Vehicle%-") then
           foundSource = true
           if not seenInLoot[srcGuid] then
             seenInLoot[srcGuid] = true
@@ -12913,8 +12950,6 @@ function DS.OnDropWatchLootOpened()
   end
   if not foundSource and targetGuid then
     DWCountKill(targetGuid, mobName, now)
-  elseif not foundSource and mobName then
-    DWCountKill(nil, mobName, now)
   end
 end
 
