@@ -8184,7 +8184,7 @@ end
 -- 使用 do...end 作用域包裹，严控顶层 local 数量不超过 Lua 5.1 上限 200
 -- ---------------------------------------------------------------------------
 (function()
-local DW_CARD_W, DW_CARD_H, DW_CARD_GAP, DW_ROWS = 528, 74, 6, 8
+local DW_CARD_W, DW_CARD_H, DW_CARD_GAP, DW_ROWS = 308, 46, 4, 8
 local dwHudRoot, dwBagMenuFrame
 local dwHudCards, dwState = {}, { page = 1 }
 
@@ -8270,43 +8270,10 @@ local function EnsureDWCard(idx)
   ShadeInset(card, 0, 0.055, 0.065, 0.095, 0.90)
   ThinBorder(card, 0.48, 0.50, 0.56, 0.72)
 
-  -- 顶行：物品名 + 状态 + 击杀 + 耗时
-  card.titleLine = AddText(card, "", 12, 9, 344, 19, FS_CELL)
-  -- 右侧 3 颗经典红底金字操作按钮：暂停/继续、重置、删除
-  card.btnPause = DWRedBtn(card, "暂停", 44, 19, function()
-    if card.entryID then
-      DS.ToggleDropWatchPause(card.entryID)
-      UI.RefreshDropWatchHUD()
-      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
-    end
-  end)
-  card.btnPause:SetPoint("TOPRIGHT", card, "TOPRIGHT", -108, -9)
-
-  card.btnReset = DWRedBtn(card, "重置", 44, 19, function()
-    if card.entryID then
-      DS.ResetDropWatch(card.entryID)
-      UI.RefreshDropWatchHUD()
-      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
-    end
-  end)
-  card.btnReset:SetPoint("TOPRIGHT", card, "TOPRIGHT", -58, -9)
-
-  card.btnDel = DWRedBtn(card, "删除", 44, 19, function()
-    if card.entryID then
-      DS.RemoveDropWatch(card.entryID)
-      UI.RefreshDropWatchHUD()
-      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
-    end
-  end)
-  card.btnDel:SetPoint("TOPRIGHT", card, "TOPRIGHT", -8, -9)
-
-  -- 第 2 行：目标怪物
-  card.mobLine = AddText(card, "", 12, 30, DW_CARD_W - 24, 17, FS_SMALL)
-
-  -- 第 3 行：物品图标 + 物品名 + 掉落 + 掉率 + 效率
+  -- 左侧紧凑大图标（左键点击查看装备属性）
   local iconBtn = CreateFrame("Button", nil, card)
-  iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 12, -50)
-  iconBtn:SetSize(18, 18)
+  iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -8)
+  iconBtn:SetSize(30, 30)
   local iconTex = iconBtn:CreateTexture(nil, "ARTWORK")
   iconTex:SetAllPoints()
   card.iconTex = iconTex
@@ -8315,7 +8282,39 @@ local function EnsureDWCard(idx)
   end)
   card.iconBtn = iconBtn
 
-  card.statLine = AddText(card, "", 36, 49, DW_CARD_W - 48, 20, FS_CELL)
+  -- 第 1 行：物品名 + 耗时（超精简不重复）
+  card.titleLine = AddText(card, "", 44, 6, 182, 17, FS_SMALL)
+
+  -- 右侧 3 颗迷你质感按钮：停/续、重、删
+  card.btnPause = DWRedBtn(card, "停", 22, 17, function()
+    if card.entryID then
+      DS.ToggleDropWatchPause(card.entryID)
+      UI.RefreshDropWatchHUD()
+      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+    end
+  end)
+  card.btnPause:SetPoint("TOPRIGHT", card, "TOPRIGHT", -56, -6)
+
+  card.btnReset = DWRedBtn(card, "重", 22, 17, function()
+    if card.entryID then
+      DS.ResetDropWatch(card.entryID)
+      UI.RefreshDropWatchHUD()
+      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+    end
+  end)
+  card.btnReset:SetPoint("TOPRIGHT", card, "TOPRIGHT", -31, -6)
+
+  card.btnDel = DWRedBtn(card, "删", 22, 17, function()
+    if card.entryID then
+      DS.RemoveDropWatch(card.entryID)
+      UI.RefreshDropWatchHUD()
+      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+    end
+  end)
+  card.btnDel:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
+
+  -- 第 2 行：紧凑数据条（杀 / 掉 / 掉率 / 效率）
+  card.statLine = AddText(card, "", 44, 25, DW_CARD_W - 50, 16, FS_SMALL)
 
   -- 悬停查看完整怪物列表与快捷提示
   card:SetScript("OnEnter", function(self)
@@ -8376,22 +8375,11 @@ function UI.RefreshDropWatchHUD()
         e.name = nm
       end
     end
-    local statusTxt = e.paused and (C.grey .. " [已暂停]|r") or (C.green .. " [监控中]|r")
+    local stMark = e.paused and (C.grey .. "[停]|r ") or ""
     card.entryID = e.id
     card.itemID = e.itemID
-    card.titleLine:SetText(string.format("%s%s|r%s  %s击杀:|r %d  %s耗时:|r %s",
-      C.gold, nm, statusTxt, C.gold, kills, C.gold, DWFormatClock(elapsed)))
-    card.btnPause.label:SetText(e.paused and "继续" or "暂停")
-
-    local mobTxt
-    if type(e.mobs) == "table" and #e.mobs > 0 then
-      mobTxt = table.concat(e.mobs, "、")
-    elseif e.mobFilter and e.mobFilter ~= "" then
-      mobTxt = e.mobFilter .. "（等待击杀）"
-    else
-      mobTxt = "自动记录（击杀或拾取后自动显示怪物名）"
-    end
-    card.mobLine:SetText(C.white .. "目标怪物：" .. mobTxt .. "|r")
+    card.titleLine:SetText(string.format("%s%s%s|r  %s%s|r", stMark, C.gold, nm, C.dim, DWFormatClock(elapsed)))
+    card.btnPause.label:SetText(e.paused and "续" or "停")
 
     local tex = e.icon
     if not tex and e.itemID then
@@ -8406,8 +8394,7 @@ function UI.RefreshDropWatchHUD()
     end
     pcall(card.iconTex.SetTexture, card.iconTex, tex or "Interface\\Icons\\INV_Misc_QuestionMark")
 
-    card.statLine:SetText(string.format("%s%s|r   掉落: %s%d|r   掉率: %s%.1f%%|r   效率: |cff60c5ff%.1f/小时|r",
-      C.white, nm, C.white, drops, C.gold, rate, perHour))
+    card.statLine:SetText(string.format("杀 %d  掉 %d  %s%.1f%%|r  |cff60c5ff%.1f/时|r", kills, drops, C.gold, rate, perHour))
     card:Show()
   end
   for i = #list + 1, #dwHudCards do
