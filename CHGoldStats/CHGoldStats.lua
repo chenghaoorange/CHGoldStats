@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.6.4"
+  return "2.7.0"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -473,6 +473,9 @@ function DS.OnLoaded()
   DS.db.chars = DS.db.chars or {}
   DS.db.assetSnapshots = DS.db.assetSnapshots or {}
   DS.db.craftCosts = DS.db.craftCosts or {}
+  if DS.EnsureSyncMeta then
+    DS.EnsureSyncMeta()
+  end
   DS.db.ahPrices = DS.db.ahPrices or {}
   DS.db.ahPosted = DS.db.ahPosted or {}
   DS.db.manualPrices = DS.db.manualPrices or {}
@@ -2250,7 +2253,13 @@ function DS.Finish(run, quiet)
     loot = loot, items = items, unpriced = unpriced, entries = run.entries, itemCount = DS.ItemCount(run),
     valuables = #valuables > 0 and #valuables or nil, valuableGold = #valuables > 0 and valuableGold or nil, -- 高价值掉落几件、一共值多少
   }
+  if DS.AssignRecordUID then
+    DS.AssignRecordUID("run", rec, DS.key, data.runs)
+  end
   data.runs[#data.runs + 1] = rec
+  if DS.TouchSync then
+    DS.TouchSync("run", DS.key)
+  end
   while #data.runs > DS.db.settings.maxRuns do
     table.remove(data.runs, 1)
   end
@@ -2376,6 +2385,7 @@ function DS.DeleteFarm(rec)
   if not rec or type(farms) ~= "table" then return false end
   for i = #farms, 1, -1 do
     if farms[i] == rec then
+      if DS.RecordTombstone then DS.RecordTombstone("farm", rec, DS.key) end
       table.remove(farms, i)
       if DS.lastFarm == rec then
         DS.lastFarm = farms[#farms]
@@ -4731,6 +4741,7 @@ function DS.DeleteTrade(rec)
   for i = #data.trades, 1, -1 do
     local tr = data.trades[i]
     if tr == rec or (tr.at == rec.at and tr.target == rec.target and (tr.giveMoney or 0) == (rec.giveMoney or 0) and (tr.takeMoney or 0) == (rec.takeMoney or 0)) then
+      if DS.RecordTombstone then DS.RecordTombstone("trade", tr, DS.key) end
       table.remove(data.trades, i)
       DS.Refresh()
       return true
@@ -5375,6 +5386,7 @@ function DS.DeleteIncome(rec)
   end
   for i = #data.incomes, 1, -1 do
     if data.incomes[i] == rec then
+      if DS.RecordTombstone then DS.RecordTombstone("income", rec, DS.key) end
       table.remove(data.incomes, i)
       local amt = tonumber(rec.amount) or 0
       if amt > 0 and rec.at then
@@ -6151,6 +6163,7 @@ function DS.DeleteRun(rec)
   end
   for i = #runs, 1, -1 do
     if runs[i] == rec then
+      if DS.RecordTombstone then DS.RecordTombstone("run", rec, DS.key) end
       table.remove(runs, i)
       if DS.last == rec then
         DS.last = runs[#runs]
@@ -6170,6 +6183,7 @@ function DS.DeleteExpense(ex)
   end
   for i = #list, 1, -1 do
     if list[i] == ex then
+      if DS.RecordTombstone then DS.RecordTombstone("expense", ex, DS.key) end
       table.remove(list, i)
       local amt = tonumber(ex.amount) or 0
       if amt > 0 and ex.at then
@@ -6203,6 +6217,7 @@ function DS.DeleteValuable(v)
   local target = v.raw or v
   for i = #list, 1, -1 do
     if list[i] == target then
+      if DS.RecordTombstone then DS.RecordTombstone("valuable", target, DS.key) end
       table.remove(list, i)
       DS.Refresh()
       return true
@@ -10419,6 +10434,7 @@ function DS.DeleteBossKill(entry)
   if type(list) == "table" then
     for i = #list, 1, -1 do
       if list[i] == raw then
+        if DS.RecordTombstone then DS.RecordTombstone("bossKill", raw, DS.key) end
         table.remove(list, i)
         DS.Refresh()
         return true
@@ -11310,6 +11326,248 @@ function DS.Refresh()
   end
 end
 
+local SYNC_SCHEMA = 1
+local SYNC_TOMBSTONE_KEEP_DAYS = 90
+local SYNC_TOMBSTONE_MAX = 2000
+
+local function SafeSyncStr(v)
+  if v == nil then return "" end
+  local s = tostring(v)
+  s = s:gsub("[:\r\n|]", "_")
+  return s
+end
+
+local function GenDeviceId()
+  local seed = (time() or 0) + math.floor((GetTime and GetTime() or 0) * 1000)
+  local a = (seed * 1103515245 + 12345) % 0x1000000
+  local b = math.random(0, 0xFFFF)
+  return string.format("d_%06x%04x", a, b)
+end
+
+-- 生成跨设备幂等的内容指纹 uid（两台电脑已有同一条旧记录时生成相同的 uid，天然去重）
+function DS.MakeRecordUID(kind, rec, charKey)
+  if type(rec) ~= "table" then return nil end
+  local cs = SafeSyncStr(DS.CleanCharShortName and DS.CleanCharShortName(charKey) or charKey or "")
+  local at = tostring(math.floor(tonumber(rec.at) or 0))
+  if kind == "run" then
+    return string.format("r:%s:%s:%s:%s", cs, at, tostring(math.floor(tonumber(rec.secs) or 0)), SafeSyncStr(rec.name))
+  elseif kind == "income" then
+    return string.format("i:%s:%s:%s:%s", cs, at, tostring(math.floor(tonumber(rec.amount) or 0)), SafeSyncStr(rec.kind))
+  elseif kind == "expense" then
+    return string.format("e:%s:%s:%s:%s", cs, at, tostring(math.floor(tonumber(rec.amount) or 0)), SafeSyncStr(rec.kind))
+  elseif kind == "trade" then
+    return string.format("t:%s:%s:%s:%s:%s", cs, at,
+      tostring(math.floor(tonumber(rec.takeMoney) or 0)),
+      tostring(math.floor(tonumber(rec.giveMoney) or 0)),
+      SafeSyncStr(rec.target))
+  elseif kind == "valuable" then
+    return string.format("v:%s:%s:%s:%s", cs, at, tostring(tonumber(rec.item) or 0), tostring(tonumber(rec.n) or 1))
+  elseif kind == "farm" then
+    return string.format("f:%s:%s:%s:%s", cs, at, tostring(math.floor(tonumber(rec.secs) or 0)), SafeSyncStr(rec.zone))
+  elseif kind == "bossKill" then
+    return string.format("b:%s:%s:%s", cs, at, SafeSyncStr(rec.boss or rec.name))
+  end
+  return string.format("x:%s:%s:%s", cs, SafeSyncStr(kind), at)
+end
+
+-- 为单条记录分配本表内唯一的 uid（同秒完全相同记录自动加 #2/#3 序号）
+function DS.AssignRecordUID(kind, rec, charKey, list)
+  if type(rec) ~= "table" then return nil end
+  if type(rec.uid) == "string" and rec.uid ~= "" then return rec.uid end
+  local base = DS.MakeRecordUID(kind, rec, charKey)
+  if not base then return nil end
+  local cand = base
+  if type(list) == "table" then
+    local used = {}
+    for _, it in ipairs(list) do
+      if type(it) == "table" and it ~= rec and type(it.uid) == "string" then
+        used[it.uid] = true
+      end
+    end
+    local idx = 2
+    while used[cand] do
+      cand = base .. "#" .. tostring(idx)
+      idx = idx + 1
+    end
+  end
+  rec.uid = cand
+  return cand
+end
+
+local SYNC_TABLES = {
+  { field = "runs",        kind = "run" },
+  { field = "incomes",     kind = "income" },
+  { field = "expenses",    kind = "expense" },
+  { field = "trades",      kind = "trade" },
+  { field = "valuables",   kind = "valuable" },
+  { field = "farms",       kind = "farm" },
+  { field = "bossKillLog", kind = "bossKill" },
+}
+
+local function PruneTombstones(sync)
+  local tb = sync and sync.tombstones
+  if type(tb) ~= "table" then return end
+  local count = 0
+  local arr = {}
+  local cutoff = (time() or 0) - SYNC_TOMBSTONE_KEEP_DAYS * 86400
+  for uid, meta in pairs(tb) do
+    count = count + 1
+    arr[count] = { uid = uid, at = type(meta) == "table" and (tonumber(meta.at) or 0) or 0 }
+  end
+  if count <= SYNC_TOMBSTONE_MAX then
+    for _, it in ipairs(arr) do
+      if it.at > 0 and it.at < cutoff then
+        tb[it.uid] = nil
+      end
+    end
+    return
+  end
+  table.sort(arr, function(a, b) return a.at < b.at end)
+  local drop = count - SYNC_TOMBSTONE_MAX
+  for i = 1, drop do
+    tb[arr[i].uid] = nil
+  end
+end
+
+-- 递增本地修订号并更新 HEAD 游标（类 Git commit 计数）
+function DS.TouchSync(reason, charKey)
+  if not DS.db then return end
+  local s = DS.db.sync
+  if type(s) ~= "table" then
+    s = { schema = SYNC_SCHEMA, deviceId = GenDeviceId(), rev = 0, updatedAt = 0, head = "", tombstones = {}, charMeta = {} }
+    DS.db.sync = s
+  end
+  local now = time() or 0
+  s.rev = (tonumber(s.rev) or 0) + 1
+  s.updatedAt = now
+  s.head = tostring(s.deviceId) .. ":" .. tostring(s.rev)
+  if charKey and charKey ~= "" then
+    s.charMeta = type(s.charMeta) == "table" and s.charMeta or {}
+    local cm = s.charMeta[charKey]
+    if type(cm) ~= "table" then cm = {}; s.charMeta[charKey] = cm end
+    cm.updatedAt = now
+    if reason == "bank" then cm.bankAt = now end
+    if reason == "raid" then cm.raidAt = now end
+  end
+  if reason == "settings" then
+    s.settingsAt = now
+  end
+  return s.head
+end
+
+-- 删除记录前写入墓碑，确保未来多端同步时不会“僵尸复活”
+function DS.RecordTombstone(kind, rec, charKey)
+  if not DS.db or type(rec) ~= "table" then return nil end
+  local s = DS.db.sync
+  if type(s) ~= "table" then
+    DS.EnsureSyncMeta(false)
+    s = DS.db.sync
+  end
+  local uid = rec.uid or DS.MakeRecordUID(kind, rec, charKey)
+  if not uid or uid == "" then return nil end
+  s.tombstones = type(s.tombstones) == "table" and s.tombstones or {}
+  s.tombstones[uid] = { at = time() or 0, kind = kind, dev = s.deviceId }
+  PruneTombstones(s)
+  DS.TouchSync("delete:" .. tostring(kind), charKey)
+  return uid
+end
+
+-- 初始化 db.sync 元数据并无损给全账号历史记录补齐唯一 uid
+function DS.EnsureSyncMeta(forceScan)
+  if not DS.db then return 0 end
+  local s = DS.db.sync
+  local isNew = false
+  if type(s) ~= "table" then
+    s = {}
+    DS.db.sync = s
+    isNew = true
+  end
+  s.schema = SYNC_SCHEMA
+  if type(s.deviceId) ~= "string" or s.deviceId == "" then
+    s.deviceId = GenDeviceId()
+    isNew = true
+  end
+  s.rev = tonumber(s.rev) or 0
+  s.updatedAt = tonumber(s.updatedAt) or 0
+  if type(s.head) ~= "string" or s.head == "" then
+    s.head = tostring(s.deviceId) .. ":" .. tostring(s.rev)
+  end
+  if type(s.tombstones) ~= "table" then s.tombstones = {} end
+  if type(s.charMeta) ~= "table" then s.charMeta = {} end
+
+  local fixed = 0
+  if isNew or forceScan or s.uidVer ~= 1 then
+    local chars = DS.db.chars
+    if type(chars) == "table" then
+      for ck, cd in pairs(chars) do
+        if type(cd) == "table" then
+          for _, def in ipairs(SYNC_TABLES) do
+            local arr = cd[def.field]
+            if type(arr) == "table" then
+              local used = {}
+              for _, it in ipairs(arr) do
+                if type(it) == "table" and type(it.uid) == "string" and it.uid ~= "" then
+                  used[it.uid] = true
+                end
+              end
+              for _, it in ipairs(arr) do
+                if type(it) == "table" and (type(it.uid) ~= "string" or it.uid == "") then
+                  local base = DS.MakeRecordUID(def.kind, it, ck)
+                  if base then
+                    local cand, idx = base, 2
+                    while used[cand] do
+                      cand = base .. "#" .. tostring(idx)
+                      idx = idx + 1
+                    end
+                    it.uid = cand
+                    used[cand] = true
+                    fixed = fixed + 1
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    s.uidVer = 1
+    if isNew or fixed > 0 then
+      DS.TouchSync("migrate", nil)
+    end
+  end
+  return fixed
+end
+
+-- 返回当前存档类 Git 同步状态摘要
+function DS.SyncStatus()
+  if not DS.db then return nil end
+  local s = DS.db.sync
+  if type(s) ~= "table" then return nil end
+  local counts = { runs = 0, incomes = 0, expenses = 0, trades = 0, valuables = 0, farms = 0, bossKills = 0 }
+  for _, cd in pairs(DS.db.chars or {}) do
+    if type(cd) == "table" then
+      counts.runs = counts.runs + #(cd.runs or {})
+      counts.incomes = counts.incomes + #(cd.incomes or {})
+      counts.expenses = counts.expenses + #(cd.expenses or {})
+      counts.trades = counts.trades + #(cd.trades or {})
+      counts.valuables = counts.valuables + #(cd.valuables or {})
+      counts.farms = counts.farms + #(cd.farms or {})
+      counts.bossKills = counts.bossKills + #(cd.bossKillLog or {})
+    end
+  end
+  local tCount = 0
+  for _ in pairs(s.tombstones or {}) do tCount = tCount + 1 end
+  return {
+    schema = s.schema or 1,
+    deviceId = s.deviceId or "?",
+    rev = s.rev or 0,
+    head = s.head or "?",
+    updatedAt = s.updatedAt or 0,
+    counts = counts,
+    tombstones = tCount,
+  }
+end
+
 -- ---------------------------------------------------------------------------
 -- 事件
 -- ---------------------------------------------------------------------------
@@ -11983,6 +12241,21 @@ function DS.Slash(input)
     end
     for _, line in ipairs(errors) do
       DS.Print(line)
+    end
+  elseif cmd == "sync" then
+    if rest == "check" or rest == "fix" then
+      local fixed = DS.EnsureSyncMeta and DS.EnsureSyncMeta(true) or 0
+      DS.Print(string.format("同步校验完成：已补齐 %d 条缺失 uid 的历史记录。", fixed))
+    end
+    local st = DS.SyncStatus and DS.SyncStatus() or nil
+    if st then
+      DS.Print(string.format("同步状态：设备 %s | HEAD %s | 更新于 %s",
+        st.deviceId, st.head, st.updatedAt > 0 and date("%Y-%m-%d %H:%M:%S", st.updatedAt) or "未记录"))
+      DS.Print(string.format("本地记录：副本 %d · 收入 %d · 支出 %d · 交易 %d · 掉落 %d · 野外 %d · 首领 %d | 墓碑 %d",
+        st.counts.runs, st.counts.incomes, st.counts.expenses, st.counts.trades,
+        st.counts.valuables, st.counts.farms, st.counts.bossKills, st.tombstones))
+    else
+      DS.Print("同步元数据尚未初始化。")
     end
     if #errors == 0 then
       DS.Print("没有出过错。")
