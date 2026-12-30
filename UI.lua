@@ -5970,9 +5970,9 @@ function UI.ShowBank()
       RefreshBankUI()
     end
     bankFrame.sortHeaders = {
-      MakeSortHeader(bankFrame, "物品", 18, 120, 212, false, function() toggleBankSort(1) end),
-      MakeSortHeader(bankFrame, "库存(银/邮)", 234, 120, 82, true, function() toggleBankSort(2) end),
-      MakeSortHeader(bankFrame, "当前单价", 320, 120, 160, true, function() toggleBankSort(3) end),
+      MakeSortHeader(bankFrame, "物品", 18, 120, 260, false, function() toggleBankSort(1) end),
+      MakeSortHeader(bankFrame, "库存(银/邮)", 282, 120, 82, true, function() toggleBankSort(2) end),
+      MakeSortHeader(bankFrame, "当前单价", 368, 120, 112, true, function() toggleBankSort(3) end),
       MakeSortHeader(bankFrame, "增减/波动", 484, 120, 118, true, function() toggleBankSort(4) end),
       MakeSortHeader(bankFrame, "总值", 606, 120, 96, true, function() toggleBankSort(5) end),
     }
@@ -5998,9 +5998,9 @@ function UI.ShowBank()
       row.icon:SetPoint("BOTTOMRIGHT", icoBox, "BOTTOMRIGHT", -1, 1)
       pcall(row.icon.SetTexCoord, row.icon, 0.08, 0.92, 0.08, 0.92)
       row.iconEdges = ThinBorder(icoBox, 0.55, 0.60, 0.70, 0.85)
-      row.name = AddText(row, "", 28, 3, 186, 18, FS_SMALL)
-      row.qty = AddText(row, "", 216, 3, 84, 18, FS_SMALL, "RIGHT")
-      row.unit = AddText(row, "", 304, 3, 158, 18, FS_SMALL, "RIGHT")
+      row.name = AddText(row, "", 28, 3, 234, 18, FS_SMALL)
+      row.qty = AddText(row, "", 264, 3, 84, 18, FS_SMALL, "RIGHT")
+      row.unit = AddText(row, "", 352, 3, 110, 18, FS_SMALL, "RIGHT")
       row.chgBg = row:CreateTexture(nil, "BORDER")
       row.chgBg:SetPoint("TOPLEFT", row, "TOPLEFT", 482, -2)
       row.chgBg:SetSize(102, 20)
@@ -6044,7 +6044,7 @@ end
 function UI.ShowCraftProfit()
   local f = UI.craftFrame
   if not f then
-    f = ModalPanel("CHGoldStatsCraftProfitFrame", 720, 446, C.gold .. "配方利润榜|r", "craftProfitPos")
+    f = ModalPanel("CHGoldStatsCraftProfitFrame", 820, 446, C.gold .. "配方利润榜|r", "craftProfitPos")
     AttachModalNav(f, "craft")
     f.page = 1
     f.onlyProfit = true
@@ -6056,8 +6056,8 @@ function UI.ShowCraftProfit()
       f.page = math.max(1, f.page + step)
       f.Refresh()
     end)
-    f.summary = AddText(f, "", 18, 48, 286, 20, FS_SMALL)
-    f.searchBox = CreateSearchBox(f, 310, 47, 174, "搜索配方...", function(q)
+    f.summary = AddText(f, "", 18, 48, 300, 20, FS_SMALL)
+    f.searchBox = CreateSearchBox(f, 340, 47, 220, "搜索配方...", function(q)
       f.query = q
       f.page = 1
       f.Refresh()
@@ -6074,7 +6074,7 @@ function UI.ShowCraftProfit()
       f.Refresh()
     end)
     f.toggleProfit:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
-    Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
+    Rule(f, 18, 76, 784, C.border[1], C.border[2], C.border[3], 0.35)
 
     local function toggleCraftSort(col)
       if f.sortCol == col then
@@ -6087,19 +6087,19 @@ function UI.ShowCraftProfit()
       f.Refresh()
     end
     f.sortHeaders = {
-      MakeSortHeader(f, "配方成品", 22, 82, 200, false, function() toggleCraftSort(1) end),
-      MakeSortHeader(f, "材料成本", 226, 82, 108, true, function() toggleCraftSort(2) end),
-      MakeSortHeader(f, "AH最新价", 340, 82, 108, true, function() toggleCraftSort(3) end),
-      MakeSortHeader(f, "扣5%净利", 454, 82, 114, true, function() toggleCraftSort(4) end),
-      MakeSortHeader(f, "利润率", 574, 82, 114, true, function() toggleCraftSort(5) end),
+      MakeSortHeader(f, "配方成品", 22, 82, 336, false, function() toggleCraftSort(1) end),
+      MakeSortHeader(f, "材料成本", 362, 82, 108, true, function() toggleCraftSort(2) end),
+      MakeSortHeader(f, "AH最新价", 476, 82, 108, true, function() toggleCraftSort(3) end),
+      MakeSortHeader(f, "扣5%净利", 590, 82, 108, true, function() toggleCraftSort(4) end),
+      MakeSortHeader(f, "利润率", 704, 82, 86, true, function() toggleCraftSort(5) end),
     }
-    Rule(f, 18, 102, 684, C.border[1], C.border[2], C.border[3], 0.25)
+    Rule(f, 18, 102, 784, C.border[1], C.border[2], C.border[3], 0.25)
 
     f.rows = {}
     local CRAFT_ROWS = 10
     for i = 1, CRAFT_ROWS do
       local row = CreateFrame("Frame", nil, f)
-      row:SetSize(684, 28)
+      row:SetSize(784, 28)
       row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
       row:EnableMouse(true)
       row:SetScript("OnMouseUp", function(_, btn)
@@ -6112,11 +6112,11 @@ function UI.ShowCraftProfit()
       row.bar:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -2)
       row.bar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 2)
       row.bar:Hide()
-      row.name = AddText(row, "", 4, 4, 200, 20, FS_BODY)
-      row.cost = AddText(row, "", 208, 4, 108, 20, FS_BODY, "RIGHT")
-      row.sell = AddText(row, "", 322, 4, 108, 20, FS_BODY, "RIGHT")
-      row.profit = AddText(row, "", 436, 4, 114, 20, FS_BODY, "RIGHT")
-      row.margin = AddText(row, "", 556, 4, 114, 20, FS_BODY, "RIGHT")
+      row.name = AddText(row, "", 4, 4, 336, 20, FS_BODY)
+      row.cost = AddText(row, "", 344, 4, 108, 20, FS_BODY, "RIGHT")
+      row.sell = AddText(row, "", 458, 4, 108, 20, FS_BODY, "RIGHT")
+      row.profit = AddText(row, "", 572, 4, 108, 20, FS_BODY, "RIGHT")
+      row.margin = AddText(row, "", 686, 4, 86, 20, FS_BODY, "RIGHT")
       AttachTip(row, function()
         local it = row.item
         if not it then return nil end
@@ -6525,7 +6525,7 @@ end
 function UI.ShowGphRanking()
   local f = UI.gphFrame
   if not f then
-    f = ModalPanel("CHGoldStatsGphFrame", 720, 446, C.gold .. "刷金效率排行|r", "gphRankPos")
+    f = ModalPanel("CHGoldStatsGphFrame", 780, 446, C.gold .. "刷金效率排行|r", "gphRankPos")
     AttachModalNav(f, "gph")
     f.page = 1
     f.allScope = false
@@ -6542,7 +6542,7 @@ function UI.ShowGphRanking()
       f.Refresh()
     end)
     f.scopeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
-    Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
+    Rule(f, 18, 76, 744, C.border[1], C.border[2], C.border[3], 0.35)
 
     local function toggleGphSort(col)
       if f.sortCol == col then
@@ -6556,19 +6556,19 @@ function UI.ShowGphRanking()
     end
     f.sortHeaders = {
       MakeSortHeader(f, "类型", 22, 82, 48, false, function() toggleGphSort(1) end),
-      MakeSortHeader(f, "副本 / 野外地图", 74, 82, 186, false, function() toggleGphSort(2) end),
-      MakeSortHeader(f, "次数", 264, 82, 48, true, function() toggleGphSort(3) end),
-      MakeSortHeader(f, "总用时", 318, 82, 90, true, function() toggleGphSort(4) end),
-      MakeSortHeader(f, "保底每小时", 414, 82, 128, true, function() toggleGphSort(5) end),
-      MakeSortHeader(f, "预估每小时(含掉落)", 548, 82, 148, true, function() toggleGphSort(6) end),
+      MakeSortHeader(f, "副本 / 野外地图", 74, 82, 246, false, function() toggleGphSort(2) end),
+      MakeSortHeader(f, "次数", 324, 82, 48, true, function() toggleGphSort(3) end),
+      MakeSortHeader(f, "总用时", 378, 82, 90, true, function() toggleGphSort(4) end),
+      MakeSortHeader(f, "保底每小时", 474, 82, 128, true, function() toggleGphSort(5) end),
+      MakeSortHeader(f, "预估每小时(含掉落)", 608, 82, 148, true, function() toggleGphSort(6) end),
     }
-    Rule(f, 18, 102, 684, C.border[1], C.border[2], C.border[3], 0.25)
+    Rule(f, 18, 102, 744, C.border[1], C.border[2], C.border[3], 0.25)
 
     f.rows = {}
     local GPH_ROWS = 10
     for i = 1, GPH_ROWS do
       local row = CreateFrame("Frame", nil, f)
-      row:SetSize(684, 28)
+      row:SetSize(744, 28)
       row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
       row:EnableMouse(true)
       row:SetScript("OnMouseUp", function(_, btn)
@@ -6582,11 +6582,11 @@ function UI.ShowGphRanking()
       row.bar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 2)
       row.bar:Hide()
       row.kind = AddText(row, "", 4, 4, 48, 20, FS_SMALL)
-      row.name = AddText(row, "", 56, 4, 186, 20, FS_BODY)
-      row.cnt = AddText(row, "", 246, 4, 48, 20, FS_BODY, "RIGHT")
-      row.secs = AddText(row, "", 300, 4, 90, 20, FS_BODY, "RIGHT")
-      row.gph = AddText(row, "", 396, 4, 128, 20, FS_BODY, "RIGHT")
-      row.estGph = AddText(row, "", 530, 4, 148, 20, FS_BODY, "RIGHT")
+      row.name = AddText(row, "", 56, 4, 246, 20, FS_BODY)
+      row.cnt = AddText(row, "", 306, 4, 48, 20, FS_BODY, "RIGHT")
+      row.secs = AddText(row, "", 360, 4, 90, 20, FS_BODY, "RIGHT")
+      row.gph = AddText(row, "", 456, 4, 128, 20, FS_BODY, "RIGHT")
+      row.estGph = AddText(row, "", 590, 4, 148, 20, FS_BODY, "RIGHT")
       AttachTip(row, function()
         local r = row.item
         if not r then return nil end
