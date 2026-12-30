@@ -4558,8 +4558,11 @@ function UI.RefreshMain()
   RefreshTop(DS.data.current)
   local bsAllCached = nil
   if main.totalAssetBtn and main.totalAssetVal and DS.BankSummary then
-    bsAllCached = DS.BankSummary(true) or {}
+    bsAllCached = DS.BankSummary(allChars) or {}
     local totalAll = bsAllCached.totalAssetsValue or 0
+    if main.totalAssetTitle then
+      main.totalAssetTitle:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. C.header .. (allChars and "全号总资产" or "本号总资产") .. "|r")
+    end
     main.totalAssetVal:SetText(C.gold .. DS.MoneyIcon(totalAll, false, 12) .. "|r")
     if main.kpiAssetTrend and DS.AssetTrend then
       local t7 = DS.AssetTrend(7)
@@ -4665,7 +4668,8 @@ function UI.RefreshMain()
   end
   if B.charScope then
     local scopeIco = allChars and UI.IconTag("Interface\\Icons\\INV_Misc_GroupLooking", 13) or UI.IconTag("Interface\\Icons\\INV_Helmet_03", 13)
-    B.charScope.plain = scopeIco .. L(allChars and "全部角色" or "当前角色")
+    local shortMe = (DS.key and (DS.key:match("^([^%-]+)") or DS.key)) or "本号"
+    B.charScope.plain = scopeIco .. (allChars and L("全号汇总") or ("本号:" .. shortMe))
     SetTabButton(B.charScope, allChars)
   end
   if B.filter then
@@ -7020,7 +7024,7 @@ local function BuildMain()
     tb:SetHeight(2)
     tb:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.85)
   end
-  AddText(main.totalAssetBtn, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. C.header .. "全号总资产|r", 12, 9, 144, 18, FS_SMALL)
+  main.totalAssetTitle = AddText(main.totalAssetBtn, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. C.header .. "本号总资产|r", 12, 9, 144, 18, FS_SMALL)
   main.kpiAssetTrend = AddText(main.totalAssetBtn, "", 158, 9, 114, 18, FS_SMALL, "RIGHT")
   main.totalAssetVal = AddText(main.totalAssetBtn, "", 12, 31, 260, 28, FS_BIG, "LEFT")
   main.assetBarTrack = CreateFrame("Frame", nil, main.totalAssetBtn)
@@ -8626,7 +8630,13 @@ end
 function UI.RefreshDropWatch()
   local f = UI.dropWatchFrame
   if not f then return end
-  local list = DS.DropWatchList and DS.DropWatchList() or {}
+  local rawList = DS.DropWatchList and DS.DropWatchList() or {}
+  local list = {}
+  for _, e in ipairs(rawList) do
+    if e and (allChars or not e.char or e.char == "" or not DS.key or e.char == DS.key) then
+      list[#list + 1] = e
+    end
+  end
   local showAll = not (DS.db and DS.db.settings and DS.db.settings.dropWatchShow == false)
   if f.btnHudToggle then
     f.btnHudToggle:SetText(showAll and ("悬浮卡：" .. C.green .. "开|r") or ("悬浮卡：" .. C.grey .. "关|r"))

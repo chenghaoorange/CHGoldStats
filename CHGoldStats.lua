@@ -12683,10 +12683,16 @@ function DS.DropWatchList()
   return DS.db.dropWatches
 end
 
+local function DWBelongsToCurrentChar(e)
+  if not e then return false end
+  if not e.char or e.char == "" or not DS.key or DS.key == "" then return true end
+  return e.char == DS.key
+end
+
 function DS.HasActiveDropWatch()
   local list = DS.DropWatchList()
   for _, e in ipairs(list) do
-    if e and not e.paused then
+    if e and not e.paused and DWBelongsToCurrentChar(e) then
       return true
     end
   end
@@ -12848,13 +12854,13 @@ function DS.AdjustDropWatch(id, killDelta, dropDelta)
   return true
 end
 
-function DS.DropWatchHUDList()
+function DS.DropWatchHUDList(showAllChars)
   local out = {}
   if DS.db and DS.db.settings and DS.db.settings.dropWatchShow == false then
     return out
   end
   for _, e in ipairs(DS.DropWatchList()) do
-    if e and e.showCard ~= false then
+    if e and e.showCard ~= false and (showAllChars or DWBelongsToCurrentChar(e)) then
       out[#out + 1] = e
     end
   end
@@ -13014,7 +13020,7 @@ local function DWCountKill(guid, mobName, now)
   end
   local changed = false
   for _, e in ipairs(DS.DropWatchList()) do
-    if e and not e.paused then
+    if e and not e.paused and DWBelongsToCurrentChar(e) then
       if DWMobMatches(e, cleanName) then
         e.kills = (tonumber(e.kills) or 0) + 1
         if cleanName then DWRecordMob(e, cleanName) end
@@ -13179,7 +13185,7 @@ function DS.OnDropWatchLoot(itemID, qty, itemLink, nowTime)
     or nil
   local changed = false
   for _, e in ipairs(list) do
-    if e and not e.paused then
+    if e and not e.paused and DWBelongsToCurrentChar(e) then
       local matched = false
       if id and e.itemID and tonumber(e.itemID) == id then
         matched = true
@@ -13213,7 +13219,7 @@ function DS.TickDropWatches(now)
   now = now or time()
   local anyRunning = false
   for _, e in ipairs(list) do
-    if e and not e.paused then
+    if e and not e.paused and DWBelongsToCurrentChar(e) then
       local last = tonumber(e.lastActiveAt) or now
       local dt = math.max(0, math.min(5, now - last))
       e.elapsed = (tonumber(e.elapsed) or 0) + dt
