@@ -65,6 +65,7 @@ local DEFAULT_SETTINGS = {
   releaseLead = 1, -- 名额释放前多少分钟提前提醒（0 为不提前提醒）
   hudScale = 1, -- 常驻面板缩放倍率（0.8 ~ 1.3）
   dropWatchShow = true, -- 是否显示屏幕悬浮物品掉落率追踪卡片
+  craftReport = false, -- 制造物品（绷带/药水/装备等）完成后是否在聊天栏输出制造成本提示（默认关，防刷屏）
 }
 
 function DS.ApplyAutoSwitchScope(inside)
@@ -3712,14 +3713,14 @@ function DS.HookSpendSources()
     return
   end
   spendHooked = true
-  -- 0. 监控玩家手动“重置所有副本”动作（仅在副本外执行时才生效，防止本内误点；满额重进仍有 DS.Enter 自纠防 3/2）
+  -- 0. 监控玩家手动“重置所有副本”动作（在副本外或已出本过渡期执行时立即结算上一趟并清空 CD，确保下次重进一定开新记录）
   if type(ResetInstances) == "function" then
     pcall(hooksecurefunc, "ResetInstances", function()
       local okI, inInst = pcall(IsInInstance)
-      if okI and inInst then
+      local data = DS.data or (DS.ready and DS.Data()) or nil
+      if okI and inInst and (data and data.current and data.current.inside == true) then
         return
       end
-      local data = DS.data or (DS.ready and DS.Data()) or nil
       if data then
         local now = time()
         data.resetAt = data.resetAt or {}
@@ -3730,6 +3731,9 @@ function DS.HookSpendSources()
         local lastGrp = DS.LastGroup and DS.LastGroup() or nil
         if lastGrp and DS.RecordResetEvent then
           DS.RecordResetEvent(lastGrp, now)
+        end
+        if data.current and data.current.inside ~= true and DS.Finish then
+          DS.Finish(data.current)
         end
       end
     end)
@@ -6929,6 +6933,9 @@ local function FlushCraftReport()
   end
   local b = craftReportBatch
   craftReportBatch = nil
+  if not (DS.db and DS.db.settings and DS.db.settings.craftReport == true) then
+    return
+  end
   local qStr = b.qty > 1 and (" ×" .. b.qty) or ""
   DS.Print(string.format("记录制造成本：%s%s  成本 %s（待拍卖卖出结算差价）。", b.disp, qStr, DS.Money(b.totalCost)))
 end
@@ -11013,17 +11020,33 @@ function DS.OnResetMessage(text)
     return false
   end
   local data = DS.data or DS.Data()
-  local group = DS.Group(name)
+  local now = time()
   data.resetAt = data.resetAt or {}
-  data.resetAt[group] = time()
-  if DS.RecordResetEvent then
-    DS.RecordResetEvent(group, data.resetAt[group])
+  local isAll = name:find("所有副本", 1, true) or name:find("全部副本", 1, true) or name:lower():find("all instances", 1, true)
+  if isAll then
+    data.resetAt["*"] = now
+    data.activeCD = {}
+    DS.cdRoster = {}
+    DS.leftGroupInside = false
+    local lastGrp = DS.LastGroup and DS.LastGroup() or nil
+    if lastGrp and DS.RecordResetEvent then
+      DS.RecordResetEvent(lastGrp, now)
+    end
+  else
+    local group = DS.Group(name)
+    data.resetAt[group] = now
+    if DS.RecordResetEvent then
+      DS.RecordResetEvent(group, now)
+    end
+    if type(data.activeCD) == "table" then
+      data.activeCD[group] = nil
+    end
+    if DS.cdRoster then
+      DS.cdRoster[group] = nil
+    end
   end
-  if type(data.activeCD) == "table" then
-    data.activeCD[group] = nil
-  end
-  if DS.cdRoster then
-    DS.cdRoster[group] = nil
+  if data.current and data.current.inside ~= true and DS.Finish then
+    DS.Finish(data.current)
   end
   DS.Refresh()
   return true

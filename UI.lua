@@ -4065,6 +4065,7 @@ local function RefreshSettingsUI()
   c.epic:SetText("紫装高价值：" .. OnOff(s.epicValuable ~= false))
   c.autoScope:SetText("自动切周期：" .. OnOff(s.autoSwitchScope))
   c.tsHelper:SetText("专业助手：" .. OnOff(s.tradeSkillHelper ~= false))
+  if c.craftRep then c.craftRep:SetText("制造播报：" .. OnOff(s.craftReport == true)) end
   local vg = tonumber(s.valuableGold) or 50
   for _, g in ipairs({ 30, 50, 100, 200 }) do
     Pick(c["val" .. g], vg == g, g .. "金")
@@ -4422,6 +4423,9 @@ function UI.ShowSettings()
         UI.HideTradeSkillHelper()
       end
     end, { C.gold .. "专业技能侧边利润小助手|r", "开启后：打开裁缝/炼金/锻造等专业窗口时，自动在右侧展示当前最高利 Top 5 配方" })
+    PutBtn("craftRep", "", LX, 376, 148, function()
+      s().craftReport = not (s().craftReport == true)
+    end, { C.gold .. "制造完成聊天栏提醒|r", "关闭（默认）：搓绷带/药水/做装备时仅后台静默记账，不在聊天栏刷屏", "开启：制造完成后在聊天栏显示记录的制造成本" })
     Label("高价值阈值：", RX, 162, 80)
     for i, g in ipairs({ 30, 50, 100, 200 }) do
       PutBtn("val" .. g, "", RX + 82 + (i - 1) * 55, 162, 51, function()
