@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.8"
+  return "2.12.9"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -544,27 +544,49 @@ function DS.CharKey()
     local ok, r = pcall(GetRealmName)
     if ok and Text(r) and r ~= "" then realm = r end
   end
+  if (not realm or realm == "") and name and name ~= "" and DS.db and type(DS.db.chars) == "table" and DS.SplitCharKey then
+    local matchedKey, matchCount = nil, 0
+    for ck, cd in pairs(DS.db.chars) do
+      if type(ck) == "string" and type(cd) == "table" then
+        local onm, orm = DS.SplitCharKey(ck)
+        if onm == name and orm ~= "" then
+          matchedKey = ck
+          matchCount = matchCount + 1
+          if matchCount > 1 then break end
+        end
+      end
+    end
+    if matchCount == 1 and matchedKey then
+      return matchedKey
+    end
+  end
   return (name or "?") .. " - " .. (realm or "")
 end
 
 -- 按最后一个 " - " 精准拆分存档角色键，完整保留角色名自带的后缀或连接符
 function DS.SplitCharKey(key)
   if not Text(key) or key == "" then return "?", "" end
-  local s = DS.Trim(tostring(key))
+  local raw = tostring(key)
+  local trimmed = DS.Trim(raw)
+  if trimmed == "" then return "?", "" end
   local lastPos = nil
   local startIdx = 1
   while true do
-    local p = s:find(" - ", startIdx, true)
+    local p = raw:find(" - ", startIdx, true)
     if not p then break end
     lastPos = p
     startIdx = p + 3
   end
   if lastPos then
-    local nm = DS.Trim(s:sub(1, lastPos - 1))
-    local rm = DS.Trim(s:sub(lastPos + 3))
+    local nm = DS.Trim(raw:sub(1, lastPos - 1))
+    local rm = DS.Trim(raw:sub(lastPos + 3))
     return (nm ~= "" and nm or "?"), rm
   end
-  return s, ""
+  if #trimmed >= 2 and trimmed:sub(-2) == " -" then
+    local nm = DS.Trim(trimmed:sub(1, -3))
+    return (nm ~= "" and nm or "?"), ""
+  end
+  return trimmed, ""
 end
 
 -- 获取角色展示名：保留完整角色名后缀；若账号下存在同名不同服角色，自动附带服务器名区分

@@ -5009,9 +5009,55 @@ RefreshUnsoldUI = function()
     end
   end
 
+  -- 按收支类型汇总生成「全部收支」视图（逐笔明细仅在「收入明细 / 支出明细」中展示）
+  local incGroups, expGroups = {}, {}
+  local incGroupMap, expGroupMap = {}, {}
+  local incGroupSum, expGroupSum = 0, 0
+  for _, rec in ipairs(incs) do
+    local k = rec.kind or "other"
+    local amt = tonumber(rec.amount) or 0
+    local g = incGroupMap[k]
+    if not g then
+      g = { isIncome = true, kind = k, amount = 0, count = 0, maxAmt = 0, items = {} }
+      incGroupMap[k] = g
+      incGroups[#incGroups + 1] = g
+    end
+    g.amount = g.amount + amt
+    g.count = g.count + 1
+    if amt > g.maxAmt then g.maxAmt = amt end
+    g.items[#g.items + 1] = rec
+    incGroupSum = incGroupSum + amt
+  end
+  for _, rec in ipairs(exps) do
+    local k = rec.kind or "other"
+    local amt = tonumber(rec.amount) or 0
+    local g = expGroupMap[k]
+    if not g then
+      g = { isIncome = false, kind = k, amount = 0, count = 0, maxAmt = 0, items = {} }
+      expGroupMap[k] = g
+      expGroups[#expGroups + 1] = g
+    end
+    g.amount = g.amount + amt
+    g.count = g.count + 1
+    if amt > g.maxAmt then g.maxAmt = amt end
+    g.items[#g.items + 1] = rec
+    expGroupSum = expGroupSum + amt
+  end
+  table.sort(incGroups, function(a, b) return (a.amount or 0) > (b.amount or 0) end)
+  table.sort(expGroups, function(a, b) return (a.amount or 0) > (b.amount or 0) end)
+  local allGrouped = {}
+  for _, g in ipairs(incGroups) do
+    g.shareTotal = incGroupSum
+    allGrouped[#allGrouped + 1] = g
+  end
+  for _, g in ipairs(expGroups) do
+    g.shareTotal = expGroupSum
+    allGrouped[#allGrouped + 1] = g
+  end
+
   if unsoldFrame.tabs then
     local tabCounts = {
-      all = #incs + #exps,
+      all = #allGrouped,
       income = #incs,
       expense = #exps,
       unsold = isToday and #unsoldItems or #dayRuns,
@@ -5043,13 +5089,18 @@ RefreshUnsoldUI = function()
         and (C.dim .. "左键看装备 ·「核销」已卖/自用 ·「忽略」不计预估|r")
         or (C.dim .. "左键点击副本查看该趟收支与掉落|r"))
     end
+  elseif unsoldTab == "all" then
+    list = allGrouped
+    if unsoldFrame.tipLine then
+      unsoldFrame.tipLine:SetText(C.dim .. "按收支类型汇总 · 悬停看分类摘要 · 左键点击查看明细列表|r")
+    end
   else
-    if unsoldTab == "all" or unsoldTab == "income" then
+    if unsoldTab == "income" then
       for _, rec in ipairs(incs) do
         list[#list + 1] = { isIncome = true, rec = rec, at = rec.at or 0 }
       end
     end
-    if unsoldTab == "all" or unsoldTab == "expense" then
+    if unsoldTab == "expense" then
       for _, rec in ipairs(exps) do
         list[#list + 1] = { isIncome = false, rec = rec, at = rec.at or 0 }
       end
@@ -5072,6 +5123,7 @@ RefreshUnsoldUI = function()
     if entry then
       row.tip = nil
       row.dayRun = nil
+      row.groupEntry = nil
       if unsoldTab == "unsold" then
         if isToday then
           row.item = entry
@@ -5111,6 +5163,57 @@ RefreshUnsoldUI = function()
           row.btnSold:Hide()
           row.btnIgnore:Hide()
         end
+      elseif unsoldTab == "all" then
+        local isInc = entry.isIncome
+        local label = isInc and (DS.INCOME_LABEL[entry.kind] or "其他收入") or (DS.EXPENSE_LABEL[entry.kind] or "其他花费")
+        local pct = (entry.shareTotal and entry.shareTotal > 0) and math.floor((entry.amount / entry.shareTotal) * 100 + 0.5) or 0
+        row.item = nil
+        row.cashEntry = nil
+        row.groupEntry = entry
+        row.time:SetText(isInc and (C.green .. "▲收入|r") or (C.red .. "▼支出|r"))
+        row.cat:SetText(KindBadge(entry.kind, isInc, true))
+        row.name:ClearAllPoints()
+        row.name:SetPoint("LEFT", row, "LEFT", 128, 0)
+        row.name:SetWidth(332)
+        local maxSign = isInc and "+" or "-"
+        local maxTxt = (entry.maxAmt or 0) > 0 and string.format(" · 最大 %s%s", maxSign, DS.Money(entry.maxAmt)) or ""
+        row.name:SetText(string.format("共 %s%d|r 笔 · 占总%s %s%d%%|r%s",
+          C.gold, entry.count or 0, isInc and "收入" or "支出", isInc and C.green or C.red, pct, C.dim .. maxTxt .. "|r"))
+        row.price:ClearAllPoints()
+        row.price:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+        row.price:SetWidth(134)
+        row.price:SetText(CoinText(isInc and (entry.amount or 0) or -(entry.amount or 0)))
+
+        local sortedItems = {}
+        for _, it in ipairs(entry.items or {}) do
+          sortedItems[#sortedItems + 1] = it
+        end
+        table.sort(sortedItems, function(a, b) return (tonumber(a.amount) or 0) > (tonumber(b.amount) or 0) end)
+        local tipLines = {
+          (isInc and C.green or C.red) .. (isInc and "▲ 收入汇总 · " or "▼ 支出汇总 · ") .. label .. "|r",
+          string.format("合计：%s%s%s|r  ·  共 %d 笔  ·  占总%s %d%%",
+            isInc and C.green or C.red, maxSign, DS.Money(entry.amount or 0),
+            entry.count or 0, isInc and "收入" or "支出", pct),
+          " ",
+          C.dim .. "金额最大的明细摘要：|r",
+        }
+        local showN = math.min(6, #sortedItems)
+        for idx = 1, showN do
+          local it = sortedItems[idx]
+          local det = CleanCashDetail(DS.ResolveItemText(it.detail or label), it.kind, isInc, it.zone)
+          if it.char then det = "[" .. it.char .. "] " .. det end
+          tipLines[#tipLines + 1] = string.format("%s%s|r  %s  %s%s%s|r",
+            C.dim, date("%H:%M", it.at or now), det,
+            isInc and C.green or C.red, maxSign, DS.Money(tonumber(it.amount) or 0))
+        end
+        if #sortedItems > showN then
+          tipLines[#tipLines + 1] = C.dim .. string.format("… 其余 %d 笔请前往明细列表查看|r", #sortedItems - showN)
+        end
+        tipLines[#tipLines + 1] = " "
+        tipLines[#tipLines + 1] = C.gold .. string.format("左键点击切换至「%s」|r", isInc and "收入明细" or "支出明细")
+        row.tip = tipLines
+        row.btnSold:Hide()
+        row.btnIgnore:Hide()
       else
         local rec = entry.rec
         local isInc = entry.isIncome
@@ -5140,6 +5243,7 @@ RefreshUnsoldUI = function()
       row.item = nil
       row.cashEntry = nil
       row.dayRun = nil
+      row.groupEntry = nil
       row.tip = nil
       row:Hide()
     end
@@ -5248,6 +5352,11 @@ function UI.ShowUnsold(initialTab, keepDayKey)
             OpenItemPopup(row.item.id)
           elseif row.dayRun then
             UI.ShowRunDetail(row.dayRun, false)
+          elseif row.groupEntry then
+            unsoldTab = row.groupEntry.isIncome and "income" or "expense"
+            unsoldPage = 1
+            HideTip()
+            RefreshUnsoldUI()
           elseif row.cashEntry and row.cashEntry.rec then
             local id = ExtractCashItemID(row.cashEntry.rec)
             if id then OpenItemPopup(id) end
