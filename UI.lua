@@ -4326,7 +4326,7 @@ end
 
 function UI.ShowSettings()
   if not settingsFrame then
-    local W, H = 660, 520
+    local W, H = 660, 576
     settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", W, H, C.gold .. "CH 收支账本 · 设置|r  " .. C.dim .. "v" .. tostring(DS.VERSION or "") .. "|r", "settingsPos")
 
     local c = {}
@@ -4531,8 +4531,41 @@ function UI.ShowSettings()
         end
       end
     end, { C.red .. "清空当前角色数据|r", "清空副本记录、爆本计时、高价值掉落与花费明细", "需在 6 秒内连续点击两次确认，防止误删" })
-    AddText(settingsFrame, C.dim .. "当前版本 v" .. tostring(DS.VERSION or "") .. " · 官网 wow.gangsdk.com|r", 18, 492, 260, 18, FS_SMALL)
-    AddText(settingsFrame, C.grey .. "同系列：" .. C.gold .. "CH战斗文字|r · " .. C.gold .. "CH专业助手|r" .. C.dim .. "（新手盒子/黑盒工坊搜）|r", 278, 492, W - 296, 18, FS_SMALL, "RIGHT")
+
+    -- 云端看板与官网（免费开源，仅同步 SavedVariables）
+    Rule(settingsFrame, 18, 492, W - 36, C.accent[1], C.accent[2], C.accent[3], 0.28)
+    AddText(settingsFrame, UI.IconTag("Interface\\Icons\\INV_Misc_Globe_01", 13) .. C.gold .. "云端同步与官网|r  " .. C.dim .. "看板 / 助手 / 玩家社区（免费开源）|r", 18, 508, 300, 20, FS_SMALL)
+    local setUrlBox = CreateFrame("EditBox", "CHGoldStatsSettingsUrlBox", settingsFrame)
+    setUrlBox:SetSize(214, 24)
+    setUrlBox:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 326, -504)
+    ShadeInset(setUrlBox, 1, 0.04, 0.05, 0.08, 0.96)
+    ThinBorder(setUrlBox, C.accent[1], C.accent[2], C.accent[3], 0.45)
+    if setUrlBox.SetAutoFocus then setUrlBox:SetAutoFocus(false) end
+    if setUrlBox.SetTextInsets then setUrlBox:SetTextInsets(8, 8, 0, 0) end
+    if setUrlBox.SetFont then pcall(setUrlBox.SetFont, setUrlBox, STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "") end
+    if setUrlBox.SetTextColor then pcall(setUrlBox.SetTextColor, setUrlBox, 0.96, 0.80, 0.30, 1) end
+    setUrlBox:SetText(UI.CLOUD_URL or "https://wow.gangsdk.com")
+    setUrlBox:SetScript("OnTextChanged", function(self, isUser)
+      if isUser then
+        self:SetText(UI.CLOUD_URL or "https://wow.gangsdk.com")
+        if self.HighlightText then self:HighlightText() end
+      end
+    end)
+    setUrlBox:SetScript("OnEditFocusGained", function(self)
+      if self.HighlightText then self:HighlightText() end
+    end)
+    setUrlBox:SetScript("OnMouseDown", function(self)
+      if self.SetFocus then self:SetFocus() end
+      if self.HighlightText then self:HighlightText() end
+    end)
+    setUrlBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    AttachTip(setUrlBox, { C.gold .. "官网地址（点击全选）|r", "按 Ctrl+C 复制到浏览器打开，查看云端看板与下载助手" })
+    PutBtn("cloudInfo", "查看说明", W - 18 - 94, 504, 94, function()
+      UI.ShowCloudInfo()
+    end, { C.gold .. "云端看板与电脑助手说明|r", "了解免费多端同步、自动备份与玩家社区（不读写游戏账号密码）" })
+
+    AddText(settingsFrame, C.dim .. "当前版本 v" .. tostring(DS.VERSION or "") .. " · 官网 wow.gangsdk.com|r", 18, 546, 260, 18, FS_SMALL)
+    AddText(settingsFrame, C.grey .. "同系列：" .. C.gold .. "CH战斗文字|r · " .. C.gold .. "CH专业助手|r" .. C.dim .. "（新手盒子/黑盒工坊搜）|r", 278, 546, W - 296, 18, FS_SMALL, "RIGHT")
   end
   RefreshSettingsUI()
   settingsFrame:Show()
@@ -7087,6 +7120,82 @@ local function TodayBarHoverLines()
   return lines
 end
 
+UI.CLOUD_URL = "https://wow.gangsdk.com"
+
+function UI.ShowCloudInfo()
+  local f = UI._cloudInfoFrame
+  if not f then
+    local W, H = 480, 316
+    f = ModalPanel("CHGoldStatsCloudInfoFrame", W, H, C.gold .. "CH 收支账本 · 云端看板与官网|r", "cloudInfoPos")
+    UI._cloudInfoFrame = f
+    AddText(f, C.white .. "配套免费云端平台已开放，游戏内保持纯本地安全运行：|r", 20, 52, W - 40, 20, FS_SMALL)
+    local items = {
+      { "手机 / 网页随时看账本", "资产趋势、副本统计、仓库库存与战报多端同步" },
+      { "电脑助手自动备份", "仅读写 CHGoldStats.lua 存档，不读账号密码、不注入游戏" },
+      { "玩家交流社区", "分享刷金路线、战报晒单、掉落实测与功能建议" },
+      { "官方挑战联动", "网页端与游戏内进度互通，轻松打卡解锁称号" },
+    }
+    for i, it in ipairs(items) do
+      local y = 80 + (i - 1) * 34
+      local row = CreateFrame("Frame", nil, f)
+      row:SetSize(W - 40, 28)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -y)
+      ShadeInset(row, 0, 0.07, 0.09, 0.14, 0.88)
+      ThinBorder(row, C.border[1], C.border[2], C.border[3], 0.40)
+      AddText(row, C.gold .. "• " .. it[1] .. "|r  " .. C.grey .. it[2] .. "|r", 10, 5, W - 60, 18, FS_SMALL)
+    end
+    AddText(f, C.dim .. "官网地址（点击输入框自动全选，按 Ctrl+C 复制到浏览器打开）：|r", 20, 224, W - 40, 18, FS_SMALL)
+    local urlBox = CreateFrame("EditBox", "CHGoldStatsCloudUrlBox", f)
+    urlBox:SetSize(W - 40, 28)
+    urlBox:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -245)
+    ShadeInset(urlBox, 1, 0.04, 0.05, 0.08, 0.98)
+    ThinBorder(urlBox, C.accent[1], C.accent[2], C.accent[3], 0.65)
+    if urlBox.SetAutoFocus then urlBox:SetAutoFocus(false) end
+    if urlBox.SetTextInsets then urlBox:SetTextInsets(10, 10, 0, 0) end
+    if urlBox.SetFont then pcall(urlBox.SetFont, urlBox, STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_NORMAL or 13, "") end
+    if urlBox.SetTextColor then pcall(urlBox.SetTextColor, urlBox, 0.98, 0.82, 0.30, 1) end
+    urlBox:SetText(UI.CLOUD_URL)
+    urlBox:SetScript("OnTextChanged", function(self, isUser)
+      if isUser then
+        self:SetText(UI.CLOUD_URL)
+        if self.HighlightText then self:HighlightText() end
+      end
+    end)
+    urlBox:SetScript("OnEditFocusGained", function(self)
+      if self.HighlightText then self:HighlightText() end
+    end)
+    urlBox:SetScript("OnMouseDown", function(self)
+      if self.SetFocus then self:SetFocus() end
+      if self.HighlightText then self:HighlightText() end
+    end)
+    urlBox:SetScript("OnEscapePressed", function(self)
+      self:ClearFocus()
+      f:Hide()
+    end)
+    f.urlBox = urlBox
+
+    local btnSel = Button(f, C.gold .. "选中网址|r", 110, 26, function()
+      if urlBox.SetFocus then urlBox:SetFocus() end
+      if urlBox.HighlightText then urlBox:HighlightText() end
+      if DS.Print then
+        DS.Print("官网地址：" .. C.gold .. UI.CLOUD_URL .. "|r（已为你选中，按 Ctrl+C 复制）")
+      end
+    end)
+    btnSel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -104, 12)
+    local btnClose = Button(f, "关闭", 76, 26, function() f:Hide() end)
+    btnClose:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -20, 12)
+  end
+  if f.urlBox then
+    f.urlBox:SetText(UI.CLOUD_URL)
+  end
+  f:Show()
+  if f.urlBox then
+    if f.urlBox.SetFocus then f.urlBox:SetFocus() end
+    if f.urlBox.HighlightText then f.urlBox:HighlightText() end
+  end
+  return f
+end
+
 local function BuildMain()
   main = Panel("CHGoldStatsFrame", UIParent, MAIN_W, MAIN_H)
   if type(UISpecialFrames) == "table" then
@@ -7107,10 +7216,21 @@ local function BuildMain()
     pcall(logoTex.SetTexCoord, logoTex, 0.08, 0.92, 0.08, 0.92)
     ThinBorder(logoBox, C.accent[1], C.accent[2], C.accent[3], 0.75)
   end
-  main.titleText = AddText(main, C.gold .. "CH 收支账本", 50, 15, 290, 24, FS_TITLE)
-  main.todayBar = AddText(main, "", 342, 17, 134, 20, FS_SMALL, "LEFT")
+  main.titleText = AddText(main, C.gold .. "CH 收支账本", 50, 15, 160, 24, FS_TITLE)
+  main.todayBar = AddText(main, "", 216, 17, 180, 20, FS_SMALL, "LEFT")
 
-  -- 顶部全局控制区：角色视角 / 团本CD / 战报 / 设置 / 关闭（统一高清图标 + 激活态高光）
+  -- 顶部全局控制区：云端 / 角色视角 / 团本CD / 战报 / 设置 / 关闭（统一高清图标 + 激活态高光）
+  B.cloud = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_Globe_01", 13) .. L("云端"), 74, 26, function()
+    UI.ShowCloudInfo()
+  end)
+  B.cloud:SetPoint("TOPRIGHT", main, "TOPRIGHT", -432, -14)
+  AttachTip(B.cloud, {
+    C.gold .. "云端看板与官网（免费开源）|r",
+    "手机 / 网页随时看账本、电脑助手自动备份",
+    "玩家交流社区、官方挑战与成就联动",
+    C.dim .. "点击查看详情并复制官网：" .. UI.CLOUD_URL .. "|r",
+  })
+
   B.charScope = Button(main, UI.IconTag("Interface\\Icons\\INV_Helmet_03", 13) .. L("当前角色"), 118, 26, function()
     allChars = not allChars
     if DS.db and DS.db.settings then

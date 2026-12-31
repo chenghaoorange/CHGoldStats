@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.13"
+  return "2.12.15"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -3647,6 +3647,8 @@ function DS.FindItemIDByName(itemName)
   return nil
 end
 
+local InvalidatePriceCaches, InvalidateSoldIndex
+
 -- 将已确认的真实成交单价同步应用到全账号高价值掉落与历史副本记录中，并清除估价缓存
 function DS.ApplyVerifiedSalePrice(itemID, itemName, unitPrice, soldAt)
   local u = math.floor((tonumber(unitPrice) or 0) + 0.5)
@@ -3713,19 +3715,26 @@ function DS.ApplyVerifiedSalePrice(itemID, itemName, unitPrice, soldAt)
   return updated
 end
 
--- 启动/手动同步：为历史中缺少 itemID 的拍卖成功记录补齐 itemID，并刷新对应成交价
+-- 启动/手动同步：为历史中缺少 itemID 的拍卖成功记录补齐 itemID，并按最新成交价单次批量刷新（O(N+M)）
 function DS.SyncSoldPrices()
   if not DS.db then return 0 end
-  local synced = 0
-  local function scanChar(cd)
+  local latest = {}
+  local hasAny = false
+  local nameCache = {}
+  local function scanCharIncomes(cd)
     if type(cd) ~= "table" then return end
     for _, inc in ipairs(cd.incomes or {}) do
       if type(inc) == "table" and inc.kind == "auction" and (tonumber(inc.amount) or 0) > 0 then
         local iname = ExtractAuctionItemName(inc.itemName, inc.detail)
         local iid = tonumber(inc.itemID)
         if not iid and iname then
-          iid = DS.FindItemIDByName(iname)
-          if iid then
+          local cached = nameCache[iname]
+          if cached == nil then
+            cached = DS.FindItemIDByName(iname) or false
+            nameCache[iname] = cached
+          end
+          if cached then
+            iid = cached
             inc.itemID = iid
             inc.itemName = inc.itemName or iname
           end
@@ -3733,15 +3742,74 @@ function DS.SyncSoldPrices()
         if iid then
           local qty = math.max(1, tonumber(inc.qty) or 1)
           local unit = math.floor(tonumber(inc.amount) / qty + 0.5)
-          synced = synced + DS.ApplyVerifiedSalePrice(iid, iname, unit, inc.at)
+          local at = tonumber(inc.at) or 0
+          if unit > 0 then
+            local prev = latest[iid]
+            if not prev or at >= prev.at then
+              latest[iid] = { unit = unit, at = at }
+              hasAny = true
+            end
+          end
         end
       end
     end
   end
   if type(DS.db.chars) == "table" then
-    for _, cd in pairs(DS.db.chars) do scanChar(cd) end
+    for _, cd in pairs(DS.db.chars) do scanCharIncomes(cd) end
   else
-    scanChar(DS.data)
+    scanCharIncomes(DS.data)
+  end
+  if not hasAny then return 0 end
+
+  InvalidatePriceCaches()
+  InvalidateSoldIndex()
+
+  local synced = 0
+  local function applyCharBatch(cd)
+    if type(cd) ~= "table" then return end
+    for _, v in ipairs(cd.valuables or {}) do
+      local vid = tonumber(v.item)
+      local info = vid and latest[vid] or nil
+      if info and not (v.paid and v.paid > 0) and v.from ~= "trade" and v.from ~= "manual" then
+        local n = math.max(1, tonumber(v.n) or 1)
+        if v.price ~= info.unit or v.from ~= "sold" then
+          v.price = info.unit
+          v.v = math.floor(info.unit * n + 0.5)
+          v.from = "sold"
+          synced = synced + 1
+        end
+      end
+    end
+    for _, r in ipairs(cd.runs or {}) do
+      if type(r.items) == "table" then
+        local changed = false
+        local newLoot = 0
+        for _, it in ipairs(r.items) do
+          if type(it) == "table" then
+            local iid = tonumber(it[1])
+            local info = iid and latest[iid] or nil
+            if info then
+              local qty = math.max(1, tonumber(it[2]) or 1)
+              local nv = math.floor(info.unit * qty + 0.5)
+              if tonumber(it[3]) ~= nv then
+                it[3] = nv
+                changed = true
+              end
+            end
+            newLoot = newLoot + (tonumber(it[3]) or 0)
+          end
+        end
+        if changed then
+          r.loot = newLoot
+          synced = synced + 1
+        end
+      end
+    end
+  end
+  if type(DS.db.chars) == "table" then
+    for _, cd in pairs(DS.db.chars) do applyCharBatch(cd) end
+  else
+    applyCharBatch(DS.data)
   end
   if synced > 0 then
     DS.Refresh()
@@ -3787,7 +3855,7 @@ local function InvalidateBankSummary()
   craftRankCache = {}
 end
 
-local function InvalidatePriceCaches(itemID)
+function InvalidatePriceCaches(itemID)
   if itemID then
     local id = tonumber(itemID)
     if id then
@@ -3808,7 +3876,7 @@ local function InvalidatePriceCaches(itemID)
   craftRankCache = {}
 end
 
-local function InvalidateSoldIndex()
+function InvalidateSoldIndex()
   soldIndex = nil
 end
 

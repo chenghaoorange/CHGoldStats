@@ -4,6 +4,21 @@
 
 ---
 
+## v2.12.15（2027-01-01）
+- **修复 `CHGoldStats.lua:3660: attempt to call a nil value` 报错**：
+  - 为 `InvalidatePriceCaches` 与 `InvalidateSoldIndex` 补充前置 `local` 声明，修复 `DS.ApplyVerifiedSalePrice` 在拍卖成交价同步回调时访问到未声明局部变量导致的报错（全文件 AST 扫描确认再无同类隐患）。
+- **性能优化：`DS.SyncSoldPrices()` 重构为 O(N+M) 单次批量同步**：
+  - 按物品 ID 聚合最新一笔真实成交单价并缓存名称查找结果，单次清缓存后一次性批量更新全账号高价值掉落与历史副本记录，消除老玩家历史拍卖笔数增多时的 O(N×M) 重复全表扫描。
+
+---
+
+## v2.12.14（2027-01-01）
+- **插件内合规新增「云端看板与官网」入口**：
+  - 主窗口顶部栏新增「云端」按钮与说明弹窗，介绍免费开源的多端看板、桌面助手自动备份（仅读写 `CHGoldStats.lua`）、玩家社区与官方挑战联动，内置只读可复制官网地址 `https://wow.gangsdk.com`；
+  - 设置页底部新增「云端同步与官网」专属栏，TOC 补充标准 `## X-Website: https://wow.gangsdk.com` 元数据。
+
+---
+
 ## v2.12.13（2027-01-01）
 - **彻底修复「同一副本出本重置后马上重进容易统计成一次」的 3 处连环 Bug**：
   - `DS.Finish(run, quiet, noSaveCD)`：重置结算时禁止把刚清空的旧 CD 重新写回 `data.activeCD`；
