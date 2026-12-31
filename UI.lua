@@ -7113,6 +7113,9 @@ local function BuildMain()
   -- 顶部全局控制区：角色视角 / 团本CD / 战报 / 设置 / 关闭（统一高清图标 + 激活态高光）
   B.charScope = Button(main, UI.IconTag("Interface\\Icons\\INV_Helmet_03", 13) .. L("当前角色"), 118, 26, function()
     allChars = not allChars
+    if DS.db and DS.db.settings then
+      DS.db.settings.allChars = allChars
+    end
     page = 1
     UI.RefreshMain()
   end)
@@ -8008,6 +8011,12 @@ local function BuildMain()
 end
 
 local function EnsureMain()
+  if not UI._allCharsLoaded and DS.db and DS.db.settings then
+    UI._allCharsLoaded = true
+    if type(DS.db.settings.allChars) == "boolean" then
+      allChars = DS.db.settings.allChars
+    end
+  end
   if not main then
     BuildMain()
   end
@@ -8075,6 +8084,12 @@ function UI.Refresh()
   if not DS.db then
     return
   end
+  if not UI._allCharsLoaded and DS.db.settings then
+    UI._allCharsLoaded = true
+    if type(DS.db.settings.allChars) == "boolean" then
+      allChars = DS.db.settings.allChars
+    end
+  end
   EnsureHud()
   UI.UpdateHud()
   pcall(UpdateMinimapBtn)
@@ -8114,6 +8129,9 @@ end
 
 function UI.ResetFilters()
   allChars = false
+  if DS.db and DS.db.settings then
+    DS.db.settings.allChars = false
+  end
   expenseFilter = "all"
   incomeFilter = "all"
   UI.historyFilter = "all"
