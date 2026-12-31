@@ -2200,6 +2200,12 @@ end
 
 local function FarmTip(rec)
   local lines = { UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 13) .. C.gold .. (rec.name or "野外区域") .. "|r  " .. C.dim .. date("%Y-%m-%d %H:%M", rec.at or 0) .. (rec.char and (" · " .. rec.char) or "") .. "|r" }
+  if type(rec.zones) == "table" and #rec.zones > 1 then
+    lines[#lines + 1] = C.blue .. "关联区域：|r" .. C.grey .. table.concat(rec.zones, " · ") .. "|r"
+  end
+  if rec.mobTag and rec.mobTag ~= "" then
+    lines[#lines + 1] = C.blue .. "主要目标：|r" .. C.grey .. rec.mobTag .. "|r"
+  end
   lines[#lines + 1] = string.format("用时 %s  ·  拾取 %d 件", DS.Clock(rec.secs or 0), rec.itemCount or DS.ItemCount(rec))
   lines[#lines + 1] = string.format("直接金币 %s%s|r  ·  物品参考 %s%s|r", C.green, DS.Money(rec.coin or 0, true), C.gold, DS.Money(rec.loot or 0))
   local maxShow = math.min(#(rec.items or {}), 10)
@@ -2654,26 +2660,44 @@ local function ApplyTab()
   if tab == "day" or tab == "week" or tab == "month" then
     UI.lastPeriodTab = tab
   end
-  local cols = COLS[tab]
-  for i = 1, 6 do
-    local col = cols[i] -- 这个页签用不到的列（高价值掉落只有 5 列）：清空、缩到看不见
-    local head = main.headers[i]
-    if main.headerBtns and main.headerBtns[i] then
-      head:ClearAllPoints()
-      head:SetAllPoints(main.headerBtns[i])
-      head:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
-    else
-      ApplyColLayout(head, main.headerBar, col)
-    end
-    for r = 1, ROWS do
-      local cell = rows[r].cells[i]
-      ApplyColLayout(cell, rows[r], col)
-      if not col then
-        cell:SetText("")
+  local isGoals = (tab == "goals")
+  if not isGoals then
+    local cols = COLS[tab]
+    for i = 1, 6 do
+      local col = cols[i]
+      local head = main.headers[i]
+      if main.headerBtns and main.headerBtns[i] then
+        head:ClearAllPoints()
+        head:SetAllPoints(main.headerBtns[i])
+        head:SetJustifyH(col and col.right and "RIGHT" or "LEFT")
+      else
+        ApplyColLayout(head, main.headerBar, col)
+      end
+      for r = 1, ROWS do
+        local cell = rows[r].cells[i]
+        ApplyColLayout(cell, rows[r], col)
+        if not col then
+          cell:SetText("")
+        end
       end
     end
+    RefreshMainHeaderLabels()
   end
-  RefreshMainHeaderLabels()
+  if main.headerBar then main.headerBar:SetShown(not isGoals) end
+  if main.listRule then main.listRule:SetShown(not isGoals) end
+  if main.searchBox then main.searchBox:SetShown(not isGoals) end
+  if main.count then main.count:SetShown(not isGoals) end
+  if main.breakdownBox and isGoals then main.breakdownBox:Hide() end
+  if main.emptyState and isGoals then main.emptyState:Hide() end
+  for r = 1, ROWS do
+    if isGoals then rows[r]:Hide() end
+  end
+  if B.prev then B.prev:SetShown(not isGoals) end
+  if B.next then B.next:SetShown(not isGoals) end
+  if main.pageText then main.pageText:SetShown(not isGoals) end
+  if B.filter and isGoals then B.filter:Hide() end
+  if main.goalPanel then main.goalPanel:SetShown(isGoals) end
+
   local isPeriod = (tab == "day" or tab == "week" or tab == "month")
   for key, b in pairs(tabButtons) do
     SetTabButton(b, key == tab)
@@ -2823,6 +2847,10 @@ local EMPTY_HINTS = {
 }
 
 local function RefreshList()
+  if tab == "goals" then
+    if UI.RefreshGoalPanel then pcall(UI.RefreshGoalPanel) end
+    return
+  end
   local data = DS.data
   local total
   if tab == "history" then
@@ -4065,6 +4093,7 @@ local function RefreshSettingsUI()
   c.epic:SetText("紫装高价值：" .. OnOff(s.epicValuable ~= false))
   c.autoScope:SetText("自动切周期：" .. OnOff(s.autoSwitchScope))
   c.tsHelper:SetText("专业助手：" .. OnOff(s.tradeSkillHelper ~= false))
+  if c.craftRep then c.craftRep:SetText("制造播报：" .. OnOff(s.craftReport == true)) end
   local vg = tonumber(s.valuableGold) or 50
   for _, g in ipairs({ 30, 50, 100, 200 }) do
     Pick(c["val" .. g], vg == g, g .. "金")
@@ -4183,9 +4212,10 @@ local function CloseOtherSubModals(keepKey)
   if keepKey ~= "gph" and UI.gphFrame and UI.gphFrame:IsShown() then UI.gphFrame:Hide() end
   if keepKey ~= "boss" and UI.bossFrame and UI.bossFrame:IsShown() then UI.bossFrame:Hide() end
   if keepKey ~= "raidcd" and UI.raidCDFrame and UI.raidCDFrame:IsShown() then UI.raidCDFrame:Hide() end
+  if keepKey ~= "dropwatch" and UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.dropWatchFrame:Hide() end
 end
 
--- 在分析弹窗（资产 / 配方 / 效率 / 首领纪录 / 团本CD）标题栏右侧挂载一键互切标签
+-- 在分析弹窗（资产 / 配方 / 效率 / 首领纪录 / 团本CD / 掉落监控）标题栏右侧挂载一键互切标签
 local function AttachModalNav(frame, activeKey)
   local items = {
     { key = "bank", label = "资产监控", fn = function() UI.ShowBank() end },
@@ -4193,14 +4223,15 @@ local function AttachModalNav(frame, activeKey)
     { key = "gph", label = "效率排行", fn = function() UI.ShowGphRanking() end },
     { key = "boss", label = "首领纪录", fn = function() UI.ShowBossRecords() end },
     { key = "raidcd", label = "团本CD", fn = function() UI.ShowRaidCDs() end },
+    { key = "dropwatch", label = "掉落监控", fn = function() UI.ShowDropWatch() end },
   }
   for idx, it in ipairs(items) do
     local isCur = (it.key == activeKey)
     local txt = isCur and (C.gold .. it.label .. "|r") or it.label
-    local b = Button(frame, txt, 68, 22, function()
+    local b = Button(frame, txt, 62, 22, function()
       if not isCur then it.fn() end
     end)
-    local rightOff = -48 - (#items - idx) * 72
+    local rightOff = -44 - (#items - idx) * 65
     b:SetPoint("TOPRIGHT", frame, "TOPRIGHT", rightOff, -10)
     if isCur then
       SetTabButton(b, true)
@@ -4296,7 +4327,7 @@ end
 function UI.ShowSettings()
   if not settingsFrame then
     local W, H = 660, 520
-    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", W, H, C.gold .. "CH 收支账本 · 设置|r", "settingsPos")
+    settingsFrame = ModalPanel("CHGoldStatsSettingsFrame", W, H, C.gold .. "CH 收支账本 · 设置|r  " .. C.dim .. "v" .. tostring(DS.VERSION or "") .. "|r", "settingsPos")
 
     local c = {}
     settingsFrame.ctrls = c
@@ -4420,6 +4451,9 @@ function UI.ShowSettings()
         UI.HideTradeSkillHelper()
       end
     end, { C.gold .. "专业技能侧边利润小助手|r", "开启后：打开裁缝/炼金/锻造等专业窗口时，自动在右侧展示当前最高利 Top 5 配方" })
+    PutBtn("craftRep", "", LX, 376, 148, function()
+      s().craftReport = not (s().craftReport == true)
+    end, { C.gold .. "制造完成聊天栏提醒|r", "关闭（默认）：搓绷带/药水/做装备时仅后台静默记账，不在聊天栏刷屏", "开启：制造完成后在聊天栏显示记录的制造成本" })
     Label("高价值阈值：", RX, 162, 80)
     for i, g in ipairs({ 30, 50, 100, 200 }) do
       PutBtn("val" .. g, "", RX + 82 + (i - 1) * 55, 162, 51, function()
@@ -4497,7 +4531,7 @@ function UI.ShowSettings()
         end
       end
     end, { C.red .. "清空当前角色数据|r", "清空副本记录、爆本计时、高价值掉落与花费明细", "需在 6 秒内连续点击两次确认，防止误删" })
-    AddText(settingsFrame, C.dim .. "所有设置即时生效；悬停按钮可查看说明|r", 18, 492, 260, 18, FS_SMALL)
+    AddText(settingsFrame, C.dim .. "当前版本 v" .. tostring(DS.VERSION or "") .. " · 官网 wow.gangsdk.com|r", 18, 492, 260, 18, FS_SMALL)
     AddText(settingsFrame, C.grey .. "同系列：" .. C.gold .. "CH战斗文字|r · " .. C.gold .. "CH专业助手|r" .. C.dim .. "（新手盒子/黑盒工坊搜）|r", 278, 492, W - 296, 18, FS_SMALL, "RIGHT")
   end
   RefreshSettingsUI()
@@ -4556,8 +4590,11 @@ function UI.RefreshMain()
   RefreshTop(DS.data.current)
   local bsAllCached = nil
   if main.totalAssetBtn and main.totalAssetVal and DS.BankSummary then
-    bsAllCached = DS.BankSummary(true) or {}
+    bsAllCached = DS.BankSummary(allChars) or {}
     local totalAll = bsAllCached.totalAssetsValue or 0
+    if main.totalAssetTitle then
+      main.totalAssetTitle:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. C.header .. (allChars and "全号总资产" or "本号总资产") .. "|r")
+    end
     main.totalAssetVal:SetText(C.gold .. DS.MoneyIcon(totalAll, false, 12) .. "|r")
     if main.kpiAssetTrend and DS.AssetTrend then
       local t7 = DS.AssetTrend(7)
@@ -4663,11 +4700,14 @@ function UI.RefreshMain()
   end
   if B.charScope then
     local scopeIco = allChars and UI.IconTag("Interface\\Icons\\INV_Misc_GroupLooking", 13) or UI.IconTag("Interface\\Icons\\INV_Helmet_03", 13)
-    B.charScope.plain = scopeIco .. L(allChars and "全部角色" or "当前角色")
+    local shortMe = (DS.key and DS.DisplayCharName and DS.DisplayCharName(DS.key)) or "本号"
+    B.charScope.plain = scopeIco .. (allChars and L("全号汇总") or ("本号:" .. shortMe))
     SetTabButton(B.charScope, allChars)
   end
   if B.filter then
-    if tab == "history" then
+    if tab == "goals" then
+      B.filter:Hide()
+    elseif tab == "history" then
       local label = UI.HISTORY_LABEL[UI.historyFilter] or "全部"
       B.filter:SetText("筛选：" .. label)
       B.filter:Show()
@@ -4783,7 +4823,7 @@ local function CollectDaySummaryExtra(dayKey)
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for ck, cd in pairs(DS.db.chars) do
       if type(cd) == "table" then
-        local short = ck:match("^([^%-]+)") or ck
+        local short = DS.DisplayCharName and DS.DisplayCharName(ck) or ck
         for _, r in ipairs(cd.runs or {}) do addRun(r, short) end
         for _, f in ipairs(cd.farms or {}) do addFarm(f) end
         for _, tr in ipairs(cd.trades or {}) do addTrade(tr) end
@@ -5690,8 +5730,8 @@ RefreshBankUI = function()
   local bs = DS.BankSummary(useAll, nil, filterKey)
   if bankFrame.charBtn then
     if filterKey then
-      local short = filterKey:match("^([^%-]+)") or filterKey
-      bankFrame.charBtn:SetText("角色：" .. DS.Cut(short, 7))
+      local short = DS.DisplayCharName and DS.DisplayCharName(filterKey) or filterKey
+      bankFrame.charBtn:SetText("角色：" .. DS.Cut(short, 9))
     elseif useAll then
       bankFrame.charBtn:SetText("角色：全部角色")
     else
@@ -5964,9 +6004,9 @@ function UI.ShowBank()
       RefreshBankUI()
     end
     bankFrame.sortHeaders = {
-      MakeSortHeader(bankFrame, "物品", 18, 120, 212, false, function() toggleBankSort(1) end),
-      MakeSortHeader(bankFrame, "库存(银/邮)", 234, 120, 82, true, function() toggleBankSort(2) end),
-      MakeSortHeader(bankFrame, "当前单价", 320, 120, 160, true, function() toggleBankSort(3) end),
+      MakeSortHeader(bankFrame, "物品", 18, 120, 260, false, function() toggleBankSort(1) end),
+      MakeSortHeader(bankFrame, "库存(银/邮)", 282, 120, 82, true, function() toggleBankSort(2) end),
+      MakeSortHeader(bankFrame, "当前单价", 368, 120, 112, true, function() toggleBankSort(3) end),
       MakeSortHeader(bankFrame, "增减/波动", 484, 120, 118, true, function() toggleBankSort(4) end),
       MakeSortHeader(bankFrame, "总值", 606, 120, 96, true, function() toggleBankSort(5) end),
     }
@@ -5992,9 +6032,9 @@ function UI.ShowBank()
       row.icon:SetPoint("BOTTOMRIGHT", icoBox, "BOTTOMRIGHT", -1, 1)
       pcall(row.icon.SetTexCoord, row.icon, 0.08, 0.92, 0.08, 0.92)
       row.iconEdges = ThinBorder(icoBox, 0.55, 0.60, 0.70, 0.85)
-      row.name = AddText(row, "", 28, 3, 186, 18, FS_SMALL)
-      row.qty = AddText(row, "", 216, 3, 84, 18, FS_SMALL, "RIGHT")
-      row.unit = AddText(row, "", 304, 3, 158, 18, FS_SMALL, "RIGHT")
+      row.name = AddText(row, "", 28, 3, 234, 18, FS_SMALL)
+      row.qty = AddText(row, "", 264, 3, 84, 18, FS_SMALL, "RIGHT")
+      row.unit = AddText(row, "", 352, 3, 110, 18, FS_SMALL, "RIGHT")
       row.chgBg = row:CreateTexture(nil, "BORDER")
       row.chgBg:SetPoint("TOPLEFT", row, "TOPLEFT", 482, -2)
       row.chgBg:SetSize(102, 20)
@@ -6038,7 +6078,7 @@ end
 function UI.ShowCraftProfit()
   local f = UI.craftFrame
   if not f then
-    f = ModalPanel("CHGoldStatsCraftProfitFrame", 720, 446, C.gold .. "配方利润榜|r", "craftProfitPos")
+    f = ModalPanel("CHGoldStatsCraftProfitFrame", 820, 446, C.gold .. "配方利润榜|r", "craftProfitPos")
     AttachModalNav(f, "craft")
     f.page = 1
     f.onlyProfit = true
@@ -6050,8 +6090,8 @@ function UI.ShowCraftProfit()
       f.page = math.max(1, f.page + step)
       f.Refresh()
     end)
-    f.summary = AddText(f, "", 18, 48, 286, 20, FS_SMALL)
-    f.searchBox = CreateSearchBox(f, 310, 47, 174, "搜索配方...", function(q)
+    f.summary = AddText(f, "", 18, 48, 300, 20, FS_SMALL)
+    f.searchBox = CreateSearchBox(f, 340, 47, 220, "搜索配方...", function(q)
       f.query = q
       f.page = 1
       f.Refresh()
@@ -6068,7 +6108,7 @@ function UI.ShowCraftProfit()
       f.Refresh()
     end)
     f.toggleProfit:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
-    Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
+    Rule(f, 18, 76, 784, C.border[1], C.border[2], C.border[3], 0.35)
 
     local function toggleCraftSort(col)
       if f.sortCol == col then
@@ -6081,19 +6121,19 @@ function UI.ShowCraftProfit()
       f.Refresh()
     end
     f.sortHeaders = {
-      MakeSortHeader(f, "配方成品", 22, 82, 200, false, function() toggleCraftSort(1) end),
-      MakeSortHeader(f, "材料成本", 226, 82, 108, true, function() toggleCraftSort(2) end),
-      MakeSortHeader(f, "AH最新价", 340, 82, 108, true, function() toggleCraftSort(3) end),
-      MakeSortHeader(f, "扣5%净利", 454, 82, 114, true, function() toggleCraftSort(4) end),
-      MakeSortHeader(f, "利润率", 574, 82, 114, true, function() toggleCraftSort(5) end),
+      MakeSortHeader(f, "配方成品", 22, 82, 336, false, function() toggleCraftSort(1) end),
+      MakeSortHeader(f, "材料成本", 362, 82, 108, true, function() toggleCraftSort(2) end),
+      MakeSortHeader(f, "AH最新价", 476, 82, 108, true, function() toggleCraftSort(3) end),
+      MakeSortHeader(f, "扣5%净利", 590, 82, 108, true, function() toggleCraftSort(4) end),
+      MakeSortHeader(f, "利润率", 704, 82, 86, true, function() toggleCraftSort(5) end),
     }
-    Rule(f, 18, 102, 684, C.border[1], C.border[2], C.border[3], 0.25)
+    Rule(f, 18, 102, 784, C.border[1], C.border[2], C.border[3], 0.25)
 
     f.rows = {}
     local CRAFT_ROWS = 10
     for i = 1, CRAFT_ROWS do
       local row = CreateFrame("Frame", nil, f)
-      row:SetSize(684, 28)
+      row:SetSize(784, 28)
       row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
       row:EnableMouse(true)
       row:SetScript("OnMouseUp", function(_, btn)
@@ -6106,11 +6146,11 @@ function UI.ShowCraftProfit()
       row.bar:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -2)
       row.bar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 2)
       row.bar:Hide()
-      row.name = AddText(row, "", 4, 4, 200, 20, FS_BODY)
-      row.cost = AddText(row, "", 208, 4, 108, 20, FS_BODY, "RIGHT")
-      row.sell = AddText(row, "", 322, 4, 108, 20, FS_BODY, "RIGHT")
-      row.profit = AddText(row, "", 436, 4, 114, 20, FS_BODY, "RIGHT")
-      row.margin = AddText(row, "", 556, 4, 114, 20, FS_BODY, "RIGHT")
+      row.name = AddText(row, "", 4, 4, 336, 20, FS_BODY)
+      row.cost = AddText(row, "", 344, 4, 108, 20, FS_BODY, "RIGHT")
+      row.sell = AddText(row, "", 458, 4, 108, 20, FS_BODY, "RIGHT")
+      row.profit = AddText(row, "", 572, 4, 108, 20, FS_BODY, "RIGHT")
+      row.margin = AddText(row, "", 686, 4, 86, 20, FS_BODY, "RIGHT")
       AttachTip(row, function()
         local it = row.item
         if not it then return nil end
@@ -6138,7 +6178,7 @@ function UI.ShowCraftProfit()
       end)
       f.rows[i] = row
     end
-    f.empty = AddText(f, C.dim .. "暂无配方数据（打开专业窗口并扫描 AH 后自动计算）", 18, 230, 684, 24, FS_SMALL, "CENTER")
+    f.empty = AddText(f, C.dim .. "暂无配方数据（打开专业窗口并扫描 AH 后自动计算）", 18, 230, 784, 24, FS_SMALL, "CENTER")
     f.prevBtn = Button(f, "上一页", 64, 24, function()
       f.page = math.max(1, f.page - 1)
       f.Refresh()
@@ -6219,7 +6259,7 @@ function UI.ShowCraftProfit()
           row.profit:SetText(pc .. DS.Money(it.profit, true) .. "|r")
           row.margin:SetText(string.format("%s%.1f%%|r", pc, it.margin or 0))
           local ratio = math.min(1, math.abs(it.profit) / maxP)
-          row.bar:SetWidth(math.max(2, math.floor(684 * ratio)))
+          row.bar:SetWidth(math.max(2, math.floor(784 * ratio)))
           if it.profit >= 0 then
             row.bar:SetColorTexture(0.25, 0.80, 0.35, 0.14)
           else
@@ -6519,7 +6559,7 @@ end
 function UI.ShowGphRanking()
   local f = UI.gphFrame
   if not f then
-    f = ModalPanel("CHGoldStatsGphFrame", 720, 446, C.gold .. "刷金效率排行|r", "gphRankPos")
+    f = ModalPanel("CHGoldStatsGphFrame", 780, 446, C.gold .. "刷金效率排行|r", "gphRankPos")
     AttachModalNav(f, "gph")
     f.page = 1
     f.allScope = false
@@ -6536,7 +6576,7 @@ function UI.ShowGphRanking()
       f.Refresh()
     end)
     f.scopeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -18, -46)
-    Rule(f, 18, 76, 684, C.border[1], C.border[2], C.border[3], 0.35)
+    Rule(f, 18, 76, 744, C.border[1], C.border[2], C.border[3], 0.35)
 
     local function toggleGphSort(col)
       if f.sortCol == col then
@@ -6550,19 +6590,19 @@ function UI.ShowGphRanking()
     end
     f.sortHeaders = {
       MakeSortHeader(f, "类型", 22, 82, 48, false, function() toggleGphSort(1) end),
-      MakeSortHeader(f, "副本 / 野外地图", 74, 82, 186, false, function() toggleGphSort(2) end),
-      MakeSortHeader(f, "次数", 264, 82, 48, true, function() toggleGphSort(3) end),
-      MakeSortHeader(f, "总用时", 318, 82, 90, true, function() toggleGphSort(4) end),
-      MakeSortHeader(f, "保底每小时", 414, 82, 128, true, function() toggleGphSort(5) end),
-      MakeSortHeader(f, "预估每小时(含掉落)", 548, 82, 148, true, function() toggleGphSort(6) end),
+      MakeSortHeader(f, "副本 / 野外地图", 74, 82, 246, false, function() toggleGphSort(2) end),
+      MakeSortHeader(f, "次数", 324, 82, 48, true, function() toggleGphSort(3) end),
+      MakeSortHeader(f, "总用时", 378, 82, 90, true, function() toggleGphSort(4) end),
+      MakeSortHeader(f, "保底每小时", 474, 82, 128, true, function() toggleGphSort(5) end),
+      MakeSortHeader(f, "预估每小时(含掉落)", 608, 82, 148, true, function() toggleGphSort(6) end),
     }
-    Rule(f, 18, 102, 684, C.border[1], C.border[2], C.border[3], 0.25)
+    Rule(f, 18, 102, 744, C.border[1], C.border[2], C.border[3], 0.25)
 
     f.rows = {}
     local GPH_ROWS = 10
     for i = 1, GPH_ROWS do
       local row = CreateFrame("Frame", nil, f)
-      row:SetSize(684, 28)
+      row:SetSize(744, 28)
       row:SetPoint("TOPLEFT", f, "TOPLEFT", 18, -(106 + (i - 1) * 29))
       row:EnableMouse(true)
       row:SetScript("OnMouseUp", function(_, btn)
@@ -6576,11 +6616,11 @@ function UI.ShowGphRanking()
       row.bar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 2)
       row.bar:Hide()
       row.kind = AddText(row, "", 4, 4, 48, 20, FS_SMALL)
-      row.name = AddText(row, "", 56, 4, 186, 20, FS_BODY)
-      row.cnt = AddText(row, "", 246, 4, 48, 20, FS_BODY, "RIGHT")
-      row.secs = AddText(row, "", 300, 4, 90, 20, FS_BODY, "RIGHT")
-      row.gph = AddText(row, "", 396, 4, 128, 20, FS_BODY, "RIGHT")
-      row.estGph = AddText(row, "", 530, 4, 148, 20, FS_BODY, "RIGHT")
+      row.name = AddText(row, "", 56, 4, 246, 20, FS_BODY)
+      row.cnt = AddText(row, "", 306, 4, 48, 20, FS_BODY, "RIGHT")
+      row.secs = AddText(row, "", 360, 4, 90, 20, FS_BODY, "RIGHT")
+      row.gph = AddText(row, "", 456, 4, 128, 20, FS_BODY, "RIGHT")
+      row.estGph = AddText(row, "", 590, 4, 148, 20, FS_BODY, "RIGHT")
       AttachTip(row, function()
         local r = row.item
         if not r then return nil end
@@ -6661,7 +6701,7 @@ function UI.ShowGphRanking()
           row.gph:SetText(DS.Gold(r.gph) .. "/h")
           row.estGph:SetText(C.gold .. DS.Gold(r.estGph) .. "/h|r")
           local ratio = math.min(1, (r.estGph or 0) / maxG)
-          row.bar:SetWidth(math.max(2, math.floor(684 * ratio)))
+          row.bar:SetWidth(math.max(2, math.floor(784 * ratio)))
           row.bar:SetColorTexture(0.28, 0.78, 0.45, 0.14)
           row.bar:Show()
           row:Show()
@@ -6958,17 +6998,34 @@ local function BuildMain()
     pcall(logoTex.SetTexCoord, logoTex, 0.08, 0.92, 0.08, 0.92)
     ThinBorder(logoBox, C.accent[1], C.accent[2], C.accent[3], 0.75)
   end
-  AddText(main, C.gold .. "CH 收支账本", 50, 15, 130, 24, FS_TITLE)
-  main.todayBar = AddText(main, "", 186, 17, 210, 20, FS_SMALL, "LEFT")
+  main.titleText = AddText(main, C.gold .. "CH 收支账本", 50, 15, 290, 24, FS_TITLE)
+  main.todayBar = AddText(main, "", 342, 17, 134, 20, FS_SMALL, "LEFT")
 
   -- 顶部全局控制区：角色视角 / 团本CD / 战报 / 设置 / 关闭（统一高清图标 + 激活态高光）
-  B.charScope = Button(main, UI.IconTag("Interface\\Icons\\INV_Helmet_03", 13) .. L("当前角色"), 98, 26, function()
+  B.charScope = Button(main, UI.IconTag("Interface\\Icons\\INV_Helmet_03", 13) .. L("当前角色"), 118, 26, function()
     allChars = not allChars
     page = 1
     UI.RefreshMain()
   end)
   B.charScope:SetPoint("TOPRIGHT", main, "TOPRIGHT", -310, -14)
-  AttachTip(B.charScope, { C.gold .. "切换统计视角|r", "当前角色 / 全部角色汇总" })
+  AttachTip(B.charScope, function()
+    local lines = { C.gold .. "切换统计视角|r", "当前：" .. (allChars and (C.green .. "全号汇总|r") or (C.white .. "当前角色|r")) }
+    local cl = DS.BankCharList and DS.BankCharList() or {}
+    if #cl > 0 then
+      lines[#lines + 1] = C.dim .. "已识别角色：|r"
+      for _, c in ipairs(cl) do
+        local rm = ""
+        if DS.SplitCharKey then
+          local _, r = DS.SplitCharKey(c.key)
+          rm = r or ""
+        end
+        local tag = c.isCur and (C.green .. " [当前]|r") or ""
+        local rmTxt = (rm ~= "") and (C.dim .. " (" .. rm .. ")|r") or ""
+        lines[#lines + 1] = "  " .. tostring(c.name or c.key) .. rmTxt .. tag
+      end
+    end
+    return lines
+  end)
 
   B.raidCD = Button(main, UI.IconTag("Interface\\Icons\\INV_Helmet_06", 13) .. L("团本CD"), 84, 26, function()
     UI.ShowRaidCDs()
@@ -7018,7 +7075,7 @@ local function BuildMain()
     tb:SetHeight(2)
     tb:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.85)
   end
-  AddText(main.totalAssetBtn, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. C.header .. "全号总资产|r", 12, 9, 144, 18, FS_SMALL)
+  main.totalAssetTitle = AddText(main.totalAssetBtn, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. C.header .. "本号总资产|r", 12, 9, 144, 18, FS_SMALL)
   main.kpiAssetTrend = AddText(main.totalAssetBtn, "", 158, 9, 114, 18, FS_SMALL, "RIGHT")
   main.totalAssetVal = AddText(main.totalAssetBtn, "", 12, 31, 260, 28, FS_BIG, "LEFT")
   main.assetBarTrack = CreateFrame("Frame", nil, main.totalAssetBtn)
@@ -7472,9 +7529,9 @@ local function BuildMain()
     tabButtons[key] = b
     return b
   end
-  B.tabHistory = AddTab("history", UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 13) .. L("历史"), 84, 20)
-  B.tabSummary = AddTab("summary", UI.IconTag("Interface\\Icons\\INV_Misc_Key_14", 13) .. L("副本"), 84, 107)
-  B.tabPeriod = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 13) .. L("周期"), 84, Y.H_TAB, function()
+  B.tabHistory = AddTab("history", UI.IconTag("Interface\\Icons\\INV_Misc_Map_01", 12) .. L("历史"), 76, 20)
+  B.tabSummary = AddTab("summary", UI.IconTag("Interface\\Icons\\INV_Misc_Key_14", 12) .. L("副本"), 76, 99)
+  B.tabPeriod = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 12) .. L("周期"), 76, Y.H_TAB, function()
     local target = UI.lastPeriodTab or "day"
     if tab ~= target then
       tab = target
@@ -7482,7 +7539,7 @@ local function BuildMain()
       UI.RefreshMain()
     end
   end)
-  B.tabPeriod:SetPoint("TOPLEFT", main, "TOPLEFT", 194, -Y.TAB)
+  B.tabPeriod:SetPoint("TOPLEFT", main, "TOPLEFT", 178, -Y.TAB)
   do
     local bar = B.tabPeriod:CreateTexture(nil, "OVERLAY")
     bar:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.95)
@@ -7511,13 +7568,18 @@ local function BuildMain()
   AddPeriodSub("week", "按周", 286)
   AddPeriodSub("month", "按月", 334)
 
-  AddTab("incomes", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 13) .. L("收入"), 84, 281)
-  AddTab("expenses", UI.IconTag("Interface\\Icons\\Trade_BlackSmithing", 13) .. L("花费"), 84, 368)
-  AddTab("trades", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_05", 13) .. L("交易"), 84, 455)
-  AddTab("valuables", UI.IconTag("Interface\\Icons\\INV_Misc_Gem_01", 13) .. L("掉落"), 84, 542)
-  AddTab("auction", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_17", 13) .. L("拍卖"), 84, 629)
-  AddTab("farms", UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 13) .. L("野外"), 84, 716)
-  AddTab("raid", UI.IconTag("Interface\\Icons\\INV_Misc_Bone_Skull_02", 13) .. L("首领"), 87, 803)
+  AddTab("incomes", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 12) .. L("收入"), 76, 257)
+  AddTab("expenses", UI.IconTag("Interface\\Icons\\Trade_BlackSmithing", 12) .. L("花费"), 76, 336)
+  AddTab("trades", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_05", 12) .. L("交易"), 76, 415)
+  AddTab("valuables", UI.IconTag("Interface\\Icons\\INV_Misc_Gem_01", 12) .. L("掉落"), 76, 494)
+  AddTab("auction", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_17", 12) .. L("拍卖"), 76, 573)
+  AddTab("farms", UI.IconTag("Interface\\Icons\\INV_Misc_Herb_07", 12) .. L("野外"), 76, 652)
+  AddTab("raid", UI.IconTag("Interface\\Icons\\INV_Misc_Bone_Skull_02", 12) .. L("首领"), 76, 731)
+  AddTab("goals", UI.IconTag("Interface\\Icons\\INV_Misc_Trophy_Argent", 12) .. L("挑战"), 80, 810)
+  if UI.BuildGoalPanel then
+    main.goalPanel = UI.BuildGoalPanel(main, 20, Y.COUNT - 2, 870, 392)
+    if main.goalPanel then main.goalPanel:Hide() end
+  end
   main.searchBox = CreateSearchBox(main, 20, Y.COUNT - 1, 210, "搜索名称 / 物品...", function(q)
     if (UI.mainQuery or "") ~= q then
       UI.mainQuery = q
@@ -7554,6 +7616,10 @@ local function BuildMain()
 
   -- 列表的表头和行（表头支持左键点击排序）。主窗口支持鼠标滚轮上下翻页
   BindWheelPaging(main, function(step)
+    if tab == "goals" then
+      if UI.GoalPanelStepPage then UI.GoalPanelStepPage(step) end
+      return
+    end
     page = math.max(1, page + step)
     UI.RefreshMain()
   end)
@@ -7577,7 +7643,7 @@ local function BuildMain()
     main.headerBtns[i] = hb
     main.headers[i] = fs
   end
-  Rule(main, 20, Y.LIST_HEAD + ROW_H - 2, MAIN_W - 40)
+  main.listRule = Rule(main, 20, Y.LIST_HEAD + ROW_H - 2, MAIN_W - 40)
   for i = 1, ROWS do
     local row = CreateFrame("Button", nil, main)
     row:SetSize(MAIN_W - 40, ROW_H)
@@ -7785,43 +7851,49 @@ local function BuildMain()
   AttachTip(B.filter, { C.gold .. "快速筛选 / 排序|r", "左键：循环切换类别或时段", "右键：一键重置回「全部」" })
   B.filter:Hide()
 
-  -- 底部栏：左侧翻页 + 精简手势指引，右侧带图标直达四大分析工具（资产 / 配方 / 效率 / 首领纪录）
-  B.prev = Button(main, "上一页", 72, 28, function()
+  -- 底部栏：左侧翻页 + 精简手势指引，右侧带图标直达五大分析工具（资产 / 配方 / 效率 / 首领纪录 / 掉落监控）
+  B.prev = Button(main, "上一页", 70, 28, function()
     page = page - 1
     UI.RefreshMain()
   end)
   B.prev:SetPoint("TOPLEFT", main, "TOPLEFT", 20, -Y.BOTTOM)
-  main.pageText = AddText(main, "", 96, Y.BOTTOM + 5, 54, 20, FS_SMALL, "CENTER")
-  B.next = Button(main, "下一页", 72, 28, function()
+  main.pageText = AddText(main, "", 94, Y.BOTTOM + 5, 50, 20, FS_SMALL, "CENTER")
+  B.next = Button(main, "下一页", 70, 28, function()
     page = page + 1
     UI.RefreshMain()
   end)
-  B.next:SetPoint("TOPLEFT", main, "TOPLEFT", 154, -Y.BOTTOM)
-  AddText(main, C.dim .. "滚轮翻页 · 左键看详情 · Shift+右键删|r", 234, Y.BOTTOM + 5, 252, 20, FS_SMALL)
+  B.next:SetPoint("TOPLEFT", main, "TOPLEFT", 148, -Y.BOTTOM)
+  AddText(main, C.dim .. "滚轮翻页 · 左键详情 · Shift+右键删|r", 226, Y.BOTTOM + 5, 198, 20, FS_SMALL)
 
-  B.bank = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. L("资产监控"), 96, 28, function()
+  B.bank = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_Bag_10", 13) .. L("资产监控"), 90, 28, function()
     UI.ShowBank()
   end)
-  B.bank:SetPoint("TOPLEFT", main, "TOPLEFT", 494, -Y.BOTTOM)
+  B.bank:SetPoint("TOPLEFT", main, "TOPLEFT", 428, -Y.BOTTOM)
   AttachTip(B.bank, BankHoverLines)
 
-  B.craftProfit = Button(main, UI.IconTag("Interface\\Icons\\Trade_Alchemy", 13) .. L("配方利润"), 96, 28, function()
+  B.craftProfit = Button(main, UI.IconTag("Interface\\Icons\\Trade_Alchemy", 13) .. L("配方利润"), 90, 28, function()
     UI.ShowCraftProfit()
   end)
-  B.craftProfit:SetPoint("TOPLEFT", main, "TOPLEFT", 594, -Y.BOTTOM)
+  B.craftProfit:SetPoint("TOPLEFT", main, "TOPLEFT", 522, -Y.BOTTOM)
   AttachTip(B.craftProfit, { C.gold .. "配方制造利润榜|r", "材料成本 vs 拍卖行一口价（扣 5% 手续费净利）" })
 
-  B.gphRank = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 13) .. L("效率排行"), 96, 28, function()
+  B.gphRank = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 13) .. L("效率排行"), 90, 28, function()
     UI.ShowGphRanking()
   end)
-  B.gphRank:SetPoint("TOPLEFT", main, "TOPLEFT", 694, -Y.BOTTOM)
+  B.gphRank:SetPoint("TOPLEFT", main, "TOPLEFT", 616, -Y.BOTTOM)
   AttachTip(B.gphRank, { C.gold .. "刷金效率排行|r", "横向对比各副本与野外 Farm 每小时收益" })
 
-  B.bossRank = Button(main, "|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:13:13:0:0|t " .. L("首领纪录"), 96, 28, function()
+  B.bossRank = Button(main, "|TInterface\\TargetingFrame\\UI-TargetingFrame-Skull:13:13:0:0|t " .. L("首领纪录"), 90, 28, function()
     UI.ShowBossRecords()
   end)
-  B.bossRank:SetPoint("TOPLEFT", main, "TOPLEFT", 794, -Y.BOTTOM)
+  B.bossRank:SetPoint("TOPLEFT", main, "TOPLEFT", 710, -Y.BOTTOM)
   AttachTip(B.bossRank, { C.gold .. "首领最快纪录榜|r", "查看全首领最快击杀纪录与累计击杀数" })
+
+  B.dropWatch = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_Rune_06", 13) .. L("掉落监控"), 90, 28, function()
+    UI.ShowDropWatch()
+  end)
+  B.dropWatch:SetPoint("TOPLEFT", main, "TOPLEFT", 804, -Y.BOTTOM)
+  AttachTip(B.dropWatch, { C.gold .. "物品掉落率监控|r", "自定义监控任意物品：实时统计击杀、掉落、掉率与每小时效率" })
 
   ApplyTab()
 end
@@ -7872,6 +7944,20 @@ function UI.ResetPos()
     main:ClearAllPoints()
     main:SetPoint("CENTER", UIParent, "CENTER", 0, 40)
   end
+  if DS.db and DS.db.settings then
+    DS.db.settings.dropWatchPos = nil
+  end
+  if _G.CHGoldStatsDropWatchHUD and not InCombat() then
+    _G.CHGoldStatsDropWatchHUD:ClearAllPoints()
+    _G.CHGoldStatsDropWatchHUD:SetPoint("TOP", UIParent, "TOP", 0, -140)
+  end
+  if DS.db and DS.db.settings then
+    DS.db.settings.goalHudPos = nil
+  end
+  if _G.CHGoldStatsGoalHUD and not InCombat() then
+    _G.CHGoldStatsGoalHUD:ClearAllPoints()
+    _G.CHGoldStatsGoalHUD:SetPoint("TOP", UIParent, "TOP", 0, -82)
+  end
   DS.Refresh()
 end
 
@@ -7883,6 +7969,28 @@ function UI.Refresh()
   EnsureHud()
   UI.UpdateHud()
   pcall(UpdateMinimapBtn)
+  if UI.RefreshDropWatchHUD then
+    pcall(UI.RefreshDropWatchHUD)
+  end
+  if UI.RefreshGoalHUD then
+    pcall(UI.RefreshGoalHUD)
+  end
+  if tabButtons and tabButtons.goals and DS.GoalStats then
+    local gst = DS.GoalStats()
+    local ost = DS.OfficialGoalStats and DS.OfficialGoalStats() or { active = 0 }
+    local totAct = (gst.active or 0) + (ost.active or 0)
+    local gIco = UI.IconTag("Interface\\Icons\\INV_Misc_Trophy_Argent", 12)
+    tabButtons.goals:SetText(totAct > 0 and string.format("%s挑战(%d)", gIco, totAct) or (gIco .. L("挑战")))
+  end
+  if main and main.titleText then
+    local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
+    if eq and eq.title ~= "" then
+      local qc = (DS.QUALITY_HEX and DS.QUALITY_HEX[eq.quality]) or C.gold
+      main.titleText:SetText(C.gold .. "CH 收支账本|r " .. qc .. "【" .. eq.title .. "】|r")
+    else
+      main.titleText:SetText(C.gold .. "CH 收支账本|r")
+    end
+  end
   if main and main:IsShown() then
     UI.RefreshMain()
   end
@@ -8160,6 +8268,1889 @@ if not tooltipHooked then
     end)
   end
 end
+
+-- ---------------------------------------------------------------------------
+-- 物品掉落率监控（Drop Watch）：独立悬浮追踪卡片栈 + 极简管理弹窗
+-- 使用 do...end 作用域包裹，严控顶层 local 数量不超过 Lua 5.1 上限 200
+-- ---------------------------------------------------------------------------
+(function()
+local DW_CARD_W, DW_CARD_H, DW_CARD_GAP, DW_ROWS = 356, 46, 4, 8
+local dwHudRoot, dwBagMenuFrame
+local dwHudCards, dwState = {}, { page = 1 }
+
+local function DWFormatClock(secs)
+  local s = math.max(0, math.floor(tonumber(secs) or 0))
+  local h = math.floor(s / 3600)
+  local m = math.floor((s % 3600) / 60)
+  local sec = s % 60
+  if h > 0 then
+    return string.format("%d:%02d:%02d", h, m, sec)
+  end
+  return string.format("%02d:%02d", m, sec)
+end
+
+local function DWRedBtn(parent, text, w, h, onClick)
+  local b = CreateFrame("Button", nil, parent)
+  b:SetSize(w or 46, h or 20)
+  local bg = b:CreateTexture(nil, "BACKGROUND")
+  bg:SetAllPoints()
+  bg:SetColorTexture(0.56, 0.08, 0.08, 0.92)
+  b.bg = bg
+  local hi = b:CreateTexture(nil, "HIGHLIGHT")
+  hi:SetAllPoints()
+  hi:SetColorTexture(0.85, 0.22, 0.16, 0.35)
+  ThinBorder(b, 0.78, 0.62, 0.28, 0.85)
+  local fs = b:CreateFontString(nil, "OVERLAY")
+  fs:SetAllPoints()
+  fs:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "OUTLINE")
+  fs:SetJustifyH("CENTER")
+  fs:SetJustifyV("MIDDLE")
+  fs:SetTextColor(1, 0.88, 0.38, 1)
+  fs:SetText(text)
+  b.label = fs
+  b:SetScript("OnClick", function()
+    if onClick then onClick() end
+  end)
+  return b
+end
+
+local function EnsureDropWatchHUD()
+  if dwHudRoot then return dwHudRoot end
+  local f = CreateFrame("Frame", "CHGoldStatsDropWatchHUD", UIParent)
+  f:SetSize(DW_CARD_W, DW_CARD_H)
+  f:SetFrameStrata("MEDIUM")
+  f:SetClampedToScreen(true)
+  f:EnableMouse(true)
+  f:SetMovable(true)
+  f:RegisterForDrag("LeftButton")
+  f:SetScript("OnDragStart", function(self) self:StartMoving() end)
+  f:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    local point, _, relPoint, x, y = self:GetPoint(1)
+    if DS.db and DS.db.settings then
+      DS.db.settings.dropWatchPos = { point = point or "CENTER", relPoint = relPoint or "CENTER", x = x or 0, y = y or 0 }
+    end
+  end)
+  local pos = DS.db and DS.db.settings and DS.db.settings.dropWatchPos
+  if type(pos) == "table" and pos.point then
+    f:SetPoint(pos.point, UIParent, pos.relPoint or pos.point, pos.x or 0, pos.y or 0)
+  else
+    f:SetPoint("TOP", UIParent, "TOP", 0, -140)
+  end
+  dwHudRoot = f
+  return f
+end
+
+local function EnsureDWCard(idx)
+  if dwHudCards[idx] then return dwHudCards[idx] end
+  local root = EnsureDropWatchHUD()
+  local card = CreateFrame("Frame", nil, root)
+  card:SetSize(DW_CARD_W, DW_CARD_H)
+  card:SetPoint("TOPLEFT", root, "TOPLEFT", 0, -((idx - 1) * (DW_CARD_H + DW_CARD_GAP)))
+  card:EnableMouse(true)
+  card:RegisterForDrag("LeftButton")
+  card:SetScript("OnDragStart", function() root:StartMoving() end)
+  card:SetScript("OnDragStop", function()
+    root:StopMovingOrSizing()
+    local point, _, relPoint, x, y = root:GetPoint(1)
+    if DS.db and DS.db.settings then
+      DS.db.settings.dropWatchPos = { point = point or "CENTER", relPoint = relPoint or "CENTER", x = x or 0, y = y or 0 }
+    end
+  end)
+  ShadeInset(card, 0, 0.055, 0.065, 0.095, 0.90)
+  ThinBorder(card, 0.48, 0.50, 0.56, 0.72)
+
+  -- 左侧紧凑大图标（左键点击查看装备属性）
+  local iconBtn = CreateFrame("Button", nil, card)
+  iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -8)
+  iconBtn:SetSize(30, 30)
+  local iconTex = iconBtn:CreateTexture(nil, "ARTWORK")
+  iconTex:SetAllPoints()
+  card.iconTex = iconTex
+  iconBtn:SetScript("OnClick", function()
+    if card.itemID then OpenItemPopup(card.itemID) end
+  end)
+  card.iconBtn = iconBtn
+
+  -- 第 1 行：物品名 + 耗时（超精简不重复）
+  card.titleLine = AddText(card, "", 44, 6, 198, 17, FS_SMALL)
+
+  -- 右侧迷你按钮：收/展、停/续、重、删、×（关闭仅隐藏不删数据）
+  card.btnFold = DWRedBtn(card, "收", 20, 17, function()
+    if card.entryID then
+      local e = DS.FindDropWatch and DS.FindDropWatch(card.entryID)
+      if e then
+        e.collapsed = not e.collapsed
+        UI.RefreshDropWatchHUD()
+      end
+    end
+  end)
+  card.btnFold.bg:SetColorTexture(0.14, 0.19, 0.28, 0.92)
+  card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -94, -6)
+
+  card.btnPause = DWRedBtn(card, "停", 20, 17, function()
+    if card.entryID then
+      DS.ToggleDropWatchPause(card.entryID)
+      UI.RefreshDropWatchHUD()
+      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+    end
+  end)
+  card.btnPause:SetPoint("TOPRIGHT", card, "TOPRIGHT", -72, -6)
+
+  card.btnReset = DWRedBtn(card, "重", 20, 17, function()
+    if card.entryID then
+      DS.ResetDropWatch(card.entryID)
+      UI.RefreshDropWatchHUD()
+      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+    end
+  end)
+  card.btnReset:SetPoint("TOPRIGHT", card, "TOPRIGHT", -50, -6)
+
+  card.btnDel = DWRedBtn(card, "删", 20, 17, function()
+    if card.entryID then
+      DS.RemoveDropWatch(card.entryID)
+      UI.RefreshDropWatchHUD()
+      if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+    end
+  end)
+  card.btnDel:SetPoint("TOPRIGHT", card, "TOPRIGHT", -28, -6)
+
+  card.btnClose = DWRedBtn(card, "×", 18, 17, function()
+    if card.entryID then
+      local e = DS.FindDropWatch and DS.FindDropWatch(card.entryID)
+      if e then
+        e.showCard = false
+        DS.Print("已隐藏悬浮卡：" .. (e.name or "?") .. "（可在「掉落监控」面板点「显示」恢复）")
+        UI.RefreshDropWatchHUD()
+        if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+      end
+    end
+  end)
+  card.btnClose.bg:SetColorTexture(0.18, 0.20, 0.26, 0.92)
+  card.btnClose.label:SetTextColor(0.85, 0.88, 0.94, 1)
+  card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
+
+  -- 第 2 行：紧凑数据条（杀 / 掉 / 掉率 / 效率 / 库存）
+  card.statLine = AddText(card, "", 44, 25, DW_CARD_W - 50, 16, FS_SMALL)
+  -- 第 3 行（仅当捕获到掉落怪时动态展开显示）：掉自: 怪A×3、怪B×2
+  card.mobLine = AddText(card, "", 10, 44, DW_CARD_W - 18, 16, FS_SMALL)
+  card.mobLine:Hide()
+
+  -- 悬停查看完整怪物列表与快捷提示
+  card:SetScript("OnEnter", function(self)
+    if not self.entryID then return end
+    local e = DS.FindDropWatch and DS.FindDropWatch(self.entryID)
+    if not e then return end
+    local kills, drops, elapsed, rate, perHour = DS.DropWatchStats(e)
+    local bagCnt, bankCnt, totCnt = DS.DropWatchStock and DS.DropWatchStock(e.itemID) or 0, 0, 0
+    local lines = {
+      C.gold .. tostring(e.name or "物品") .. "|r" .. (e.paused and (C.grey .. " [已暂停]|r") or (C.green .. " [监控中]|r")),
+      string.format("击杀：%d   掉落：%d   掉率：%.1f%%   效率：%.1f/小时", kills, drops, rate, perHour),
+      string.format("当前库存：背包 %d  ·  银行 %d（共 %d）", bagCnt, bankCnt, totCnt),
+      "耗时：" .. DWFormatClock(elapsed),
+    }
+    local qInfo = DS.DropWatchQuestInfo and DS.DropWatchQuestInfo(e.name) or nil
+    if qInfo then
+      local qStatus = qInfo.finished and (C.green .. "已齐，可点击「停」停止监控!|r") or (C.gold .. "进行中|r")
+      lines[#lines + 1] = string.format("任务：%s（%d/%d %s）",
+        qInfo.questTitle ~= "" and qInfo.questTitle or "当前任务", qInfo.fulfilled, qInfo.required, qStatus)
+    end
+    local mobFull = DS.FormatDropWatchMobs and DS.FormatDropWatchMobs(e) or ""
+    if mobFull ~= "" then
+      lines[#lines + 1] = "掉落来源：" .. C.gold .. mobFull .. "|r"
+    elseif type(e.mobs) == "table" and #e.mobs > 0 then
+      lines[#lines + 1] = "目标怪物：" .. table.concat(e.mobs, "、")
+    end
+    if e.mobFilter and e.mobFilter ~= "" then
+      lines[#lines + 1] = "怪物过滤：" .. C.blue .. e.mobFilter .. "|r"
+    end
+    lines[#lines + 1] = C.dim .. "拖动卡片移动位置 · 右键打开掉落监控管理 · Shift+右键 +1击杀|r"
+    self.tip = lines
+    ShowTip(self)
+  end)
+  card:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+  card:SetScript("OnMouseUp", function(_, btn)
+    if btn == "RightButton" then
+      if IsShiftKeyDown and IsShiftKeyDown() and card.entryID then
+        DS.AdjustDropWatch(card.entryID, 1, 0)
+        UI.RefreshDropWatchHUD()
+        if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
+      else
+        UI.ShowDropWatch()
+      end
+    end
+  end)
+
+  dwHudCards[idx] = card
+  return card
+end
+
+function UI.RefreshDropWatchHUD()
+  if not DS.ready or not DS.DropWatchHUDList then return end
+  local list = DS.DropWatchHUDList()
+  if #list == 0 then
+    if dwHudRoot then dwHudRoot:Hide() end
+    return
+  end
+  local root = EnsureDropWatchHUD()
+  local curY = 0
+  for i, e in ipairs(list) do
+    local card = EnsureDWCard(i)
+    local kills, drops, elapsed, rate, perHour = DS.DropWatchStats(e)
+    local nm = tostring(e.name or "物品")
+    if e.itemID and DS.ItemName then
+      local realName = DS.GetItemInfo and DS.GetItemInfo(e.itemID)
+      if realName and realName.name and realName.name ~= "" then
+        nm = realName.name
+        e.name = nm
+      end
+    end
+    local stMark = e.paused and (C.grey .. "[停]|r ") or ""
+    card.entryID = e.id
+    card.itemID = e.itemID
+    card.btnPause.label:SetText(e.paused and "续" or "停")
+    card.btnFold.label:SetText(e.collapsed and "展" or "收")
+
+    local tex = e.icon
+    if not tex and e.itemID then
+      if type(C_Item) == "table" and type(C_Item.GetItemIconByID) == "function" then
+        local ok, ic = pcall(C_Item.GetItemIconByID, e.itemID)
+        if ok and DS.Usable(ic) then tex = ic end
+      elseif type(GetItemIcon) == "function" then
+        local ok, ic = pcall(GetItemIcon, e.itemID)
+        if ok and DS.Usable(ic) then tex = ic end
+      end
+      if tex then e.icon = tex end
+    end
+    pcall(card.iconTex.SetTexture, card.iconTex, tex or "Interface\\Icons\\INV_Misc_QuestionMark")
+
+    local bagCnt, bankCnt = DS.DropWatchStock and DS.DropWatchStock(e.itemID) or 0, 0
+    local stockTxt
+    local qInfo = DS.DropWatchQuestInfo and DS.DropWatchQuestInfo(e.name) or nil
+    if qInfo and qInfo.finished then
+      stockTxt = "|cff34d399已齐!|r"
+    elseif qInfo then
+      stockTxt = string.format("|cfffde68a任%d/%d|r", qInfo.fulfilled, qInfo.required)
+    elseif bankCnt > 0 then
+      stockTxt = string.format("|cff6ee7b7包%d/银%d|r", bagCnt, bankCnt)
+    elseif bagCnt > 0 then
+      stockTxt = string.format("|cff6ee7b7包%d|r", bagCnt)
+    else
+      stockTxt = C.dim .. "包0|r"
+    end
+
+    local cardH = DW_CARD_H
+    if e.collapsed then
+      -- 收起态：单行超迷你胶囊条（仅留小图标 + 名称 + 掉数/进度 + 展/×）
+      card.iconBtn:SetSize(18, 18)
+      card.iconBtn:ClearAllPoints()
+      card.iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 7, -5)
+      card.titleLine:ClearAllPoints()
+      card.titleLine:SetPoint("TOPLEFT", card, "TOPLEFT", 30, -5)
+      card.titleLine:SetSize(256, 17)
+      card.titleLine:SetText(string.format("%s%s%s|r  掉%d  %s", stMark, C.gold, nm, drops, stockTxt))
+      card.statLine:Hide()
+      card.mobLine:Hide()
+      card.btnPause:Hide()
+      card.btnReset:Hide()
+      card.btnDel:Hide()
+      card.btnFold:ClearAllPoints()
+      card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -28, -5)
+      card.btnClose:ClearAllPoints()
+      card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -5)
+      cardH = 28
+    else
+      -- 展开态：完整紧凑视图
+      card.iconBtn:SetSize(30, 30)
+      card.iconBtn:ClearAllPoints()
+      card.iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -8)
+      card.titleLine:ClearAllPoints()
+      card.titleLine:SetPoint("TOPLEFT", card, "TOPLEFT", 44, -6)
+      card.titleLine:SetSize(198, 17)
+      card.titleLine:SetText(string.format("%s%s%s|r  %s%s|r", stMark, C.gold, nm, C.dim, DWFormatClock(elapsed)))
+      card.btnPause:Show()
+      card.btnReset:Show()
+      card.btnDel:Show()
+      card.btnFold:ClearAllPoints()
+      card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -94, -6)
+      card.btnClose:ClearAllPoints()
+      card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
+      card.statLine:SetText(string.format("杀%d 掉%d %s%.1f%%|r |cff60c5ff%.1f/时|r %s", kills, drops, C.gold, rate, perHour, stockTxt))
+      card.statLine:Show()
+
+      local mobSummary = DS.FormatDropWatchMobs and DS.FormatDropWatchMobs(e, 3) or ""
+      if mobSummary ~= "" then
+        card.mobLine:SetText(C.dim .. "掉自: |r" .. C.white .. mobSummary .. "|r")
+        card.mobLine:Show()
+        cardH = DW_CARD_H + 17
+      else
+        card.mobLine:Hide()
+      end
+    end
+    card:SetHeight(cardH)
+    card:ClearAllPoints()
+    card:SetPoint("TOPLEFT", root, "TOPLEFT", 0, -curY)
+    curY = curY + cardH + DW_CARD_GAP
+    card:Show()
+  end
+  root:SetSize(DW_CARD_W, math.max(DW_CARD_H, curY - DW_CARD_GAP))
+  for i = #list + 1, #dwHudCards do
+    dwHudCards[i]:Hide()
+  end
+  root:Show()
+end
+
+-- 统一处理光标抓着的物品拖放添加（支持背包/银行/拍卖行/装备栏）
+local function AcceptCursorDropItem()
+  if type(GetCursorInfo) ~= "function" then return false end
+  local kind, itemID, itemLink = GetCursorInfo()
+  if kind ~= "item" then return false end
+  local input = (type(itemLink) == "string" and itemLink ~= "") and itemLink or itemID
+  if type(ClearCursor) == "function" then ClearCursor() end
+  if not input then return false end
+  local mf = UI.dropWatchFrame and UI.dropWatchFrame.mobBox and DS.Trim(UI.dropWatchFrame.mobBox:GetText() or "") or ""
+  local e, err = DS.AddDropWatch(input, mf)
+  if e then
+    DS.Print("|cff34d399已加入掉落监控：|r" .. (e.name or tostring(e.itemID or "?")) .. "（悬浮卡已开启）")
+    if UI.dropWatchFrame and UI.dropWatchFrame.mobBox then UI.dropWatchFrame.mobBox:SetText("") end
+    UI.RefreshDropWatchHUD()
+    UI.RefreshDropWatch()
+    return true
+  else
+    DS.Print(err or "无法识别该物品")
+    return false
+  end
+end
+
+-- 快速从当前背包挑选任意物品加入监控（支持翻页查看全部背包物品，不再限 10 个）
+local function RefreshBagPickerPage(mf)
+  local items = mf.allItems or {}
+  local perPage = 16
+  local pages = math.max(1, math.ceil(#items / perPage))
+  if (mf.page or 1) > pages then mf.page = pages end
+  if (mf.page or 1) < 1 then mf.page = 1 end
+  local start = (mf.page - 1) * perPage
+  for i = 1, perPage do
+    local b = mf.btns[i]
+    local it = items[start + i]
+    if it then
+      b.itemLink = it.link
+      b:SetText(DS.ItemIconTag(it.id, 13) .. it.name)
+      b:Show()
+    else
+      b.itemLink = nil
+      b:Hide()
+    end
+  end
+  mf.pageTxt:SetText(string.format("%d/%d (%d件)", mf.page, pages, #items))
+  if mf.prevBtn.SetEnabled then mf.prevBtn:SetEnabled(mf.page > 1) end
+  if mf.nextBtn.SetEnabled then mf.nextBtn:SetEnabled(mf.page < pages) end
+end
+
+local function OpenBagPicker(anchor)
+  if not dwBagMenuFrame then
+    local mf = CreateFrame("Frame", "CHGoldStatsDWBagPicker", UIParent, "BackdropTemplate")
+    mf:SetSize(268, 466)
+    mf:SetFrameStrata("DIALOG")
+    mf:EnableMouse(true)
+    mf:SetClampedToScreen(true)
+    ShadeInset(mf, 0, 0.06, 0.07, 0.10, 0.97)
+    ThinBorder(mf, 0.78, 0.62, 0.28, 0.90)
+    AddText(mf, C.gold .. "点击任意背包物品直接监控|r", 12, 8, 220, 18, FS_SMALL)
+    local cls = Button(mf, "×", 20, 18, function() mf:Hide() end)
+    cls:SetPoint("TOPRIGHT", mf, "TOPRIGHT", -6, -6)
+    mf.btns = {}
+    for i = 1, 16 do
+      local b = Button(mf, "", 244, 22, function(self)
+        if self.itemLink then
+          local e = DS.AddDropWatch(self.itemLink)
+          if e then
+            DS.Print("|cff34d399已加入掉落监控：|r" .. (e.name or "?"))
+            UI.RefreshDropWatchHUD()
+            UI.RefreshDropWatch()
+          end
+        end
+      end)
+      b:SetPoint("TOPLEFT", mf, "TOPLEFT", 12, -32 - (i - 1) * 24)
+      mf.btns[#mf.btns + 1] = b
+    end
+    mf.prevBtn = Button(mf, "上一页", 60, 22, function() mf.page = (mf.page or 1) - 1; RefreshBagPickerPage(mf) end)
+    mf.prevBtn:SetPoint("BOTTOMLEFT", mf, "BOTTOMLEFT", 12, 10)
+    mf.pageTxt = AddText(mf, "1/1", 76, 436, 116, 18, FS_SMALL, "CENTER")
+    mf.nextBtn = Button(mf, "下一页", 60, 22, function() mf.page = (mf.page or 1) + 1; RefreshBagPickerPage(mf) end)
+    mf.nextBtn:SetPoint("BOTTOMRIGHT", mf, "BOTTOMRIGHT", -12, 10)
+    dwBagMenuFrame = mf
+  end
+  if dwBagMenuFrame:IsShown() then
+    dwBagMenuFrame:Hide()
+    return
+  end
+  local seen, items = {}, {}
+  local getNumSlots = (type(C_Container) == "table" and C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
+  local getLink = (type(C_Container) == "table" and C_Container.GetContainerItemLink) or _G.GetContainerItemLink
+  if type(getNumSlots) == "function" and type(getLink) == "function" then
+    for bag = 0, 4 do
+      local okS, n = pcall(getNumSlots, bag)
+      if okS and tonumber(n) then
+        for slot = 1, n do
+          local okL, link = pcall(getLink, bag, slot)
+          if okL and type(link) == "string" then
+            local id = tonumber(link:match("|Hitem:(%-?%d+)"))
+            if id and not seen[id] then
+              seen[id] = true
+              items[#items + 1] = { id = id, link = link, name = link:match("|h%[(.-)%]|h") or ("#" .. id) }
+            end
+          end
+        end
+      end
+    end
+  end
+  dwBagMenuFrame.allItems = items
+  dwBagMenuFrame.page = 1
+  RefreshBagPickerPage(dwBagMenuFrame)
+  dwBagMenuFrame:ClearAllPoints()
+  dwBagMenuFrame:SetPoint("TOPRIGHT", anchor, "BOTTOMRIGHT", 0, -4)
+  dwBagMenuFrame:Show()
+end
+
+function UI.RefreshDropWatch()
+  local f = UI.dropWatchFrame
+  if not f then return end
+  local rawList = DS.DropWatchList and DS.DropWatchList() or {}
+  local list = {}
+  for _, e in ipairs(rawList) do
+    if e and (allChars or not e.char or e.char == "" or not DS.key or e.char == DS.key) then
+      list[#list + 1] = e
+    end
+  end
+  local showAll = not (DS.db and DS.db.settings and DS.db.settings.dropWatchShow == false)
+  if f.btnHudToggle then
+    f.btnHudToggle:SetText(showAll and ("悬浮卡：" .. C.green .. "开|r") or ("悬浮卡：" .. C.grey .. "关|r"))
+  end
+  f.summary:SetText(string.format("正在监控 %s%d|r 个物品  ·  %s拖入物品到金色框，或 Shift+左键点任意物品即可秒加|r",
+    C.gold, #list, C.dim))
+
+  local pages = math.max(1, math.ceil(#list / DW_ROWS))
+  if dwState.page > pages then dwState.page = pages end
+  if dwState.page < 1 then dwState.page = 1 end
+  local startIdx = (dwState.page - 1) * DW_ROWS
+
+  for i = 1, DW_ROWS do
+    local row = f.rows[i]
+    local e = list[startIdx + i]
+    if e then
+      local kills, drops, elapsed, rate, perHour = DS.DropWatchStats(e)
+      local bagCnt, bankCnt, totCnt = DS.DropWatchStock and DS.DropWatchStock(e.itemID) or 0, 0, 0
+      row.entryID = e.id
+      row.itemID = e.itemID
+      local iconTag = e.itemID and DS.ItemIconTag(e.itemID, 15) or ""
+      local stTag = e.paused and (C.grey .. "[暂停]|r ") or (C.green .. "[运行]|r ")
+      row.name:SetText(stTag .. iconTag .. C.gold .. tostring(e.name or "物品") .. "|r" .. string.format(" %s(包%d/银%d)|r", C.dim, bagCnt, bankCnt))
+      row.kills:SetText(string.format("%d", kills))
+      row.drops:SetText(string.format("%d", drops))
+      row.rate:SetText(string.format("%s%.1f%%|r", C.gold, rate))
+      row.eff:SetText(string.format("|cff60c5ff%.1f/时|r", perHour))
+      row.time:SetText(C.dim .. DWFormatClock(elapsed) .. "|r")
+      row.btnCard:SetText((e.showCard == false) and "显示" or (C.green .. "卡开|r"))
+      row.btnPause:SetText(e.paused and "继续" or "暂停")
+      row.tip = {
+        C.gold .. tostring(e.name or "物品") .. "|r",
+        string.format("击杀 %d  ·  掉落 %d  ·  掉率 %.1f%%  ·  效率 %.1f/小时", kills, drops, rate, perHour),
+        string.format("当前库存：背包 %d  ·  银行 %d（共 %d）", bagCnt, bankCnt, totCnt),
+        "耗时：" .. DWFormatClock(elapsed),
+        (type(e.mobs) == "table" and #e.mobs > 0) and ("目标怪物：" .. table.concat(e.mobs, "、")) or "目标怪物：自动记录中",
+        (e.mobFilter and e.mobFilter ~= "") and ("怪物过滤：" .. e.mobFilter) or "怪物过滤：不限（统计全部击杀与掉落）",
+      }
+      row:Show()
+    else
+      row.entryID, row.itemID, row.tip = nil, nil, nil
+      row:Hide()
+    end
+  end
+  f.empty:SetShown(#list == 0)
+  if f.prevBtn.SetEnabled then f.prevBtn:SetEnabled(dwState.page > 1) end
+  if f.nextBtn.SetEnabled then f.nextBtn:SetEnabled(dwState.page < pages) end
+  f.pageTxt:SetText(string.format("%d/%d", dwState.page, pages))
+end
+
+function UI.ShowDropWatch()
+  if not DS.db then return nil end
+  if not UI.dropWatchFrame then
+    local f = ModalPanel("CHGoldStatsDropWatchFrame", 780, 466, C.gold .. "掉落监控|r", "dropWatchWinPos")
+    AttachModalNav(f, "dropwatch")
+    f.summary = AddText(f, "", 20, 44, 740, 18, FS_SMALL)
+
+    -- 整窗也接收物品拖放
+    f:SetScript("OnReceiveDrag", function() AcceptCursorDropItem() end)
+    f:SetScript("OnMouseUp", function(_, btn) if btn == "LeftButton" then AcceptCursorDropItem() end end)
+
+    -- 醒目金色拖放槽（最直观：拖进来或抓着物品点一下就添加！）
+    local dropSlot = CreateFrame("Button", "CHGoldStatsDWDropSlot", f)
+    dropSlot:SetSize(134, 28)
+    dropSlot:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -68)
+    ShadeInset(dropSlot, 1, 0.14, 0.11, 0.04, 0.92)
+    ThinBorder(dropSlot, 0.96, 0.77, 0.26, 0.95)
+    local dsTxt = dropSlot:CreateFontString(nil, "OVERLAY")
+    dsTxt:SetAllPoints()
+    dsTxt:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "OUTLINE")
+    dsTxt:SetJustifyH("CENTER")
+    dsTxt:SetJustifyV("MIDDLE")
+    dsTxt:SetText(C.gold .. "拖入物品到此处|r")
+    dropSlot:SetScript("OnReceiveDrag", function() AcceptCursorDropItem() end)
+    dropSlot:SetScript("OnClick", function()
+      if not AcceptCursorDropItem() then
+        DS.Print("把背包/银行里的任意物品直接拖进金色框即可加入监控！")
+      end
+    end)
+    AttachTip(dropSlot, {
+      C.gold .. "拖拽添加监控|r",
+      "1. 从背包/银行拖动任意物品到此处松手",
+      "2. 或抓着物品左键点一下此框/弹窗空白处",
+      "3. 物品不会被消耗或移动，自动安全放回原位",
+    })
+
+    -- 手动输入添加条（名称 / ID / 链接）
+    local itemBox = CreateFrame("EditBox", "CHGoldStatsDWItemInput", f)
+    itemBox:SetSize(166, 26)
+    itemBox:SetPoint("TOPLEFT", f, "TOPLEFT", 162, -69)
+    ShadeInset(itemBox, 1, 0.04, 0.05, 0.08, 0.96)
+    ThinBorder(itemBox, C.border[1], C.border[2], C.border[3], 0.65)
+    if itemBox.SetAutoFocus then itemBox:SetAutoFocus(false) end
+    if itemBox.SetMaxLetters then itemBox:SetMaxLetters(120) end
+    if itemBox.SetTextInsets then itemBox:SetTextInsets(8, 8, 0, 0) end
+    if itemBox.SetFont then pcall(itemBox.SetFont, itemBox, STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "") end
+    if itemBox.SetTextColor then pcall(itemBox.SetTextColor, itemBox, 1, 1, 1, 1) end
+    itemBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    itemBox:SetScript("OnReceiveDrag", function() AcceptCursorDropItem() end)
+    f.itemBox = itemBox
+    local iph = AddText(itemBox, C.dim .. "输入物品名/ID|r", 8, 5, 150, 16, FS_SMALL)
+    itemBox:SetScript("OnTextChanged", function(self) iph:SetShown((self:GetText() or "") == "") end)
+
+    AddText(f, C.dim .. "过滤怪:|r", 336, 74, 46, 18, FS_SMALL)
+    local mobBox = CreateFrame("EditBox", nil, f)
+    mobBox:SetSize(128, 26)
+    mobBox:SetPoint("TOPLEFT", f, "TOPLEFT", 384, -69)
+    ShadeInset(mobBox, 1, 0.04, 0.05, 0.08, 0.96)
+    ThinBorder(mobBox, C.border[1], C.border[2], C.border[3], 0.65)
+    if mobBox.SetAutoFocus then mobBox:SetAutoFocus(false) end
+    if mobBox.SetMaxLetters then mobBox:SetMaxLetters(120) end
+    if mobBox.SetTextInsets then mobBox:SetTextInsets(8, 8, 0, 0) end
+    if mobBox.SetFont then pcall(mobBox.SetFont, mobBox, STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "") end
+    if mobBox.SetTextColor then pcall(mobBox.SetTextColor, mobBox, 1, 1, 1, 1) end
+    mobBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+    f.mobBox = mobBox
+    local mph = AddText(mobBox, C.dim .. "留空=自动记录|r", 8, 5, 112, 16, FS_SMALL)
+    mobBox:SetScript("OnTextChanged", function(self) mph:SetShown((self:GetText() or "") == "") end)
+
+    local function doAdd()
+      local raw = DS.Trim(itemBox:GetText() or "")
+      local mf = DS.Trim(mobBox:GetText() or "")
+      local entry, err = DS.AddDropWatch(raw, mf)
+      if entry then
+        itemBox:SetText("")
+        mobBox:SetText("")
+        if itemBox.ClearFocus then itemBox:ClearFocus() end
+        if mobBox.ClearFocus then mobBox:ClearFocus() end
+        DS.Print("|cff34d399已加入掉落监控：|r" .. (entry.name or "?"))
+        UI.RefreshDropWatchHUD()
+        UI.RefreshDropWatch()
+      else
+        DS.Print(err or "请拖入物品、输入物品名/ID 或 Shift+左键点任意物品")
+      end
+    end
+    itemBox:SetScript("OnEnterPressed", doAdd)
+    mobBox:SetScript("OnEnterPressed", doAdd)
+
+    local btnAdd = Button(f, C.gold .. "+ 添加监控|r", 92, 26, doAdd)
+    btnAdd:SetPoint("TOPLEFT", f, "TOPLEFT", 522, -69)
+
+    local btnBag = Button(f, "从背包选", 86, 26, function(self) OpenBagPicker(self) end)
+    btnBag:SetPoint("TOPLEFT", f, "TOPLEFT", 622, -69)
+
+    -- 快捷控制行
+    f.btnHudToggle = Button(f, "悬浮卡：开", 94, 22, function()
+      if DS.db and DS.db.settings then
+        DS.db.settings.dropWatchShow = not (DS.db.settings.dropWatchShow ~= false)
+        UI.RefreshDropWatchHUD()
+        UI.RefreshDropWatch()
+      end
+    end)
+    f.btnHudToggle:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -102)
+
+    local btnPauseAll = Button(f, "全部暂停", 74, 22, function()
+      for _, e in ipairs(DS.DropWatchList()) do e.paused = true end
+      UI.RefreshDropWatchHUD()
+      UI.RefreshDropWatch()
+    end)
+    btnPauseAll:SetPoint("TOPLEFT", f, "TOPLEFT", 122, -102)
+
+    local btnResumeAll = Button(f, "全部继续", 74, 22, function()
+      local now = time()
+      for _, e in ipairs(DS.DropWatchList()) do e.paused = false; e.lastActiveAt = now end
+      UI.RefreshDropWatchHUD()
+      UI.RefreshDropWatch()
+    end)
+    btnResumeAll:SetPoint("TOPLEFT", f, "TOPLEFT", 202, -102)
+
+    AddText(f, C.dim .. "提示：无限服无战斗日志，击杀按目标死亡+拾取尸体+组队击杀自动去重统计，可用右侧「+1」微调|r", 286, 105, 474, 18, FS_SMALL)
+
+    -- 表头
+    AddText(f, C.dim .. "状态 / 物品|r", 20, 134, 220, 18, FS_SMALL)
+    AddText(f, C.dim .. "击杀|r", 252, 134, 48, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.dim .. "掉落|r", 306, 134, 48, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.dim .. "掉率|r", 360, 134, 60, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.dim .. "效率|r", 426, 134, 72, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.dim .. "耗时|r", 502, 134, 62, 18, FS_SMALL, "RIGHT")
+    AddText(f, C.dim .. "操作|r", 574, 134, 186, 18, FS_SMALL, "CENTER")
+    Rule(f, 20, 154, 740, C.border[1], C.border[2], C.border[3], 0.35)
+
+    f.rows = {}
+    for i = 1, DW_ROWS do
+      local y = 162 + (i - 1) * 32
+      local row = CreateFrame("Frame", nil, f)
+      row:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -y)
+      row:SetSize(740, 26)
+      row:EnableMouse(true)
+      row:SetScript("OnEnter", function(self) if self.tip then ShowTip(self) end end)
+      row:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+      row:SetScript("OnMouseUp", function(_, btn)
+        if btn == "LeftButton" and row.itemID then OpenItemPopup(row.itemID) end
+      end)
+      row.name = AddText(row, "", 0, 4, 232, 18, FS_CELL)
+      row.kills = AddText(row, "", 232, 4, 48, 18, FS_CELL, "RIGHT")
+      row.drops = AddText(row, "", 286, 4, 48, 18, FS_CELL, "RIGHT")
+      row.rate = AddText(row, "", 340, 4, 60, 18, FS_CELL, "RIGHT")
+      row.eff = AddText(row, "", 406, 4, 72, 18, FS_CELL, "RIGHT")
+      row.time = AddText(row, "", 482, 4, 62, 18, FS_CELL, "RIGHT")
+
+      row.btnCard = Button(row, "卡开", 40, 21, function()
+        if row.entryID then DS.ToggleDropWatchCard(row.entryID); UI.RefreshDropWatchHUD(); UI.RefreshDropWatch() end
+      end)
+      row.btnCard:SetPoint("LEFT", row, "LEFT", 554, 0)
+
+      row.btnPause = Button(row, "暂停", 40, 21, function()
+        if row.entryID then DS.ToggleDropWatchPause(row.entryID); UI.RefreshDropWatchHUD(); UI.RefreshDropWatch() end
+      end)
+      row.btnPause:SetPoint("LEFT", row, "LEFT", 597, 0)
+
+      row.btnPlus = Button(row, "+1", 28, 21, function()
+        if row.entryID then DS.AdjustDropWatch(row.entryID, 1, 0); UI.RefreshDropWatchHUD(); UI.RefreshDropWatch() end
+      end)
+      row.btnPlus:SetPoint("LEFT", row, "LEFT", 640, 0)
+      AttachTip(row.btnPlus, { C.gold .. "手动 +1 击杀|r", "若漏计了某次击杀可点此补记" })
+
+      row.btnReset = Button(row, "重置", 36, 21, function()
+        if row.entryID then DS.ResetDropWatch(row.entryID); UI.RefreshDropWatchHUD(); UI.RefreshDropWatch() end
+      end)
+      row.btnReset:SetPoint("LEFT", row, "LEFT", 671, 0)
+
+      row.btnDel = Button(row, C.red .. "删|r", 28, 21, function()
+        if row.entryID then DS.RemoveDropWatch(row.entryID); UI.RefreshDropWatchHUD(); UI.RefreshDropWatch() end
+      end)
+      row.btnDel:SetPoint("LEFT", row, "LEFT", 710, 0)
+
+      f.rows[i] = row
+    end
+
+    -- 空列表时的显眼大字拖放引导热区（本身也可直接拖入物品！）
+    local emptyBox = CreateFrame("Button", nil, f)
+    emptyBox:SetPoint("TOPLEFT", f, "TOPLEFT", 60, -210)
+    emptyBox:SetSize(660, 148)
+    ShadeInset(emptyBox, 1, 0.10, 0.08, 0.03, 0.86)
+    ThinBorder(emptyBox, 0.96, 0.77, 0.26, 0.75)
+    local ebTitle = emptyBox:CreateFontString(nil, "OVERLAY")
+    ebTitle:SetPoint("TOP", emptyBox, "TOP", 0, -34)
+    ebTitle:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", 22, "OUTLINE")
+    ebTitle:SetTextColor(1, 0.84, 0.24, 1)
+    ebTitle:SetText("把背包里的物品直接拖到这里")
+    local ebSub = emptyBox:CreateFontString(nil, "OVERLAY")
+    ebSub:SetPoint("TOP", emptyBox, "TOP", 0, -76)
+    ebSub:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", 14, "")
+    ebSub:SetTextColor(0.92, 0.94, 0.98, 1)
+    ebSub:SetText("松手即自动开启掉落率监控  ·  物品不会被消耗或移动")
+    local ebTip = emptyBox:CreateFontString(nil, "OVERLAY")
+    ebTip:SetPoint("TOP", emptyBox, "TOP", 0, -106)
+    ebTip:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", 12, "")
+    ebTip:SetTextColor(0.62, 0.68, 0.78, 1)
+    ebTip:SetText("也可以：Shift + 左键点击任意物品  /  点击上方「从背包选」  /  输入物品名或 ID")
+    emptyBox:SetScript("OnReceiveDrag", function() AcceptCursorDropItem() end)
+    emptyBox:SetScript("OnClick", function()
+      if not AcceptCursorDropItem() then
+        DS.Print("直接把背包/银行里的任意物品拖到中间金色大框里松手即可！")
+      end
+    end)
+    f.empty = emptyBox
+
+    f.prevBtn = Button(f, "上一页", 70, 24, function() dwState.page = dwState.page - 1; UI.RefreshDropWatch() end)
+    f.prevBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 20, 14)
+    f.pageTxt = AddText(f, "1/1", 96, 434, 52, 20, FS_SMALL, "CENTER")
+    f.nextBtn = Button(f, "下一页", 70, 24, function() dwState.page = dwState.page + 1; UI.RefreshDropWatch() end)
+    f.nextBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 154, 14)
+
+    -- 双保险拦截 Shift+左键点击物品链接（无需先点输入框，直接秒加！）
+    local function handleShiftLink(link)
+      if type(link) == "string" and UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then
+        if link:find("|Hitem:", 1, true) then
+          local e = DS.AddDropWatch(link)
+          if e then
+            DS.Print("|cff34d399已加入掉落监控：|r" .. (e.name or "?"))
+            UI.RefreshDropWatchHUD()
+            UI.RefreshDropWatch()
+          end
+        end
+      end
+    end
+    if type(hooksecurefunc) == "function" then
+      if type(ChatEdit_InsertLink) == "function" then
+        pcall(hooksecurefunc, "ChatEdit_InsertLink", handleShiftLink)
+      end
+      if type(HandleModifiedItemClick) == "function" then
+        pcall(hooksecurefunc, "HandleModifiedItemClick", function(link)
+          if IsShiftKeyDown and IsShiftKeyDown() then handleShiftLink(link) end
+        end)
+      end
+    end
+
+    UI.dropWatchFrame = f
+  end
+  CloseOtherSubModals("dropwatch")
+  UI.dropWatchFrame:Show()
+  UI.RefreshDropWatch()
+  UI.RefreshDropWatchHUD()
+  return UI.dropWatchFrame
+end
+
+function UI.ToggleDropWatch()
+  if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then
+    UI.dropWatchFrame:Hide()
+  else
+    UI.ShowDropWatch()
+  end
+end
+end)() -- end Drop Watch closure
+
+-- ---------------------------------------------------------------------------
+-- 挑战目标超紧凑悬浮进度条（暗夜鎏金，可拖动、可收起、达成变翡翠绿）
+-- ---------------------------------------------------------------------------
+;(function()
+local GH_W, GH_H, GH_H_MINI, GH_GAP = 180, 42, 22, 3
+local ghRoot
+local ghCards = {}
+
+local function MiniBtn(parent, txt, w, h, onClick)
+  local b = CreateFrame("Button", nil, parent)
+  b:SetSize(w, h)
+  local bg = b:CreateTexture(nil, "BACKGROUND")
+  bg:SetAllPoints()
+  bg:SetColorTexture(0.14, 0.16, 0.22, 0.9)
+  local hi = b:CreateTexture(nil, "HIGHLIGHT")
+  hi:SetAllPoints()
+  hi:SetColorTexture(0.96, 0.77, 0.26, 0.28)
+  ThinBorder(b, 0.65, 0.56, 0.30, 0.75)
+  local fs = b:CreateFontString(nil, "OVERLAY")
+  fs:SetAllPoints()
+  fs:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL - 2, "OUTLINE")
+  fs:SetJustifyH("CENTER")
+  fs:SetJustifyV("MIDDLE")
+  fs:SetTextColor(1, 0.9, 0.62, 1)
+  fs:SetText(txt)
+  b.label = fs
+  b:SetScript("OnClick", function() if onClick then onClick() end end)
+  return b
+end
+
+local function EnsureGoalHUD()
+  if ghRoot then return ghRoot end
+  local f = CreateFrame("Frame", "CHGoldStatsGoalHUD", UIParent)
+  f:SetSize(GH_W, GH_H)
+  f:SetFrameStrata("MEDIUM")
+  f:SetClampedToScreen(true)
+  f:EnableMouse(true)
+  f:SetMovable(true)
+  f:RegisterForDrag("LeftButton")
+  f:SetScript("OnDragStart", function(self) self:StartMoving() end)
+  f:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    local point, _, relPoint, x, y = self:GetPoint(1)
+    if DS.db and DS.db.settings then
+      DS.db.settings.goalHudPos = { point = point or "TOP", relPoint = relPoint or "TOP", x = x or 0, y = y or -82 }
+    end
+  end)
+  local pos = DS.db and DS.db.settings and DS.db.settings.goalHudPos
+  if type(pos) == "table" and pos.point then
+    f:SetPoint(pos.point, UIParent, pos.relPoint or pos.point, pos.x or 0, pos.y or -82)
+  else
+    f:SetPoint("TOP", UIParent, "TOP", 0, -82)
+  end
+  ghRoot = f
+  return f
+end
+
+local function EnsureGoalCard(idx)
+  if ghCards[idx] then return ghCards[idx] end
+  local root = EnsureGoalHUD()
+  local c = CreateFrame("Frame", nil, root)
+  c:SetSize(GH_W, GH_H)
+  c:EnableMouse(true)
+  c:RegisterForDrag("LeftButton")
+  c:SetScript("OnDragStart", function() root:StartMoving() end)
+  c:SetScript("OnDragStop", function()
+    root:StopMovingOrSizing()
+    local point, _, relPoint, x, y = root:GetPoint(1)
+    if DS.db and DS.db.settings then
+      DS.db.settings.goalHudPos = { point = point or "TOP", relPoint = relPoint or "TOP", x = x or 0, y = y or -82 }
+    end
+  end)
+  ShadeInset(c, 0, 0.055, 0.070, 0.110, 0.92)
+  ThinBorder(c, 0.95, 0.77, 0.26, 0.65)
+
+  local title = c:CreateFontString(nil, "OVERLAY")
+  title:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL - 1, "OUTLINE")
+  title:SetPoint("TOPLEFT", c, "TOPLEFT", 6, -5)
+  title:SetSize(GH_W - 84, 15)
+  title:SetJustifyH("LEFT")
+  pcall(title.SetWordWrap, title, false)
+  title:SetTextColor(1, 0.92, 0.62, 1)
+  c.title = title
+
+  local pct = c:CreateFontString(nil, "OVERLAY")
+  pct:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL - 2, "OUTLINE")
+  pct:SetPoint("TOPRIGHT", c, "TOPRIGHT", -41, -5)
+  pct:SetSize(36, 15)
+  pct:SetJustifyH("RIGHT")
+  c.pct = pct
+
+  c.btnFold = MiniBtn(c, "收", 16, 14, function()
+    if c.goalID and DS.ToggleGoalCollapse then DS.ToggleGoalCollapse(c.goalID) end
+  end)
+  c.btnFold:SetPoint("TOPRIGHT", c, "TOPRIGHT", -22, -5)
+
+  c.btnHide = MiniBtn(c, "×", 16, 14, function()
+    if c.goalID and DS.HideGoal then DS.HideGoal(c.goalID) end
+  end)
+  c.btnHide:SetPoint("TOPRIGHT", c, "TOPRIGHT", -4, -5)
+
+  c:SetScript("OnMouseUp", function(self, btn)
+    if btn == "RightButton" and UI.OpenGoalsTab then
+      UI.OpenGoalsTab()
+    end
+  end)
+  c:SetScript("OnEnter", function(self)
+    if GameTooltip then
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:AddLine("CH 账本 · 挑战进度监控", 1, 0.85, 0.32)
+      if self.fullTitle and self.fullTitle ~= "" then
+        GameTooltip:AddLine(self.fullTitle, 1, 1, 1, true)
+      end
+      if self.fullProg and self.fullProg ~= "" then
+        GameTooltip:AddLine("当前进度：" .. self.fullProg, 0.45, 0.92, 0.68)
+      end
+      GameTooltip:AddLine("左键拖动调整位置", 0.85, 0.88, 0.92)
+      GameTooltip:AddLine("右键打开主窗口「挑战」管理中心", 0.52, 0.82, 1)
+      GameTooltip:Show()
+    end
+  end)
+  c:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+
+  local barBg = CreateFrame("Frame", nil, c)
+  barBg:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 6, 5)
+  barBg:SetSize(GH_W - 12, 13)
+  local bgTex = barBg:CreateTexture(nil, "BACKGROUND")
+  bgTex:SetAllPoints()
+  bgTex:SetColorTexture(0.14, 0.16, 0.22, 0.95)
+  local fill = barBg:CreateTexture(nil, "ARTWORK")
+  fill:SetPoint("TOPLEFT", barBg, "TOPLEFT", 0, 0)
+  fill:SetPoint("BOTTOMLEFT", barBg, "BOTTOMLEFT", 0, 0)
+  fill:SetWidth(1)
+  fill:SetColorTexture(0.96, 0.77, 0.26, 0.92)
+  local prog = barBg:CreateFontString(nil, "OVERLAY")
+  prog:SetAllPoints()
+  prog:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL - 2, "OUTLINE")
+  prog:SetJustifyH("CENTER")
+  prog:SetJustifyV("MIDDLE")
+  prog:SetTextColor(1, 1, 1, 1)
+  c.barBg, c.fill, c.prog = barBg, fill, prog
+
+  ghCards[idx] = c
+  return c
+end
+
+function UI.OpenGoalsTab()
+  if not DS.db then return end
+  EnsureMain()
+  tab = "goals"
+  if not main:IsShown() then
+    UI.Show()
+  else
+    ApplyTab()
+    UI.RefreshMain()
+  end
+end
+
+function UI.RefreshGoalHUD()
+  if not DS.ready or not DS.GoalList then return end
+  if DS.db and DS.db.settings and DS.db.settings.goalHudShow == false then
+    if ghRoot then ghRoot:Hide() end
+    return
+  end
+  local list = DS.GoalList("hud")
+  if #list == 0 then
+    if ghRoot then ghRoot:Hide() end
+    return
+  end
+  local root = EnsureGoalHUD()
+  local y = 0
+  local shown = math.min(#list, 4)
+  for i = 1, shown do
+    local g = list[i]
+    local c = EnsureGoalCard(i)
+    c.goalID = g.id
+    local h = g.collapsed and GH_H_MINI or GH_H
+    c:ClearAllPoints()
+    c:SetPoint("TOPLEFT", root, "TOPLEFT", 0, -y)
+    c:SetSize(GH_W, h)
+    y = y + h + GH_GAP
+
+    local cur = tonumber(g.current) or 0
+    local tgt = math.max(1, tonumber(g.target) or 1)
+    local ratio = math.max(0, math.min(1, cur / tgt))
+    local pctVal = math.floor(ratio * 100 + 0.5)
+    local pText = DS.FormatGoalProgress and DS.FormatGoalProgress(g) or ""
+    c.fullTitle = g.title or "目标"
+    c.fullProg = pText
+
+    if g.done then
+      c.title:SetTextColor(0.2, 0.85, 0.6, 1)
+      c.title:SetText("✓ " .. (g.title or "已达成"))
+      c.pct:SetTextColor(0.2, 0.85, 0.6, 1)
+      c.pct:SetText("达成")
+      c.fill:SetColorTexture(0.12, 0.78, 0.54, 0.92)
+    elseif g.todayDone then
+      c.title:SetTextColor(0.2, 0.85, 0.6, 1)
+      c.title:SetText("✓ " .. (g.title or "目标"))
+      c.pct:SetTextColor(0.2, 0.85, 0.6, 1)
+      c.pct:SetText("今日✓")
+      c.fill:SetColorTexture(0.12, 0.78, 0.54, 0.92)
+    else
+      c.title:SetTextColor(1, 0.92, 0.62, 1)
+      c.title:SetText(g.title or "目标")
+      c.pct:SetTextColor(0.95, 0.82, 0.45, 1)
+      c.pct:SetText(pctVal .. "%")
+      c.fill:SetColorTexture(0.96, 0.77, 0.26, 0.92)
+    end
+
+    if g.collapsed then
+      c.btnFold.label:SetText("展")
+      c.barBg:Hide()
+      c.pct:SetText(g.done and "达成" or (g.todayDone and "今日✓" or (pctVal .. "%")))
+    else
+      c.btnFold.label:SetText("收")
+      c.barBg:Show()
+      c.fill:SetWidth(math.max(2, (GH_W - 12) * ratio))
+      c.prog:SetText((g.done or g.todayDone) and ("✓ " .. pText) or pText)
+    end
+    c:Show()
+  end
+  for i = shown + 1, #ghCards do
+    ghCards[i]:Hide()
+  end
+  root:SetSize(GH_W, math.max(GH_H_MINI, y - GH_GAP))
+  root:Show()
+end
+end)() -- end Goal HUD closure
+
+-- ---------------------------------------------------------------------------
+-- 主窗口专属「挑战任务中心」面板（官方挑战 / 长期打卡 / 我的挑战 / 荣誉成就 四子视图）
+-- ---------------------------------------------------------------------------
+;(function()
+local GP_ROWS, GP_CARD_H, GP_CARD_GAP = 4, 58, 5
+local OFF_ROWS, OFF_CARD_H, OFF_CARD_GAP = 4, 74, 8
+local END_CARD_H, END_CARD_GAP = 76, 7
+local ACH_PER_PAGE = 8
+local gpState = { mode = "official", filter = "all", page = 1, offPage = 1, achPage = 1, achFilter = "all", kind = "income" }
+local gpFrame, gpCards, offCards, endCards, achCards = nil, {}, {}, {}, {}
+
+local Q_RGB = {
+  [3] = { 0.38, 0.65, 0.98 },
+  [4] = { 0.75, 0.52, 0.99 },
+  [5] = { 0.98, 0.57, 0.24 },
+  [6] = { 1.00, 0.88, 0.40 },
+}
+local Q_HEX = {
+  [3] = "|cff60a5fa",
+  [4] = "|cffc084fc",
+  [5] = "|cfffb923c",
+  [6] = "|cffffe066",
+}
+local Q_NAME = { [3] = "稀有", [4] = "史诗", [5] = "传说", [6] = "神话" }
+
+local KIND_META = {
+  income = { label = "今日收入(金)", icon = "Interface\\Icons\\INV_Misc_Coin_02", hint = "输入金币整数，如 100 表示累计进账 100 金", defVal = "100" },
+  net    = { label = "今日净赚(金)", icon = "Interface\\Icons\\INV_Misc_Coin_05", hint = "扣除修装/采购后的净盈余目标", defVal = "50" },
+  runs   = { label = "今日刷本(次)", icon = "Interface\\Icons\\INV_Misc_Key_14",  hint = "可指定副本名（留空统计全部副本）", defVal = "5" },
+  drop   = { label = "物品掉落(件)", icon = "Interface\\Icons\\INV_Misc_Gem_01",  hint = "必填物品名称，自动联动掉落监控统计", defVal = "10" },
+}
+
+local function MakeGPBtn(parent, txt, w, h, goldStyle, onClick)
+  local b = CreateFrame("Button", nil, parent)
+  b:SetSize(w, h)
+  local bg = b:CreateTexture(nil, "BACKGROUND")
+  bg:SetAllPoints()
+  bg:SetColorTexture(goldStyle and 0.40 or 0.12, goldStyle and 0.29 or 0.15, goldStyle and 0.06 or 0.22, goldStyle and 0.96 or 0.94)
+  b.bg = bg
+  local hi = b:CreateTexture(nil, "HIGHLIGHT")
+  hi:SetAllPoints()
+  hi:SetColorTexture(1, 0.88, 0.42, goldStyle and 0.26 or 0.22)
+  b.edges = ThinBorder(b, goldStyle and 1 or 0.42, goldStyle and 0.84 or 0.48, goldStyle and 0.32 or 0.62, goldStyle and 0.95 or 0.82)
+  local fs = b:CreateFontString(nil, "OVERLAY")
+  fs:SetAllPoints()
+  fs:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", goldStyle and FS_SMALL or (FS_SMALL - 1), "")
+  fs:SetJustifyH("CENTER")
+  fs:SetJustifyV("MIDDLE")
+  fs:SetTextColor(goldStyle and 1 or 0.92, goldStyle and 0.96 or 0.94, goldStyle and 0.76 or 0.96, 1)
+  fs:SetText(txt)
+  b.label = fs
+  b:SetScript("OnClick", function() if onClick then onClick() end end)
+  return b
+end
+
+local function SetGPBtnActive(b, active, greenTone)
+  if not b then return end
+  if active then
+    if greenTone then
+      b.bg:SetColorTexture(0.10, 0.38, 0.28, 0.95)
+      SetBorderColor(b.edges, 0.22, 0.86, 0.60, 0.95)
+      b.label:SetTextColor(0.75, 1, 0.88, 1)
+    else
+      b.bg:SetColorTexture(0.40, 0.29, 0.06, 0.96)
+      SetBorderColor(b.edges, 1, 0.84, 0.32, 0.95)
+      b.label:SetTextColor(1, 0.96, 0.76, 1)
+    end
+  else
+    b.bg:SetColorTexture(0.11, 0.13, 0.19, 0.92)
+    SetBorderColor(b.edges, 0.36, 0.42, 0.56, 0.65)
+    b.label:SetTextColor(0.78, 0.82, 0.88, 1)
+  end
+end
+
+local function MakeGPInput(parent, w, h, maxChars)
+  local box = CreateFrame("Frame", nil, parent)
+  box:SetSize(w, h)
+  ShadeInset(box, 0, 0.04, 0.05, 0.08, 0.96)
+  ThinBorder(box, 0.38, 0.44, 0.58, 0.72)
+  local eb = CreateFrame("EditBox", nil, box)
+  eb:SetPoint("TOPLEFT", box, "TOPLEFT", 7, -2)
+  eb:SetPoint("BOTTOMRIGHT", box, "BOTTOMRIGHT", -7, 2)
+  eb:SetAutoFocus(false)
+  eb:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL, "")
+  eb:SetTextColor(0.95, 0.96, 0.98, 1)
+  if maxChars then eb:SetMaxLetters(maxChars) end
+  eb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+  eb:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+  box.eb = eb
+  return box
+end
+
+local function ApplyGPKindUI()
+  if not gpFrame then return end
+  local meta = KIND_META[gpState.kind] or KIND_META.income
+  for k, btn in pairs(gpFrame.kindBtns) do
+    SetGPBtnActive(btn, k == gpState.kind)
+  end
+  gpFrame.kindHint:SetText(C.dim .. meta.hint .. "|r")
+  gpFrame.valBox.eb:SetText(meta.defVal)
+  local needFlt = (gpState.kind == "runs" or gpState.kind == "drop")
+  gpFrame.fltLabel:SetText(needFlt and (gpState.kind == "drop" and "物品:" or "副本:") or "条件:")
+  gpFrame.fltBox.eb:Enable()
+  if needFlt then
+    gpFrame.fltBox.eb:SetText("")
+    gpFrame.fltBox:SetAlpha(1)
+  else
+    gpFrame.fltBox.eb:SetText("")
+    gpFrame.fltBox.eb:Disable()
+    gpFrame.fltBox:SetAlpha(0.45)
+  end
+end
+
+function UI.BuildGoalPanel(parent, x, y, w, h)
+  if gpFrame then return gpFrame end
+  local p = CreateFrame("Frame", nil, parent)
+  p:SetSize(w, h)
+  p:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
+
+  -- 1. 顶部三子视图切换与全局控制栏 (y = 0..34)
+  local topBar = CreateFrame("Frame", nil, p)
+  topBar:SetSize(w, 34)
+  topBar:SetPoint("TOPLEFT", p, "TOPLEFT", 0, 0)
+  ShadeInset(topBar, 0, 0.075, 0.095, 0.145, 0.96)
+  ThinBorder(topBar, 0.95, 0.77, 0.26, 0.42)
+
+  p.modeBtns = {}
+  local modes = {
+    { "official", "官方挑战", 8,   74 },
+    { "endless",  "长期打卡", 86,  74 },
+    { "custom",   "我的挑战", 164, 74 },
+    { "ach",      "荣誉成就", 242, 74 },
+  }
+  for _, md in ipairs(modes) do
+    local mk, ml, mx, mw = md[1], md[2], md[3], md[4]
+    local mb = MakeGPBtn(topBar, ml, mw, 22, false, function()
+      gpState.mode = mk
+      if mk == "endless" and DS.EvaluateEndlessGoals then pcall(DS.EvaluateEndlessGoals, true) end
+      UI.RefreshGoalPanel()
+    end)
+    mb:SetPoint("TOPLEFT", topBar, "TOPLEFT", mx, -6)
+    p.modeBtns[mk] = mb
+  end
+
+  p.statsTxt = AddText(topBar, "", 324, 8, 340, 18, FS_SMALL - 1, "LEFT")
+
+  p.hudToggleBtn = MakeGPBtn(topBar, "悬浮条：开", 94, 22, false, function()
+    if DS.db and DS.db.settings then
+      DS.db.settings.goalHudShow = (DS.db.settings.goalHudShow == false)
+    end
+    if UI.RefreshGoalHUD then pcall(UI.RefreshGoalHUD) end
+    UI.RefreshGoalPanel()
+  end)
+  p.hudToggleBtn:SetPoint("TOPRIGHT", topBar, "TOPRIGHT", -96, -6)
+
+  p.clearDoneBtn = MakeGPBtn(topBar, "清已达成", 80, 22, false, function()
+    if DS.ClearDoneGoals then
+      local n = DS.ClearDoneGoals()
+      DS.Print(n > 0 and string.format("已清理 %d 条已达成的个人挑战记录。", n) or "当前没有已达成的个人记录可清理。")
+    end
+  end)
+  p.clearDoneBtn:SetPoint("TOPRIGHT", topBar, "TOPRIGHT", -10, -6)
+
+  -- === 子视图 A：官方挑战（3~7 天周期挑战 + 成就称号奖励）===
+  local offBox = CreateFrame("Frame", nil, p)
+  offBox:SetSize(w, h - 40)
+  offBox:SetPoint("TOPLEFT", p, "TOPLEFT", 0, -40)
+  p.offBox = offBox
+
+  for i = 1, OFF_ROWS do
+    local c = CreateFrame("Frame", nil, offBox)
+    c:SetSize(w, OFF_CARD_H)
+    c:SetPoint("TOPLEFT", offBox, "TOPLEFT", 0, -((i - 1) * (OFF_CARD_H + OFF_CARD_GAP)))
+    c.bg = ShadeInset(c, 0, 0.068, 0.086, 0.135, 0.96)
+    c.edges = ThinBorder(c, 0.40, 0.46, 0.62, 0.68)
+
+    local stripe = c:CreateTexture(nil, "OVERLAY")
+    stripe:SetPoint("TOPLEFT", c, "TOPLEFT", 1, -1)
+    stripe:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 1, 1)
+    stripe:SetWidth(4)
+    c.stripe = stripe
+
+    local ico = c:CreateTexture(nil, "ARTWORK")
+    ico:SetSize(40, 40)
+    ico:SetPoint("LEFT", c, "LEFT", 16, 0)
+    pcall(ico.SetTexCoord, ico, 0.08, 0.92, 0.08, 0.92)
+    c.ico = ico
+
+    c.title = AddText(c, "", 68, 10, 560, 22, FS_BODY, "LEFT")
+    c.desc = AddText(c, "", 68, 38, 560, 18, FS_SMALL - 1, "LEFT")
+
+    local barBg = CreateFrame("Frame", nil, c)
+    barBg:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 68, 12)
+    barBg:SetSize(560, 18)
+    Shade(barBg, 0.12, 0.14, 0.21, 0.98)
+    local fill = barBg:CreateTexture(nil, "ARTWORK")
+    fill:SetPoint("TOPLEFT", barBg, "TOPLEFT", 0, 0)
+    fill:SetPoint("BOTTOMLEFT", barBg, "BOTTOMLEFT", 0, 0)
+    fill:SetWidth(2)
+    local pTxt = barBg:CreateFontString(nil, "OVERLAY")
+    pTxt:SetAllPoints()
+    pTxt:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL - 1, "OUTLINE")
+    pTxt:SetJustifyH("CENTER")
+    pTxt:SetJustifyV("MIDDLE")
+    pTxt:SetTextColor(1, 1, 1, 1)
+    c.barBg, c.fill, c.progTxt = barBg, fill, pTxt
+
+    c.rightMeta = AddText(c, "", 642, 42, 214, 18, FS_SMALL - 1, "RIGHT")
+
+    c.btnMain = MakeGPBtn(c, "接受挑战", 104, 26, true, function()
+      if not c.defID then return end
+      local act = c.btnAction
+      if act == "start" and DS.StartOfficialGoal then
+        DS.StartOfficialGoal(c.defID)
+      elseif act == "equip" and DS.EquipTitle then
+        DS.EquipTitle(c.defID)
+      elseif act == "unequip" and DS.EquipTitle then
+        DS.EquipTitle(nil)
+      elseif act == "pin" and DS.ToggleOfficialPin then
+        DS.ToggleOfficialPin(c.defID)
+      end
+    end)
+    c.btnMain:SetPoint("TOPRIGHT", c, "TOPRIGHT", -14, -12)
+
+    c.btnSub = MakeGPBtn(c, "放弃", 56, 26, false, function()
+      if c.defID and DS.AbandonOfficialGoal then
+        DS.AbandonOfficialGoal(c.defID)
+      end
+    end)
+    c.btnSub:SetPoint("TOPRIGHT", c, "TOPRIGHT", -124, -12)
+    c.btnSub.label:SetTextColor(1, 0.54, 0.56, 1)
+
+    offCards[i] = c
+  end
+
+  -- 官方挑战底部分页
+  offBox.prevBtn = MakeGPBtn(offBox, "上一页", 70, 22, false, function()
+    gpState.offPage = math.max(1, gpState.offPage - 1)
+    UI.RefreshGoalPanel()
+  end)
+  offBox.prevBtn:SetPoint("BOTTOMLEFT", offBox, "BOTTOMLEFT", 0, 0)
+  offBox.pageTxt = AddText(offBox, "1 / 2", 76, 332, 60, 18, FS_SMALL, "CENTER")
+  offBox.nextBtn = MakeGPBtn(offBox, "下一页", 70, 22, false, function()
+    gpState.offPage = gpState.offPage + 1
+    UI.RefreshGoalPanel()
+  end)
+  offBox.nextBtn:SetPoint("BOTTOMLEFT", offBox, "BOTTOMLEFT", 142, 0)
+  AddText(offBox, C.dim .. "全账号所有角色共享接取与进度 · 完成 3~7 天官方挑战永久解锁成就与称号|r", 224, 332, 642, 18, FS_SMALL - 1, "RIGHT")
+
+  -- === 子视图 A2：长期无限累计打卡（30天起步 · 五档阶梯称号）===
+  local endBox = CreateFrame("Frame", nil, p)
+  endBox:SetSize(w, h - 40)
+  endBox:SetPoint("TOPLEFT", p, "TOPLEFT", 0, -40)
+  p.endBox = endBox
+
+  for i = 1, 4 do
+    local c = CreateFrame("Frame", nil, endBox)
+    c:SetSize(w, END_CARD_H)
+    c:SetPoint("TOPLEFT", endBox, "TOPLEFT", 0, -((i - 1) * (END_CARD_H + END_CARD_GAP)))
+    c.bg = ShadeInset(c, 0, 0.068, 0.086, 0.135, 0.96)
+    c.edges = ThinBorder(c, 0.40, 0.46, 0.62, 0.68)
+
+    local stripe = c:CreateTexture(nil, "OVERLAY")
+    stripe:SetPoint("TOPLEFT", c, "TOPLEFT", 1, -1)
+    stripe:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 1, 1)
+    stripe:SetWidth(4)
+    c.stripe = stripe
+
+    local ico = c:CreateTexture(nil, "ARTWORK")
+    ico:SetSize(40, 40)
+    ico:SetPoint("LEFT", c, "LEFT", 14, 0)
+    pcall(ico.SetTexCoord, ico, 0.08, 0.92, 0.08, 0.92)
+    c.ico = ico
+
+    c.title = AddText(c, "", 64, 7, 560, 20, FS_BODY, "LEFT")
+
+    local barBg = CreateFrame("Frame", nil, c)
+    barBg:SetPoint("TOPLEFT", c, "TOPLEFT", 64, -29)
+    barBg:SetSize(540, 17)
+    Shade(barBg, 0.12, 0.14, 0.21, 0.98)
+    local fill = barBg:CreateTexture(nil, "ARTWORK")
+    fill:SetPoint("TOPLEFT", barBg, "TOPLEFT", 0, 0)
+    fill:SetPoint("BOTTOMLEFT", barBg, "BOTTOMLEFT", 0, 0)
+    fill:SetWidth(2)
+    local pTxt = barBg:CreateFontString(nil, "OVERLAY")
+    pTxt:SetAllPoints()
+    pTxt:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL - 1, "OUTLINE")
+    pTxt:SetJustifyH("CENTER")
+    pTxt:SetJustifyV("MIDDLE")
+    pTxt:SetTextColor(1, 1, 1, 1)
+    c.barBg, c.fill, c.progTxt = barBg, fill, pTxt
+
+    -- 五档里程碑点亮标签（30 / 60 / 100 / 180 / 365）
+    c.tierChips = {}
+    for ti = 1, 5 do
+      local chip = CreateFrame("Frame", nil, c)
+      chip:SetSize(103, 18)
+      chip:SetPoint("TOPLEFT", c, "TOPLEFT", 64 + (ti - 1) * 109, -51)
+      chip.bg = Shade(chip, 0.10, 0.12, 0.18, 0.94)
+      chip.edges = ThinBorder(chip, 0.30, 0.35, 0.45, 0.55)
+      local fs = chip:CreateFontString(nil, "OVERLAY")
+      fs:SetAllPoints()
+      fs:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL - 2, "")
+      fs:SetJustifyH("CENTER")
+      fs:SetJustifyV("MIDDLE")
+      chip.txt = fs
+      chip:EnableMouse(true)
+      chip:SetScript("OnEnter", function(self)
+        if GameTooltip and self.tipTitle then
+          GameTooltip:SetOwner(self, "ANCHOR_TOP")
+          GameTooltip:SetText(self.tipTitle, 1, 0.9, 0.55)
+          if self.tipDesc then GameTooltip:AddLine(self.tipDesc, 0.82, 0.86, 0.92, true) end
+          GameTooltip:Show()
+        end
+      end)
+      chip:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+      c.tierChips[ti] = chip
+    end
+
+    c.streakTxt = AddText(c, "", 616, 40, 240, 20, FS_SMALL - 1, "RIGHT")
+
+    c.pinBtn = MakeGPBtn(c, "挂悬浮", 72, 24, false, function()
+      if c.trackID and DS.ToggleEndlessPin then
+        DS.ToggleEndlessPin(c.trackID)
+      end
+    end)
+    c.pinBtn:SetPoint("TOPRIGHT", c, "TOPRIGHT", -12, -10)
+
+    c.eqBtn = MakeGPBtn(c, "佩戴最高", 80, 24, true, function()
+      if c.bestAchID and DS.EquipTitle then
+        if c.bestEquipped then DS.EquipTitle(nil) else DS.EquipTitle(c.bestAchID) end
+      end
+    end)
+    c.eqBtn:SetPoint("TOPRIGHT", c, "TOPRIGHT", -90, -10)
+    c.eqBtn:Hide()
+
+    endCards[i] = c
+  end
+
+  AddText(endBox, C.dim .. "全账号所有角色共同累计 · 单日达标永久累加（30天起步，支持至 3650 天并无限延续）|r", 4, 332, w - 8, 18, FS_SMALL - 1, "CENTER")
+
+  -- === 子视图 B：我的挑战（原有自建 + 网页推送）===
+  local customBox = CreateFrame("Frame", nil, p)
+  customBox:SetSize(w, h - 40)
+  customBox:SetPoint("TOPLEFT", p, "TOPLEFT", 0, -40)
+  p.customBox = customBox
+
+  local maker = CreateFrame("Frame", nil, customBox)
+  maker:SetSize(w, 70)
+  maker:SetPoint("TOPLEFT", customBox, "TOPLEFT", 0, 0)
+  ShadeInset(maker, 0, 0.08, 0.10, 0.15, 0.96)
+  ThinBorder(maker, 0.95, 0.77, 0.26, 0.50)
+
+  AddText(maker, C.gold .. "新建挑战：|r", 12, 9, 76, 20, FS_SMALL, "LEFT")
+  p.kindBtns = {}
+  local kinds = { { "income", 86 }, { "net", 184 }, { "runs", 282 }, { "drop", 380 } }
+  for _, kd in ipairs(kinds) do
+    local kk, kx = kd[1], kd[2]
+    local kb = MakeGPBtn(maker, KIND_META[kk].label, 94, 22, false, function()
+      gpState.kind = kk
+      ApplyGPKindUI()
+    end)
+    kb:SetPoint("TOPLEFT", maker, "TOPLEFT", kx, -8)
+    p.kindBtns[kk] = kb
+  end
+  p.kindHint = AddText(maker, "", 484, 9, 376, 20, FS_SMALL - 1, "RIGHT")
+
+  AddText(maker, "目标:", 12, 41, 42, 20, FS_SMALL, "LEFT")
+  p.valBox = MakeGPInput(maker, 82, 24, 9)
+  p.valBox:SetPoint("TOPLEFT", maker, "TOPLEFT", 52, -38)
+
+  p.fltLabel = AddText(maker, "条件:", 148, 41, 42, 20, FS_SMALL, "LEFT")
+  p.fltBox = MakeGPInput(maker, 186, 24, 28)
+  p.fltBox:SetPoint("TOPLEFT", maker, "TOPLEFT", 188, -38)
+
+  AddText(maker, "标题:", 388, 41, 42, 20, FS_SMALL, "LEFT")
+  p.titleBox = MakeGPInput(maker, 294, 24, 28)
+  p.titleBox:SetPoint("TOPLEFT", maker, "TOPLEFT", 428, -38)
+
+  p.addBtn = MakeGPBtn(maker, "+ 开启挑战", 124, 26, true, function()
+    local val = tonumber(DS.Trim(p.valBox.eb:GetText() or "")) or 0
+    local flt = DS.Trim(p.fltBox.eb:GetText() or "")
+    local ttl = DS.Trim(p.titleBox.eb:GetText() or "")
+    if val <= 0 then DS.Print("|cffff5c5c[挑战]|r 请输入大于 0 的目标数值。"); return end
+    if gpState.kind == "drop" and flt == "" then DS.Print("|cffff5c5c[挑战]|r 物品掉落挑战必须填写物品名称。"); return end
+    local g, err = DS.AddGoal(nil, gpState.kind, val, flt == "" and "-" or flt, ttl)
+    if g then
+      p.titleBox.eb:SetText("")
+      if gpState.kind == "runs" or gpState.kind == "drop" then p.fltBox.eb:SetText("") end
+      p.valBox.eb:ClearFocus(); p.fltBox.eb:ClearFocus(); p.titleBox.eb:ClearFocus()
+      gpState.page = 1
+      UI.RefreshGoalPanel()
+    else
+      DS.Print("|cffff5c5c[挑战]|r 创建失败：" .. (err or "参数有误"))
+    end
+  end)
+  p.addBtn:SetPoint("TOPRIGHT", maker, "TOPRIGHT", -12, -37)
+
+  for i = 1, GP_ROWS do
+    local c = CreateFrame("Frame", nil, customBox)
+    c:SetSize(w, GP_CARD_H)
+    c:SetPoint("TOPLEFT", customBox, "TOPLEFT", 0, -(76 + (i - 1) * (GP_CARD_H + GP_CARD_GAP)))
+    c.bg = ShadeInset(c, 0, 0.068, 0.085, 0.130, 0.94)
+    c.edges = ThinBorder(c, 0.35, 0.42, 0.56, 0.60)
+    local stripe = c:CreateTexture(nil, "OVERLAY")
+    stripe:SetPoint("TOPLEFT", c, "TOPLEFT", 1, -1)
+    stripe:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 1, 1)
+    stripe:SetWidth(3)
+    c.stripe = stripe
+    local ico = c:CreateTexture(nil, "ARTWORK")
+    ico:SetSize(32, 32)
+    ico:SetPoint("LEFT", c, "LEFT", 14, 0)
+    pcall(ico.SetTexCoord, ico, 0.08, 0.92, 0.08, 0.92)
+    c.ico = ico
+    c.title = AddText(c, "", 56, 8, 520, 20, FS_BODY, "LEFT")
+    c.pinBtn = MakeGPBtn(c, "悬浮中", 68, 20, false, function()
+      if c.goalID and DS.ToggleGoalPin then DS.ToggleGoalPin(c.goalID) end
+    end)
+    c.pinBtn:SetPoint("TOPRIGHT", c, "TOPRIGHT", -74, -8)
+    c.delBtn = MakeGPBtn(c, "删除", 56, 20, false, function()
+      if c.goalID and DS.RemoveGoal then DS.RemoveGoal(c.goalID) end
+    end)
+    c.delBtn:SetPoint("TOPRIGHT", c, "TOPRIGHT", -12, -8)
+    c.delBtn.label:SetTextColor(1, 0.48, 0.52, 1)
+    local barBg = CreateFrame("Frame", nil, c)
+    barBg:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 56, 9)
+    barBg:SetSize(560, 17)
+    Shade(barBg, 0.12, 0.14, 0.20, 0.98)
+    local fill = barBg:CreateTexture(nil, "ARTWORK")
+    fill:SetPoint("TOPLEFT", barBg, "TOPLEFT", 0, 0)
+    fill:SetPoint("BOTTOMLEFT", barBg, "BOTTOMLEFT", 0, 0)
+    fill:SetWidth(2)
+    local pTxt = barBg:CreateFontString(nil, "OVERLAY")
+    pTxt:SetAllPoints()
+    pTxt:SetFont(STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf", FS_SMALL - 1, "OUTLINE")
+    pTxt:SetJustifyH("CENTER")
+    pTxt:SetJustifyV("MIDDLE")
+    pTxt:SetTextColor(1, 1, 1, 1)
+    c.barBg, c.fill, c.progTxt = barBg, fill, pTxt
+    c.rightInfo = AddText(c, "", 628, 34, 228, 18, FS_SMALL - 1, "RIGHT")
+    c:Hide()
+    gpCards[i] = c
+  end
+
+  customBox.emptyTxt = AddText(customBox, C.dim .. "暂无个人挑战 —— 在上方选一个模板即可开启，或在网页端创建后由小助手自动推送|r", 20, 180, w - 40, 26, FS_BODY, "CENTER")
+  customBox.emptyTxt:Hide()
+
+  customBox.prevBtn = MakeGPBtn(customBox, "上一页", 70, 22, false, function()
+    gpState.page = math.max(1, gpState.page - 1); UI.RefreshGoalPanel()
+  end)
+  customBox.prevBtn:SetPoint("BOTTOMLEFT", customBox, "BOTTOMLEFT", 0, 0)
+  customBox.pageTxt = AddText(customBox, "1 / 1", 76, 332, 60, 18, FS_SMALL, "CENTER")
+  customBox.nextBtn = MakeGPBtn(customBox, "下一页", 70, 22, false, function()
+    gpState.page = gpState.page + 1; UI.RefreshGoalPanel()
+  end)
+  customBox.nextBtn:SetPoint("BOTTOMLEFT", customBox, "BOTTOMLEFT", 142, 0)
+
+  p.filterBtns = {}
+  local cFilters = { { "all", "全部", 686 }, { "active", "进行中", 746 }, { "done", "已达成", 810 } }
+  for _, fd in ipairs(cFilters) do
+    local fk, fl, fx = fd[1], fd[2], fd[3]
+    local fb = MakeGPBtn(customBox, fl, 56, 22, false, function()
+      gpState.filter = fk; gpState.page = 1; UI.RefreshGoalPanel()
+    end)
+    fb:SetPoint("BOTTOMLEFT", customBox, "BOTTOMLEFT", fx, 0)
+    p.filterBtns[fk] = fb
+  end
+
+  -- === 子视图 C：荣誉成就与称号收藏墙 (筛选 + 2列×4行翻页，共 44 枚)===
+  local achBox = CreateFrame("Frame", nil, p)
+  achBox:SetSize(w, h - 40)
+  achBox:SetPoint("TOPLEFT", p, "TOPLEFT", 0, -40)
+  p.achBox = achBox
+
+  local curBar = CreateFrame("Frame", nil, achBox)
+  curBar:SetSize(w, 38)
+  curBar:SetPoint("TOPLEFT", achBox, "TOPLEFT", 0, 0)
+  ShadeInset(curBar, 0, 0.08, 0.10, 0.16, 0.96)
+  ThinBorder(curBar, 0.95, 0.77, 0.26, 0.55)
+  achBox.curTitleTxt = AddText(curBar, "", 14, 9, 470, 20, FS_SMALL, "LEFT")
+
+  achBox.unequipBtn = MakeGPBtn(curBar, "卸下", 56, 22, false, function()
+    if DS.EquipTitle then DS.EquipTitle(nil) end
+  end)
+  achBox.unequipBtn:SetPoint("TOPRIGHT", curBar, "TOPRIGHT", -278, -8)
+
+  achBox.filterBtns = {}
+  local aFilters = {
+    { "all",     "全部(44)",  -190, 82 },
+    { "short",   "3-7天(8)",  -102, 82 },
+    { "endless", "打卡(36)",  -10,  86 },
+  }
+  for _, af in ipairs(aFilters) do
+    local fk, fl, fx, fw = af[1], af[2], af[3], af[4]
+    local fb = MakeGPBtn(curBar, fl, fw, 22, false, function()
+      gpState.achFilter = fk
+      gpState.achPage = 1
+      UI.RefreshGoalPanel()
+    end)
+    fb:SetPoint("TOPRIGHT", curBar, "TOPRIGHT", fx, -8)
+    achBox.filterBtns[fk] = fb
+  end
+
+  local colW, rowH, gapX, gapY = 428, 62, 14, 7
+  for i = 1, ACH_PER_PAGE do
+    local col = (i - 1) % 2
+    local row = math.floor((i - 1) / 2)
+    local c = CreateFrame("Frame", nil, achBox)
+    c:SetSize(colW, rowH)
+    c:SetPoint("TOPLEFT", achBox, "TOPLEFT", col * (colW + gapX), -(45 + row * (rowH + gapY)))
+    c.bg = ShadeInset(c, 0, 0.064, 0.080, 0.125, 0.95)
+    c.edges = ThinBorder(c, 0.32, 0.38, 0.50, 0.55)
+    local stripe = c:CreateTexture(nil, "OVERLAY")
+    stripe:SetPoint("TOPLEFT", c, "TOPLEFT", 1, -1)
+    stripe:SetPoint("BOTTOMLEFT", c, "BOTTOMLEFT", 1, 1)
+    stripe:SetWidth(3)
+    c.stripe = stripe
+    local ico = c:CreateTexture(nil, "ARTWORK")
+    ico:SetSize(36, 36)
+    ico:SetPoint("LEFT", c, "LEFT", 12, 0)
+    pcall(ico.SetTexCoord, ico, 0.08, 0.92, 0.08, 0.92)
+    c.ico = ico
+    c.title = AddText(c, "", 56, 10, 272, 20, FS_SMALL, "LEFT")
+    c.sub = AddText(c, "", 56, 33, 272, 18, FS_SMALL - 1, "LEFT")
+    c.eqBtn = MakeGPBtn(c, "未解锁", 72, 22, false, function()
+      if c.defID and c.unlocked and DS.EquipTitle then
+        if c.equipped then DS.EquipTitle(nil) else DS.EquipTitle(c.defID) end
+      end
+    end)
+    c.eqBtn:SetPoint("RIGHT", c, "RIGHT", -10, 0)
+    achCards[i] = c
+  end
+
+  achBox.prevBtn = MakeGPBtn(achBox, "上一页", 70, 22, false, function()
+    gpState.achPage = math.max(1, gpState.achPage - 1)
+    UI.RefreshGoalPanel()
+  end)
+  achBox.prevBtn:SetPoint("BOTTOMLEFT", achBox, "BOTTOMLEFT", 0, 0)
+  achBox.pageTxt = AddText(achBox, "1 / 6", 76, 332, 60, 18, FS_SMALL, "CENTER")
+  achBox.nextBtn = MakeGPBtn(achBox, "下一页", 70, 22, false, function()
+    gpState.achPage = gpState.achPage + 1
+    UI.RefreshGoalPanel()
+  end)
+  achBox.nextBtn:SetPoint("BOTTOMLEFT", achBox, "BOTTOMLEFT", 142, 0)
+  AddText(achBox, C.dim .. "支持滚轮翻页，点击已解锁成就可一键佩戴至主窗口标题栏与战报海报|r", 224, 332, 642, 18, FS_SMALL - 1, "RIGHT")
+
+  gpFrame = p
+  ApplyGPKindUI()
+  return p
+end
+
+function UI.GoalPanelStepPage(step)
+  if gpState.mode == "official" then
+    gpState.offPage = math.max(1, gpState.offPage + step)
+  elseif gpState.mode == "custom" then
+    gpState.page = math.max(1, gpState.page + step)
+  elseif gpState.mode == "ach" then
+    gpState.achPage = math.max(1, gpState.achPage + step)
+  end
+  UI.RefreshGoalPanel()
+end
+
+function UI.RefreshGoalPanel()
+  if not gpFrame or not DS.GoalList then return end
+  local gst = DS.GoalStats and DS.GoalStats() or { active = 0, done = 0 }
+  local ost = DS.OfficialGoalStats and DS.OfficialGoalStats() or { total = 44, unlocked = 0, shortUnlocked = 0, shortTotal = 8, endlessUnlocked = 0, endlessTotal = 36, active = 0 }
+  for mk, mb in pairs(gpFrame.modeBtns) do
+    SetGPBtnActive(mb, mk == gpState.mode)
+  end
+  gpFrame.statsTxt:SetText(string.format("成就 %s%d/%d|r · 进行中 %s%d|r · 个人 %d",
+    C.gold, ost.unlocked, ost.total, C.blue, ost.active, gst.active))
+
+  local hudOn = not (DS.db and DS.db.settings and DS.db.settings.goalHudShow == false)
+  gpFrame.hudToggleBtn.label:SetText(hudOn and "悬浮条：开" or "悬浮条：关")
+  SetGPBtnActive(gpFrame.hudToggleBtn, hudOn)
+  gpFrame.clearDoneBtn:SetShown(gpState.mode == "custom")
+
+  gpFrame.offBox:SetShown(gpState.mode == "official")
+  gpFrame.endBox:SetShown(gpState.mode == "endless")
+  gpFrame.customBox:SetShown(gpState.mode == "custom")
+  gpFrame.achBox:SetShown(gpState.mode == "ach")
+
+  if gpState.mode == "official" then
+    local defs = DS.OFFICIAL_CHALLENGES or {}
+    local og = (DS.db and DS.db.officialGoals) or {}
+    local ach = (DS.db and DS.db.achievements) or {}
+    local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
+    local pages = math.max(1, math.ceil(#defs / OFF_ROWS))
+    gpState.offPage = math.max(1, math.min(gpState.offPage, pages))
+    gpFrame.offBox.pageTxt:SetText(string.format("%d / %d", gpState.offPage, pages))
+    for i = 1, OFF_ROWS do
+      local def = defs[(gpState.offPage - 1) * OFF_ROWS + i]
+      local c = offCards[i]
+      if def then
+        c.defID = def.id
+        local st = og[def.id]
+        local unlocked = (ach[def.id] ~= nil)
+        local rgb = Q_RGB[def.quality] or { 0.95, 0.77, 0.26 }
+        local qh = Q_HEX[def.quality] or C.gold
+        pcall(c.ico.SetTexture, c.ico, def.icon)
+        c.stripe:SetColorTexture(rgb[1], rgb[2], rgb[3], unlocked and 1 or 0.75)
+        SetBorderColor(c.edges, rgb[1], rgb[2], rgb[3], unlocked and 0.85 or 0.45)
+        local modeTag = (def.mode == "daily") and string.format("连续%d天", def.days) or string.format("%d天累计", def.days)
+        c.title:SetText(string.format("%s%s|r  %s[%s]|r  %s奖励称号：【%s】|r",
+          qh, def.name, C.dim, modeTag, C.grey, def.title))
+
+        if unlocked then
+          c.desc:Hide()
+          c.barBg:Show()
+          c.fill:SetColorTexture(0.12, 0.78, 0.54, 0.92)
+          c.fill:SetWidth(560)
+          c.progTxt:SetText("✓ 已达成成就：【" .. def.achName .. "】")
+          local ua = ach[def.id].unlockedAt
+          c.rightMeta:SetText(C.green .. (ua and ua > 0 and ("达成于 " .. date("%m-%d", ua)) or "已解锁") .. "|r")
+          local isEq = (eq and eq.id == def.id)
+          c.btnAction = isEq and "unequip" or "equip"
+          c.btnMain.label:SetText(isEq and "✓ 佩戴中" or "佩戴称号")
+          SetGPBtnActive(c.btnMain, true, isEq)
+          c.btnSub:Hide()
+        elseif st and st.status == "active" then
+          c.desc:Hide()
+          c.barBg:Show()
+          if def.mode == "daily" then
+            local doneDays = tonumber(st.doneDays) or tonumber(st.current) or 0
+            local todayVal = tonumber(st.todayVal) or 0
+            local dailyTgt = math.max(1, tonumber(def.dailyTarget) or 1)
+            local todayDone = (st.todayDone == true)
+            local ratio = todayDone and 1 or math.max(0, math.min(1, todayVal / dailyTgt))
+            local pct = math.floor(ratio * 100 + 0.5)
+            c.fill:SetColorTexture(todayDone and 0.12 or rgb[1], todayDone and 0.78 or rgb[2], todayDone and 0.54 or rgb[3], 0.92)
+            c.fill:SetWidth(math.max(3, 560 * ratio))
+            local tText = DS.FormatGoalProgress({ kind = def.kind, current = todayVal, target = dailyTgt })
+            if todayDone then
+              c.progTxt:SetText(string.format("✓ 今日达标 (%d/%d 天)  ·  今日 %s", doneDays, def.days, tText))
+            else
+              c.progTxt:SetText(string.format("已连续 %d/%d 天  ·  今日 %s (%d%%)", doneDays, def.days, tText, pct))
+            end
+            local reqTxt = (def.kind == "income" or def.kind == "net")
+              and ("每日 ≥ " .. DS.Money(dailyTgt))
+              or string.format("每日 ≥ %d 次", dailyTgt)
+            c.rightMeta:SetText(C.grey .. reqTxt .. "|r")
+          else
+            local cur = tonumber(st.current) or 0
+            local tgt = math.max(1, tonumber(def.target) or 1)
+            local ratio = math.max(0, math.min(1, cur / tgt))
+            local pct = math.floor(ratio * 100 + 0.5)
+            c.fill:SetColorTexture(rgb[1], rgb[2], rgb[3], 0.92)
+            c.fill:SetWidth(math.max(3, 560 * ratio))
+            local pText = DS.FormatGoalProgress({ kind = def.kind, current = cur, target = tgt })
+            c.progTxt:SetText(string.format("%s  ·  %d%%", pText, pct))
+            c.rightMeta:SetText(C.grey .. "截止 " .. (st.endDay and string.sub(st.endDay, 6) or "-") .. "|r")
+          end
+          c.btnAction = "pin"
+          local pinned = (st.pinned ~= false)
+          c.btnMain.label:SetText(pinned and "悬浮中" or "已收起")
+          SetGPBtnActive(c.btnMain, pinned)
+          c.btnSub:Show()
+        else
+          c.barBg:Hide()
+          c.desc:Show()
+          local reason = (st and st.failReason and st.failReason ~= "") and st.failReason or "已逾期"
+          local extra = (st and st.status == "expired") and (C.red .. "（" .. reason .. "，可重新挑战）|r") or ""
+          c.desc:SetText(C.grey .. def.desc .. "  ·  成就：【" .. def.achName .. "】" .. extra .. "|r")
+          c.rightMeta:SetText(qh .. (Q_NAME[def.quality] or "稀有") .. "成就|r")
+          c.btnAction = "start"
+          c.btnMain.label:SetText((st and st.status == "expired") and "重新挑战" or "接受挑战")
+          SetGPBtnActive(c.btnMain, true, false)
+          c.btnSub:Hide()
+        end
+        c:Show()
+      else
+        c:Hide()
+      end
+    end
+  elseif gpState.mode == "endless" then
+    local defs = DS.ENDLESS_CHALLENGES or {}
+    local eg = (DS.db and DS.db.endlessGoals) or {}
+    local ach = (DS.db and DS.db.achievements) or {}
+    local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
+    for i = 1, 4 do
+      local def = defs[i]
+      local c = endCards[i]
+      if def and c then
+        c.trackID = def.id
+        local st = eg[def.id] or {}
+        local totalDays = tonumber(st.totalDays) or 0
+        local streak = tonumber(st.streak) or 0
+        local bestStreak = tonumber(st.bestStreak) or 0
+        local todayVal = tonumber(st.todayVal) or 0
+        local todayDone = (st.todayDone == true)
+        pcall(c.ico.SetTexture, c.ico, def.icon)
+
+        local nextTier, bestTier, nextIdx = nil, nil, nil
+        local tiers = def.tiers or {}
+        for ti_idx, t in ipairs(tiers) do
+          local aid = def.id .. ":" .. tostring(t.days)
+          if ach[aid] then
+            bestTier = { days = t.days, quality = t.quality, title = t.title, achName = t.achName, id = aid }
+          elseif not nextTier then
+            nextTier = t
+            nextIdx = ti_idx
+          end
+        end
+
+        if todayDone then
+          c.stripe:SetColorTexture(0.16, 0.84, 0.56, 1)
+          SetBorderColor(c.edges, 0.16, 0.84, 0.56, 0.78)
+        else
+          c.stripe:SetColorTexture(0.96, 0.77, 0.26, 0.88)
+          SetBorderColor(c.edges, 0.45, 0.50, 0.65, 0.65)
+        end
+
+        local todayBadge = todayDone and (C.green .. "[✓ 今日已打卡]|r") or (C.gold .. "[今日待打卡]|r")
+        local nextInfo = nextTier
+          and string.format("%s下一称号：【%s】(%d天)|r", Q_HEX[nextTier.quality] or C.gold, nextTier.title, nextTier.days)
+          or ((Q_HEX[6] or C.gold) .. "★ 已破 3650 天十年巅峰 · 无限累加中|r")
+        c.title:SetText(string.format("%s%s|r  %s  %s", C.white, def.name, todayBadge, nextInfo))
+
+        local tgtDays = nextTier and nextTier.days or ((math.floor(totalDays / 365) + 1) * 365)
+        local ratio = nextTier and math.max(0, math.min(1, totalDays / math.max(1, tgtDays))) or 1
+        local barR = nextTier and (todayDone and 0.12 or 0.96) or 0.12
+        local barG = nextTier and (todayDone and 0.78 or 0.77) or 0.84
+        local barB = nextTier and (todayDone and 0.54 or 0.26) or 0.56
+        c.fill:SetColorTexture(barR, barG, barB, 0.92)
+        c.fill:SetWidth(math.max(3, 540 * ratio))
+        local todayStr = DS.FormatGoalProgress({ kind = def.kind, current = todayVal, target = def.dailyTarget })
+        if nextTier then
+          c.progTxt:SetText(string.format("累计 %d / %d 天  ·  今日 %s", totalDays, tgtDays, todayStr))
+        else
+          c.progTxt:SetText(string.format("累计 %d 天（下一年度纪念 %d 天） · 今日 %s", totalDays, tgtDays, todayStr))
+        end
+
+        -- 动态滑动 5 档窗口：覆盖 30 ~ 3650 天全部 9 档
+        local anchorIdx = nextIdx or #tiers
+        local winStart = math.max(1, math.min(math.max(1, #tiers - 4), anchorIdx - 2))
+        for ti = 1, 5 do
+          local chip = c.tierChips[ti]
+          local t = tiers[winStart + ti - 1]
+          if chip and t then
+            local aid = def.id .. ":" .. tostring(t.days)
+            local unl = (ach[aid] ~= nil)
+            local isNext = (nextTier and nextTier.days == t.days)
+            local rgb = Q_RGB[t.quality] or { 0.95, 0.77, 0.26 }
+            local qh = Q_HEX[t.quality] or C.gold
+            chip.tipTitle = string.format("%s%d天 ·【%s】|r", qh, t.days, t.title)
+            chip.tipDesc = string.format("成就：%s\n当前累计：%d 天\n状态：%s", t.achName, totalDays, unl and "已解锁（点击右侧按钮佩戴）" or string.format("还差 %d 天达标", math.max(0, t.days - totalDays)))
+            if unl then
+              chip.bg:SetColorTexture(rgb[1] * 0.24, rgb[2] * 0.24, rgb[3] * 0.24, 0.96)
+              SetBorderColor(chip.edges, rgb[1], rgb[2], rgb[3], 0.92)
+              chip.txt:SetText(qh .. "✓ " .. t.days .. "天|r")
+            elseif isNext then
+              chip.bg:SetColorTexture(0.16, 0.19, 0.28, 0.96)
+              SetBorderColor(chip.edges, rgb[1], rgb[2], rgb[3], 0.65)
+              chip.txt:SetText(C.white .. t.days .. "天·冲击中|r")
+            else
+              chip.bg:SetColorTexture(0.08, 0.10, 0.14, 0.92)
+              SetBorderColor(chip.edges, 0.26, 0.30, 0.40, 0.45)
+              chip.txt:SetText(C.dim .. t.days .. "天|r")
+            end
+            chip:Show()
+          elseif chip then
+            chip:Hide()
+          end
+        end
+
+        c.streakTxt:SetText(string.format("连胜 %s%d|r 天  ·  最长 %s%d|r 天", C.gold, streak, C.blue, bestStreak))
+
+        local pinned = (st.pinned == true)
+        c.pinBtn.label:SetText(pinned and "悬浮中" or "挂悬浮")
+        SetGPBtnActive(c.pinBtn, pinned)
+
+        if bestTier then
+          local isEq = (eq and eq.id == bestTier.id)
+          c.bestAchID = bestTier.id
+          c.bestEquipped = isEq
+          c.eqBtn.label:SetText(isEq and "✓ 佩戴中" or "佩戴最高")
+          SetGPBtnActive(c.eqBtn, true, isEq)
+          c.eqBtn:Show()
+        else
+          c.bestAchID = nil
+          c.eqBtn:Hide()
+        end
+        c:Show()
+      elseif c then
+        c:Hide()
+      end
+    end
+  elseif gpState.mode == "custom" then
+    for fk, fb in pairs(gpFrame.filterBtns) do SetGPBtnActive(fb, fk == gpState.filter) end
+    local list = DS.GoalList(gpState.filter)
+    local total = #list
+    local pages = math.max(1, math.ceil(total / GP_ROWS))
+    gpState.page = math.max(1, math.min(gpState.page, pages))
+    gpFrame.customBox.pageTxt:SetText(string.format("%d / %d", gpState.page, pages))
+    gpFrame.customBox.emptyTxt:SetShown(total == 0)
+    for i = 1, GP_ROWS do
+      local g = list[(gpState.page - 1) * GP_ROWS + i]
+      local c = gpCards[i]
+      if g then
+        c.goalID = g.id
+        local meta = KIND_META[g.kind] or KIND_META.income
+        pcall(c.ico.SetTexture, c.ico, meta.icon)
+        local srcTag = g.fromWeb and (C.blue .. "[网页]|r ") or (C.dim .. "[本地]|r ")
+        local dayTag = g.day and (C.dim .. "  " .. string.sub(g.day, 6) .. "|r") or ""
+        if g.done then
+          c.stripe:SetColorTexture(0.16, 0.84, 0.56, 0.95)
+          SetBorderColor(c.edges, 0.20, 0.80, 0.56, 0.58)
+          c.title:SetText(C.green .. "✓ " .. (g.title or "挑战达成") .. "|r  " .. srcTag .. dayTag)
+          c.fill:SetColorTexture(0.12, 0.78, 0.54, 0.92)
+          c.rightInfo:SetText(C.green .. "达成于 " .. (g.doneAt and g.doneAt > 0 and date("%H:%M", g.doneAt) or "今日") .. "|r")
+        else
+          c.stripe:SetColorTexture(0.96, 0.77, 0.26, 0.95)
+          SetBorderColor(c.edges, 0.95, 0.77, 0.26, 0.42)
+          c.title:SetText(C.gold .. (g.title or "挑战目标") .. "|r  " .. srcTag .. dayTag)
+          c.fill:SetColorTexture(0.96, 0.77, 0.26, 0.92)
+          local left = math.max(0, (tonumber(g.target) or 0) - (tonumber(g.current) or 0))
+          c.rightInfo:SetText(C.grey .. ((g.kind == "income" or g.kind == "net") and ("还差 " .. DS.Money(left)) or string.format("还差 %d %s", left, g.kind == "runs" and "次" or "件")) .. "|r")
+        end
+        local cur = tonumber(g.current) or 0
+        local tgt = math.max(1, tonumber(g.target) or 1)
+        local ratio = math.max(0, math.min(1, cur / tgt))
+        local pct = math.floor(ratio * 100 + 0.5)
+        local pText = DS.FormatGoalProgress and DS.FormatGoalProgress(g) or ""
+        c.fill:SetWidth(math.max(2, 560 * ratio))
+        c.progTxt:SetText(g.done and ("✓ 已达成 · " .. pText) or string.format("%s  ·  %d%%", pText, pct))
+        local pinned = not g.hidden
+        c.pinBtn.label:SetText(pinned and "悬浮中" or "已收起")
+        SetGPBtnActive(c.pinBtn, pinned)
+        c:Show()
+      else
+        c:Hide()
+      end
+    end
+  else
+    local catalog = DS.AllAchievementsCatalog and DS.AllAchievementsCatalog() or {}
+    local ach = (DS.db and DS.db.achievements) or {}
+    local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
+    if eq then
+      local qc = Q_HEX[eq.quality] or C.gold
+      gpFrame.achBox.curTitleTxt:SetText(string.format("佩戴中：%s【%s】|r %s（%d/%d）|r", qc, eq.title, C.dim, ost.unlocked, ost.total))
+      gpFrame.achBox.unequipBtn:Show()
+    else
+      gpFrame.achBox.curTitleTxt:SetText(string.format("未佩戴称号 %s（已解锁 %d/%d 项）|r", C.dim, ost.unlocked, ost.total))
+      gpFrame.achBox.unequipBtn:Hide()
+    end
+    for fk, fb in pairs(gpFrame.achBox.filterBtns or {}) do
+      SetGPBtnActive(fb, fk == gpState.achFilter)
+    end
+    local filtered = {}
+    for _, item in ipairs(catalog) do
+      if gpState.achFilter == "all" or item.group == gpState.achFilter then
+        filtered[#filtered + 1] = item
+      end
+    end
+    local pages = math.max(1, math.ceil(#filtered / ACH_PER_PAGE))
+    gpState.achPage = math.max(1, math.min(gpState.achPage, pages))
+    gpFrame.achBox.pageTxt:SetText(string.format("%d / %d", gpState.achPage, pages))
+    for i = 1, ACH_PER_PAGE do
+      local def = filtered[(gpState.achPage - 1) * ACH_PER_PAGE + i]
+      local c = achCards[i]
+      if def and c then
+        local a = ach[def.id]
+        local unlocked = (a ~= nil)
+        local isEq = (eq and eq.id == def.id)
+        local rgb = Q_RGB[def.quality] or { 0.95, 0.77, 0.26 }
+        local qh = Q_HEX[def.quality] or C.gold
+        c.defID, c.unlocked, c.equipped = def.id, unlocked, isEq
+        pcall(c.ico.SetTexture, c.ico, def.icon)
+        c.ico:SetDesaturated(not unlocked)
+        if unlocked then
+          c.stripe:SetColorTexture(rgb[1], rgb[2], rgb[3], 1)
+          SetBorderColor(c.edges, rgb[1], rgb[2], rgb[3], 0.85)
+          c.title:SetText(qh .. "★ " .. def.achName .. "|r " .. C.white .. "【" .. def.title .. "】|r")
+          c.sub:SetText(C.green .. "解锁于 " .. (a.unlockedAt and a.unlockedAt > 0 and date("%Y-%m-%d", a.unlockedAt) or "已达成") .. "|r")
+          c.eqBtn.label:SetText(isEq and "✓ 佩戴中" or "佩戴")
+          SetGPBtnActive(c.eqBtn, true, isEq)
+        else
+          c.stripe:SetColorTexture(0.28, 0.32, 0.40, 0.55)
+          SetBorderColor(c.edges, 0.28, 0.32, 0.40, 0.45)
+          c.title:SetText(C.dim .. def.achName .. " · 【" .. def.title .. "】|r")
+          c.sub:SetText(C.dim .. def.desc .. "|r")
+          c.eqBtn.label:SetText("未解锁")
+          SetGPBtnActive(c.eqBtn, false)
+        end
+        c:Show()
+      elseif c then
+        c:Hide()
+      end
+    end
+  end
+end
+end)() -- end Goal Panel closure
 
 UI.Rows = rows
 UI.COLS = COLS

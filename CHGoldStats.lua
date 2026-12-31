@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.7.0"
+  return "2.12.8"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -300,49 +300,84 @@ function DS.ItemQualityColor(itemOrID)
   return 0.65, 0.68, 0.75
 end
 
--- 按大概的宽度截断：一个汉字算一个字宽，字母数字算半个多。安全保留颜色码、内联图标(|T...|t)与超链接
+-- 按大概的宽度截断：一个汉字算一个字宽，字母数字算半个多。
+-- 安全保留 |cn命名颜色码:、|cXXXXXXXX、|A...|a、|T...|t 与超链接(|H...|h...|h)，截断时合法闭合链接
 function DS.Cut(text, maxChars)
   text = tostring(text or "")
   local out, used, i, n = {}, 0, 1, #text
+  local inLink = false
   while i <= n do
     local c = string.byte(text, i)
-    if c == 0x7C and text:sub(i + 1, i + 1) == "c" then
-      out[#out + 1] = text:sub(i, i + 9) -- |cXXXXXXXX 颜色码，不占宽度
-      i = i + 10
-    elseif c == 0x7C and text:sub(i + 1, i + 1) == "r" then
-      out[#out + 1] = "|r"
-      i = i + 2
-    elseif c == 0x7C and text:sub(i + 1, i + 1) == "T" then
-      local te = text:find("|t", i + 2, true)
-      if te then
-        if used + 1 > maxChars then
-          out[#out + 1] = "…|r"
-          break
+    if c == 0x7C then
+      local nxt = text:sub(i + 1, i + 1)
+      if nxt == "c" then
+        if text:sub(i + 2, i + 2) == "n" then
+          local colon = text:find(":", i + 3, true)
+          if colon and colon - i <= 48 then
+            out[#out + 1] = text:sub(i, colon) -- |cnIQ2: 命名颜色码，不占宽度
+            i = colon + 1
+          else
+            out[#out + 1] = text:sub(i, i + 9)
+            i = i + 10
+          end
+        else
+          out[#out + 1] = text:sub(i, i + 9) -- |cXXXXXXXX 颜色码，不占宽度
+          i = i + 10
         end
-        out[#out + 1] = text:sub(i, te + 1)
-        used = used + 1
-        i = te + 2
+      elseif nxt == "r" then
+        out[#out + 1] = "|r"
+        i = i + 2
+      elseif nxt == "T" then
+        local te = text:find("|t", i + 2, true)
+        if te then
+          if used + 1 > maxChars then
+            out[#out + 1] = inLink and "…|h|r" or "…|r"
+            break
+          end
+          out[#out + 1] = text:sub(i, te + 1)
+          used = used + 1
+          i = te + 2
+        else
+          out[#out + 1] = text:sub(i, i)
+          i = i + 1
+        end
+      elseif nxt == "A" then
+        local ae = text:find("|a", i + 2, true)
+        if ae then
+          if used + 1 > maxChars then
+            out[#out + 1] = inLink and "…|h|r" or "…|r"
+            break
+          end
+          out[#out + 1] = text:sub(i, ae + 1)
+          used = used + 1
+          i = ae + 2
+        else
+          out[#out + 1] = text:sub(i, i)
+          i = i + 1
+        end
+      elseif nxt == "H" then
+        local he = text:find("|h", i + 2, true)
+        if he then
+          out[#out + 1] = text:sub(i, he + 1)
+          inLink = true
+          i = he + 2
+        else
+          out[#out + 1] = text:sub(i, i)
+          i = i + 1
+        end
+      elseif nxt == "h" then
+        out[#out + 1] = "|h"
+        inLink = false
+        i = i + 2
       else
         out[#out + 1] = text:sub(i, i)
         i = i + 1
       end
-    elseif c == 0x7C and text:sub(i + 1, i + 1) == "H" then
-      local he = text:find("|h", i + 2, true)
-      if he then
-        out[#out + 1] = text:sub(i, he + 1)
-        i = he + 2
-      else
-        out[#out + 1] = text:sub(i, i)
-        i = i + 1
-      end
-    elseif c == 0x7C and text:sub(i + 1, i + 1) == "h" then
-      out[#out + 1] = "|h"
-      i = i + 2
     else
       local len = c >= 0xF0 and 4 or (c >= 0xE0 and 3 or (c >= 0x80 and 2 or 1))
       local w = len >= 3 and 1 or 0.55
       if used + w > maxChars then
-        out[#out + 1] = "…|r"
+        out[#out + 1] = inLink and "…|h|r" or "…|r"
         break
       end
       used = used + w
@@ -493,14 +528,66 @@ function DS.OnLoaded()
 end
 
 function DS.CharKey()
-  local name, realm = "?", ""
-  if UnitName then
-    name = UnitName("player") or "?"
+  local name, realm = nil, nil
+  if type(UnitFullName) == "function" then
+    local ok, n, r = pcall(UnitFullName, "player")
+    if ok then
+      if Text(n) and n ~= "" then name = n end
+      if Text(r) and r ~= "" then realm = r end
+    end
   end
-  if GetRealmName then
-    realm = GetRealmName() or ""
+  if (not name or name == "") and UnitName then
+    local ok, n = pcall(UnitName, "player")
+    if ok and Text(n) and n ~= "" then name = n end
   end
-  return name .. " - " .. realm
+  if (not realm or realm == "") and GetRealmName then
+    local ok, r = pcall(GetRealmName)
+    if ok and Text(r) and r ~= "" then realm = r end
+  end
+  return (name or "?") .. " - " .. (realm or "")
+end
+
+-- 按最后一个 " - " 精准拆分存档角色键，完整保留角色名自带的后缀或连接符
+function DS.SplitCharKey(key)
+  if not Text(key) or key == "" then return "?", "" end
+  local s = DS.Trim(tostring(key))
+  local lastPos = nil
+  local startIdx = 1
+  while true do
+    local p = s:find(" - ", startIdx, true)
+    if not p then break end
+    lastPos = p
+    startIdx = p + 3
+  end
+  if lastPos then
+    local nm = DS.Trim(s:sub(1, lastPos - 1))
+    local rm = DS.Trim(s:sub(lastPos + 3))
+    return (nm ~= "" and nm or "?"), rm
+  end
+  return s, ""
+end
+
+-- 获取角色展示名：保留完整角色名后缀；若账号下存在同名不同服角色，自动附带服务器名区分
+function DS.DisplayCharName(key)
+  if not Text(key) or key == "" then return "?" end
+  local name, realm = DS.SplitCharKey(key)
+  if not name or name == "?" then return tostring(key) end
+  if realm ~= "" and DS.db and type(DS.db.chars) == "table" then
+    local dup = false
+    for ck, cd in pairs(DS.db.chars) do
+      if type(ck) == "string" and type(cd) == "table" and ck ~= key then
+        local onm, orm = DS.SplitCharKey(ck)
+        if onm == name and orm ~= realm then
+          dup = true
+          break
+        end
+      end
+    end
+    if dup then
+      return name .. "-" .. realm
+    end
+  end
+  return name
 end
 
 -- 当前角色的数据：runs 是打完的记录，entries 是进本的时间，current 是正在计时的这一次
@@ -552,21 +639,26 @@ end
 
 function DS.OnLogin()
   DS.data = DS.Data()
-  -- 读条那会儿可能还读不到角色名：名字出来以后，把记在临时名下的数据挪过来
+  -- 读条那会儿可能还读不到角色名或服务器名：就绪后把记在 "?" 临时键或空服务器后缀过渡键下的数据挪过来
   local live = DS.key
+  local liveName, liveRealm = DS.SplitCharKey(live)
   for key, d in pairs(DS.db.chars) do
-    if key ~= live and key:find("^%?") and next(d) then
+    local isTemp = (key ~= live) and (type(d) == "table") and (
+      key:find("^%?")
+      or (liveRealm ~= "" and key == (liveName .. " - "))
+    )
+    if isTemp and next(d) then
       local cur = DS.data
-      if d.current then
+      if d.current and not cur.current then
         cur.current = d.current
       end
-      for _, r in ipairs(d.runs) do
+      for _, r in ipairs(d.runs or {}) do
         cur.runs[#cur.runs + 1] = r
       end
-      for group, list in pairs(d.entries) do
+      for group, list in pairs(d.entries or {}) do
         cur.entries[group] = cur.entries[group] or list
       end
-      for _, b in ipairs(d.blocked) do
+      for _, b in ipairs(d.blocked or {}) do
         cur.blocked[#cur.blocked + 1] = b
       end
       for dayKey, l in pairs(d.ledger or {}) do
@@ -596,6 +688,12 @@ function DS.OnLogin()
   if DS.BackfillCraftCosts then
     DS.BackfillCraftCosts()
   end
+  if DS.MergeAdjacentFarms then
+    local mergedCnt = DS.MergeAdjacentFarms(DS.data, 180)
+    if mergedCnt and mergedCnt > 0 then
+      DS.Print(string.format("已自动合并 %d 条相连区域的野外刷金碎片记录。", mergedCnt))
+    end
+  end
   -- v2.4.18 & v2.5.2 历史脏数据自检与清洗：修正漏算现金的旧资产快照、清洗旧版切图假 0 对称冲正脏流水、补标同账号内部邮件转账
   if DS.AuditAndCleanOldData and (not DS.db.dataCleanV2418 or not DS.db.dataCleanV252) then
     DS.db.dataCleanV2418 = true
@@ -616,6 +714,9 @@ function DS.OnLogin()
     DS.SyncSoldPrices()
   end
   DS.RecordAssetSnapshot(now, false)
+  if DS.EvaluateAllGoals then
+    pcall(DS.EvaluateAllGoals, true)
+  end
   -- 不在 PLAYER_LOGIN 抢跑结算：此时 IsInInstance / GetInstanceInfo 可能尚未就绪，
   -- 统一由 PLAYER_ENTERING_WORLD + 延迟补检 + Tick 兜底触发 CheckZone，避免误清副本状态或漏检
   DS.zonePending = true
@@ -632,7 +733,7 @@ function DS.OnLogin()
     end)
     C_Timer.After(20, function()
       if DS.ready then
-        DS.Print(string.format("|cff7fb8ff已加载 v%s。您可以在 CurseForge (CHGoldStats) 或 GitHub Releases (chenghaoorange/CHGoldStats) 下载更新。|r", DS.VERSION))
+        DS.Print(string.format("|cff7fb8ff已加载 v%s。官网：https://wow.gangsdk.com（也可在 CurseForge / 新手盒子 / 黑盒工坊更新）。|r", DS.VERSION))
         local ah = DS.AuctionDataStatus and DS.AuctionDataStatus()
         if ah and ah.stale then
           DS.Print(string.format("|cffffaa33提醒：本地拍卖行(AH)价格数据已超过 %d 天未更新，请抽空前往拍卖行扫描以保持估价准确。|r", ah.days or 3))
@@ -640,7 +741,7 @@ function DS.OnLogin()
       end
     end)
   else
-    DS.Print(string.format("|cff7fb8ff已加载 v%s。您可以在 CurseForge (CHGoldStats) 或 GitHub Releases (chenghaoorange/CHGoldStats) 下载更新。|r", DS.VERSION))
+    DS.Print(string.format("|cff7fb8ff已加载 v%s。官网：https://wow.gangsdk.com（也可在 CurseForge / 新手盒子 / 黑盒工坊更新）。|r", DS.VERSION))
   end
   if not DS.db.settings.welcomed then
     DS.db.settings.welcomed = true
@@ -950,7 +1051,7 @@ function DS.GlobalLockStatus(now)
   local curKey = DS.CharKey and DS.CharKey() or nil
   for charKey, charData in pairs(chars) do
     if type(charData) == "table" and type(charData.entries) == "table" then
-      local shortChar = (charKey ~= "_cur" and curKey and charKey ~= curKey) and (charKey:match("^([^%-]+)") or charKey) or nil
+      local shortChar = (charKey ~= "_cur" and curKey and charKey ~= curKey) and DS.DisplayCharName(charKey) or nil
       for group, list in pairs(charData.entries) do
         local winEntries = {}
         local isDungeon = false
@@ -2319,6 +2420,347 @@ function DS.FinishNow(run, now, first, quiet)
   DS.Finish(run, quiet)
 end
 
+-- ---------------------------------------------------------------------------
+-- 野外跨界相连区域统一引擎（相连区组 + 怪物族群/生物类型 + 掉落指纹 + 历史合并）
+-- ---------------------------------------------------------------------------
+DS.FARM_LINKED_ZONES = {
+  { ["死木兽穴"] = true, ["海加尔山"] = true, ["费伍德森林"] = true },
+  { ["木喉要塞"] = true, ["冬泉谷"] = true },
+  { ["东瘟疫之地"] = true, ["西瘟疫之地"] = true },
+  { ["燃烧平原"] = true, ["灼热峡谷"] = true, ["黑石山"] = true },
+  { ["希利苏斯"] = true, ["安其拉"] = true },
+  { ["逆风小径"] = true, ["暮色森林"] = true, ["悲伤沼泽"] = true },
+  { ["诅咒之地"] = true, ["悲伤沼泽"] = true },
+  { ["荆棘谷"] = true, ["藏宝海湾"] = true },
+}
+
+-- 提取怪物族群前缀（UTF-8 中文取前 2 个汉字，如“死木”；英文取首词，如“Deadwood”）
+function DS.ExtractMobPrefix(mobName)
+  if not Text(mobName) then return nil end
+  local s = DS.Trim(mobName)
+  if s == "" then return nil end
+  local b1 = string.byte(s, 1)
+  if b1 and b1 >= 128 then
+    local chars = {}
+    local idx, len = 1, #s
+    while idx <= len and #chars < 2 do
+      local c = string.byte(s, idx)
+      local step = 1
+      if c >= 240 then step = 4
+      elseif c >= 224 then step = 3
+      elseif c >= 192 then step = 2 end
+      chars[#chars + 1] = string.sub(s, idx, math.min(len, idx + step - 1))
+      idx = idx + step
+    end
+    if #chars >= 2 then
+      local pre = table.concat(chars)
+      if pre ~= "" and pre ~= "未知" then return pre end
+    end
+    return s
+  end
+  local word = s:match("^([A-Za-z]+)")
+  if word and #word >= 3 then return word end
+  return nil
+end
+
+function DS.AreLinkedFarmZones(zonesMap, curZone)
+  if type(zonesMap) ~= "table" or not Text(curZone) or curZone == "" then return false end
+  if zonesMap[curZone] then return true end
+  for _, grp in ipairs(DS.FARM_LINKED_ZONES or {}) do
+    if grp[curZone] then
+      for z, ok in pairs(zonesMap) do
+        if ok and grp[z] then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+function DS.FormatFarmName(zonesMap, fallback)
+  local list = {}
+  if type(zonesMap) == "table" then
+    for z, ok in pairs(zonesMap) do
+      if ok and Text(z) and z ~= "" and z ~= "野外区域" then
+        list[#list + 1] = z
+      end
+    end
+  end
+  if #list == 0 then return (Text(fallback) and fallback ~= "") and fallback or "野外区域" end
+  if #list == 1 then return list[1] end
+  table.sort(list)
+  if #list == 2 then
+    return list[1] .. "·" .. list[2]
+  end
+  return list[1] .. "·" .. list[2] .. "等"
+end
+
+function DS.FormatFarmMobTag(prefixes, types)
+  local bestPre, bestPreN = nil, 0
+  if type(prefixes) == "table" then
+    for k, v in pairs(prefixes) do
+      local n = tonumber(v) or 0
+      if n > bestPreN then bestPre, bestPreN = k, n end
+    end
+  end
+  local bestType, bestTypeN = nil, 0
+  if type(types) == "table" then
+    for k, v in pairs(types) do
+      local n = tonumber(v) or 0
+      if n > bestTypeN then bestType, bestTypeN = k, n end
+    end
+  end
+  if bestPre and bestType then return bestPre .. " · " .. bestType end
+  return bestPre or bestType or nil
+end
+
+function DS.RecordFarmMob(farm, info)
+  if not farm or type(info) ~= "table" then return end
+  farm.mobs = farm.mobs or {}
+  farm.mobPrefixes = farm.mobPrefixes or {}
+  farm.mobTypes = farm.mobTypes or {}
+  if Text(info.name) and info.name ~= "" then
+    farm.mobs[info.name] = (farm.mobs[info.name] or 0) + 1
+  end
+  if Text(info.prefix) and info.prefix ~= "" then
+    farm.mobPrefixes[info.prefix] = (farm.mobPrefixes[info.prefix] or 0) + 1
+  end
+  if Text(info.ctype) and info.ctype ~= "" then
+    farm.mobTypes[info.ctype] = (farm.mobTypes[info.ctype] or 0) + 1
+  end
+end
+
+function DS.CaptureFarmMob(unit)
+  unit = unit or "target"
+  if type(UnitExists) ~= "function" then return nil end
+  local okE, ex = pcall(UnitExists, unit)
+  if not (okE and DS.Usable(ex) and ex) then return nil end
+  if type(UnitIsPlayer) == "function" then
+    local okP, isP = pcall(UnitIsPlayer, unit)
+    if okP and DS.Usable(isP) and isP then return nil end
+  end
+  -- 仅采样敌对或已死亡可拾取的目标
+  local isHostile = false
+  if type(UnitCanAttack) == "function" then
+    local okA, canAtk = pcall(UnitCanAttack, "player", unit)
+    if okA and DS.Usable(canAtk) and canAtk then isHostile = true end
+  end
+  local isDead = false
+  if type(UnitIsDead) == "function" then
+    local okD, d = pcall(UnitIsDead, unit)
+    if okD and DS.Usable(d) and d then isDead = true end
+  end
+  if not isHostile and not isDead then return nil end
+
+  local ctype = nil
+  if type(UnitCreatureType) == "function" then
+    local okT, rawT = pcall(UnitCreatureType, unit)
+    if okT and DS.Usable(rawT) and Text(rawT) and rawT ~= "" then
+      if rawT == "小动物" or rawT == "Critter" then return nil end
+      ctype = DS.Trim(rawT)
+    end
+  end
+
+  local name = nil
+  if type(UnitName) == "function" then
+    local okN, rawN = pcall(UnitName, unit)
+    if okN and DS.Usable(rawN) and Text(rawN) and rawN ~= "" then
+      name = DS.Trim(rawN)
+    end
+  end
+  if not name and not ctype then return nil end
+
+  local now = time()
+  local info = { name = name, prefix = DS.ExtractMobPrefix(name), ctype = ctype, at = now }
+  DS._lastFarmMob = info
+  local farm = DS.data and DS.data.farm
+  if farm then
+    local key = (name or "") .. "|" .. (ctype or "")
+    if farm._lastMobKey ~= key or (now - (farm._lastMobAt or 0)) >= 2 then
+      farm._lastMobKey = key
+      farm._lastMobAt = now
+      DS.RecordFarmMob(farm, info)
+    end
+  end
+  return info
+end
+
+function DS.ShouldUnifyFarmZone(farm, curZone, itemID, now)
+  if not farm or not Text(curZone) or curZone == "" then return false end
+  farm.zones = farm.zones or { [farm.name or curZone] = true }
+  if farm.zones[curZone] then return true end
+  -- 层 1：相连野外刷怪区组
+  if DS.AreLinkedFarmZones(farm.zones, curZone) then
+    return true
+  end
+  now = now or time()
+  local sinceLoot = math.max(0, now - (farm.lastLootAt or farm.startedAt or now))
+  -- 层 2：怪物名 / 族群前缀 / 生物类型匹配
+  local mob = DS._lastFarmMob
+  if mob and (now - (mob.at or 0)) <= 15 then
+    if mob.name and farm.mobs and farm.mobs[mob.name] then
+      return true
+    end
+    if mob.prefix and farm.mobPrefixes and farm.mobPrefixes[mob.prefix] then
+      return true
+    end
+    if mob.ctype and farm.mobTypes and farm.mobTypes[mob.ctype] and sinceLoot <= 90 then
+      return true
+    end
+  end
+  -- 层 3：掉落物品指纹匹配（120 秒内连续掉同种物品）
+  if itemID and farm.items and farm.items[itemID] and sinceLoot <= 120 then
+    return true
+  end
+  return false
+end
+
+local function FarmZonesMapFromRec(rec)
+  local zm = {}
+  if type(rec.zones) == "table" and #rec.zones > 0 then
+    for _, z in ipairs(rec.zones) do
+      if Text(z) and z ~= "" then zm[z] = true end
+    end
+  elseif Text(rec.name) and rec.name ~= "" then
+    -- 兼容历史单区或已用 · 拼接过的名称
+    for part in string.gmatch(rec.name, "[^·]+") do
+      local p = DS.Trim(part)
+      if p ~= "" and p ~= "野外区域" and p ~= "等" then
+        p = p:gsub("等$", "")
+        if p ~= "" then zm[p] = true end
+      end
+    end
+    if next(zm) == nil then zm[rec.name] = true end
+  end
+  return zm
+end
+
+function DS.CanMergeFarmRecs(prev, rec, maxGap)
+  if type(prev) ~= "table" or type(rec) ~= "table" then return false end
+  maxGap = tonumber(maxGap) or 180
+  local prevEnd = tonumber(prev.endAt) or ((tonumber(prev.at) or 0) + (tonumber(prev.secs) or 0))
+  local recStart = tonumber(rec.at) or 0
+  local gap = recStart - prevEnd
+  if gap < -10 or gap > maxGap then return false end
+
+  local zm1 = FarmZonesMapFromRec(prev)
+  local zm2 = FarmZonesMapFromRec(rec)
+  for z, ok in pairs(zm2) do
+    if ok and (zm1[z] or DS.AreLinkedFarmZones(zm1, z)) then
+      return true
+    end
+  end
+  -- 族群前缀交集匹配
+  if type(prev.mobPrefixes) == "table" and type(rec.mobPrefixes) == "table" then
+    for k, v in pairs(rec.mobPrefixes) do
+      if v and prev.mobPrefixes[k] then return true end
+    end
+  end
+  return false
+end
+
+function DS.MergeFarmRecords(prev, rec)
+  if type(prev) ~= "table" or type(rec) ~= "table" then return prev end
+  local prevStart = tonumber(prev.at) or 0
+  local prevEnd = tonumber(prev.endAt) or (prevStart + (tonumber(prev.secs) or 0))
+  local recStart = tonumber(rec.at) or prevStart
+  local recEnd = tonumber(rec.endAt) or (recStart + (tonumber(rec.secs) or 0))
+
+  prev.at = (prevStart > 0 and recStart > 0) and math.min(prevStart, recStart) or (prevStart > 0 and prevStart or recStart)
+  prev.endAt = math.max(prevEnd, recEnd)
+  prev.secs = (tonumber(prev.secs) or 0) + (tonumber(rec.secs) or 0)
+  prev.coin = (tonumber(prev.coin) or 0) + (tonumber(rec.coin) or 0)
+  prev.loot = (tonumber(prev.loot) or 0) + (tonumber(rec.loot) or 0)
+  prev.vendorLoot = (tonumber(prev.vendorLoot) or 0) + (tonumber(rec.vendorLoot) or 0)
+  prev.itemCount = (tonumber(prev.itemCount) or 0) + (tonumber(rec.itemCount) or 0)
+  prev.unpriced = (tonumber(prev.unpriced) or 0) + (tonumber(rec.unpriced) or 0)
+
+  -- 合并区域集合并重算规范名称
+  local zm = FarmZonesMapFromRec(prev)
+  for z, ok in pairs(FarmZonesMapFromRec(rec)) do
+    if ok then zm[z] = true end
+  end
+  local zList = {}
+  for z, ok in pairs(zm) do if ok then zList[#zList + 1] = z end end
+  table.sort(zList)
+  prev.zones = zList
+  prev.name = DS.FormatFarmName(zm, prev.name)
+
+  -- 合并怪物特征
+  prev.mobPrefixes = prev.mobPrefixes or {}
+  prev.mobTypes = prev.mobTypes or {}
+  for k, v in pairs(rec.mobPrefixes or {}) do
+    prev.mobPrefixes[k] = (prev.mobPrefixes[k] or 0) + (tonumber(v) or 0)
+  end
+  for k, v in pairs(rec.mobTypes or {}) do
+    prev.mobTypes[k] = (prev.mobTypes[k] or 0) + (tonumber(v) or 0)
+  end
+  prev.mobTag = DS.FormatFarmMobTag(prev.mobPrefixes, prev.mobTypes) or prev.mobTag or rec.mobTag
+
+  -- 合并物品清单并按总价值保留 Top 10
+  local byId = {}
+  for _, it in ipairs(prev.items or {}) do
+    if type(it) == "table" and it[1] then
+      local cur = byId[it[1]]
+      if cur then
+        cur[2] = cur[2] + (tonumber(it[2]) or 0)
+        cur[3] = cur[3] + (tonumber(it[3]) or 0)
+      else
+        byId[it[1]] = { it[1], tonumber(it[2]) or 0, tonumber(it[3]) or 0 }
+      end
+    end
+  end
+  for _, it in ipairs(rec.items or {}) do
+    if type(it) == "table" and it[1] then
+      local cur = byId[it[1]]
+      if cur then
+        cur[2] = cur[2] + (tonumber(it[2]) or 0)
+        cur[3] = cur[3] + (tonumber(it[3]) or 0)
+      else
+        byId[it[1]] = { it[1], tonumber(it[2]) or 0, tonumber(it[3]) or 0 }
+      end
+    end
+  end
+  local mergedItems = {}
+  for _, v in pairs(byId) do mergedItems[#mergedItems + 1] = v end
+  table.sort(mergedItems, function(a, b)
+    if (a[3] or 0) ~= (b[3] or 0) then return (a[3] or 0) > (b[3] or 0) end
+    return (a[1] or 0) < (b[1] or 0)
+  end)
+  local top = {}
+  for i = 1, math.min(10, #mergedItems) do top[i] = mergedItems[i] end
+  prev.items = top
+  return prev
+end
+
+function DS.MergeAdjacentFarms(charData, maxGap)
+  if type(charData) ~= "table" or type(charData.farms) ~= "table" or #charData.farms < 2 then
+    return 0
+  end
+  table.sort(charData.farms, function(a, b)
+    return (tonumber(a and a.at) or 0) < (tonumber(b and b.at) or 0)
+  end)
+  local out = { charData.farms[1] }
+  local mergedCount = 0
+  for i = 2, #charData.farms do
+    local cur = charData.farms[i]
+    local prev = out[#out]
+    if cur and prev and DS.CanMergeFarmRecs(prev, cur, maxGap or 180) then
+      if DS.RecordTombstone then DS.RecordTombstone("farm", cur, DS.key) end
+      DS.MergeFarmRecords(prev, cur)
+      mergedCount = mergedCount + 1
+    elseif cur then
+      out[#out + 1] = cur
+    end
+  end
+  if mergedCount > 0 then
+    charData.farms = out
+    DS.lastFarm = out[#out]
+  end
+  return mergedCount
+end
+
 -- 看一眼人在哪：进本了就开始计时，出本了先等一会儿（可能马上又回来）
 function DS.StartFarm(zone)
   local data = DS.data
@@ -2327,28 +2769,55 @@ function DS.StartFarm(zone)
   local z = (Text(zone) and zone ~= "") and zone or ZoneText(GetRealZoneText)
   if not z or z == "" then z = "野外区域" end
   local farm = {
-    name = z, type = "farm", startedAt = now, lastLootAt = now, secs = 0,
+    name = z, zones = { [z] = true }, type = "farm", startedAt = now, lastLootAt = now, secs = 0,
     coin = 0, quest = 0, vendor = 0, repair = 0, bosses = 0, items = {},
+    mobs = {}, mobPrefixes = {}, mobTypes = {},
   }
   data.farm = farm
+  if DS.CaptureFarmMob then
+    local mob = DS.CaptureFarmMob("target")
+    if not mob and DS._lastFarmMob and (now - (DS._lastFarmMob.at or 0)) <= 15 then
+      DS.RecordFarmMob(farm, DS._lastFarmMob)
+    end
+  end
   DS.ApplyAutoSwitchScope(true)
   return farm
 end
 
-function DS.TouchFarm(nowTime)
+function DS.TouchFarm(nowTime, itemID)
   local data = DS.data
   if not data then return nil end
   local now = nowTime or time()
+  if DS.CaptureFarmMob then
+    DS.CaptureFarmMob("target")
+  end
   local farm = data.farm
   if not farm then
     farm = DS.StartFarm()
   else
     local curZone = ZoneText(GetRealZoneText)
-    if curZone ~= "" and farm.name == "野外区域" then
-      farm.name = curZone
+    farm.zones = farm.zones or { [farm.name or "野外区域"] = true }
+    if curZone ~= "" and not farm.zones[curZone] then
+      if farm.name == "野外区域" then
+        farm.name = curZone
+        farm.zones = { [curZone] = true }
+        farm.zoneLeftAt = nil
+      elseif DS.ShouldUnifyFarmZone(farm, curZone, itemID, now) then
+        farm.zones[curZone] = true
+        farm.zoneLeftAt = nil
+        farm.name = DS.FormatFarmName(farm.zones, farm.name)
+      else
+        DS.FinishFarm(false)
+        farm = DS.StartFarm(curZone)
+      end
+    elseif curZone ~= "" and farm.zones[curZone] then
+      farm.zoneLeftAt = nil
     end
   end
   if farm then
+    if DS._lastFarmMob and (now - (DS._lastFarmMob.at or 0)) <= 15 and not farm._lastMobKey then
+      DS.RecordFarmMob(farm, DS._lastFarmMob)
+    end
     farm.lastLootAt = now
     farm.secs = math.max(0, now - (farm.startedAt or now))
   end
@@ -2373,10 +2842,20 @@ function DS.FinishFarm(quiet)
   end
   local loot, items, unpriced = DS.ValueItems(farm)
   local vendorLoot = DS.VendorLootValue(farm)
+  local zList = {}
+  for z, ok in pairs(farm.zones or {}) do
+    if ok and Text(z) and z ~= "" and z ~= "野外区域" then zList[#zList + 1] = z end
+  end
+  table.sort(zList)
+  local recName = #zList > 0 and DS.FormatFarmName(farm.zones, farm.name) or (farm.name or "野外区域")
   local rec = {
     at = farm.startedAt or now,
     endAt = endAt,
-    name = farm.name or "野外区域",
+    name = recName,
+    zones = (#zList > 0) and zList or nil,
+    mobTag = DS.FormatFarmMobTag(farm.mobPrefixes, farm.mobTypes),
+    mobPrefixes = (farm.mobPrefixes and next(farm.mobPrefixes)) and farm.mobPrefixes or nil,
+    mobTypes = (farm.mobTypes and next(farm.mobTypes)) and farm.mobTypes or nil,
     type = "farm",
     secs = secs,
     coin = farm.coin or 0,
@@ -2389,15 +2868,22 @@ function DS.FinishFarm(quiet)
     itemCount = DS.ItemCount(farm),
   }
   data.farms = data.farms or {}
-  data.farms[#data.farms + 1] = rec
-  while #data.farms > (DS.db and DS.db.settings and DS.db.settings.maxRuns or 300) do
-    table.remove(data.farms, 1)
+  local prev = data.farms[#data.farms]
+  if prev and DS.CanMergeFarmRecs and DS.CanMergeFarmRecs(prev, rec, 180) then
+    DS.MergeFarmRecords(prev, rec)
+    rec = prev
+  else
+    data.farms[#data.farms + 1] = rec
+    while #data.farms > (DS.db and DS.db.settings and DS.db.settings.maxRuns or 300) do
+      table.remove(data.farms, 1)
+    end
   end
   DS.lastFarm = rec
   if not quiet and DS.db and DS.db.settings and DS.db.settings.announce ~= false then
-    local perHour = secs >= 60 and DS.Gold((rec.coin + (rec.loot or 0)) * 3600 / secs) or "-"
+    local totalSecs = tonumber(rec.secs) or secs
+    local perHour = totalSecs >= 60 and DS.Gold((rec.coin + (rec.loot or 0)) * 3600 / totalSecs) or "-"
     DS.Print(string.format("野外Farm [%s] 结束：用时 %s，拾取金币 %s，拾取参考 %s（%s/小时）。",
-      rec.name, DS.Clock(secs), DS.Money(rec.coin, true), DS.Money(rec.loot or 0), perHour))
+      rec.name, DS.Clock(totalSecs), DS.Money(rec.coin, true), DS.Money(rec.loot or 0), perHour))
   end
   if not (data.current and data.current.inside) then
     DS.ApplyAutoSwitchScope(false)
@@ -2536,11 +3022,12 @@ function DS.CheckZone()
   elseif DS.data.farm then
     local farm = DS.data.farm
     local curZone = ZoneText(GetRealZoneText)
+    farm.zones = farm.zones or { [farm.name or "野外区域"] = true }
     if curZone ~= "" and farm.name and farm.name ~= "野外区域" then
-      if curZone ~= farm.name then
-        farm.zoneLeftAt = farm.zoneLeftAt or now
-      else
+      if farm.zones[curZone] or (DS.AreLinkedFarmZones and DS.AreLinkedFarmZones(farm.zones, curZone)) then
         farm.zoneLeftAt = nil
+      else
+        farm.zoneLeftAt = farm.zoneLeftAt or now
       end
     end
   end
@@ -2660,28 +3147,35 @@ local function BeforeParen(str)
   return cut and str:sub(1, cut - 1) or str
 end
 
--- 提取干净的角色短名（剥离颜色码、首尾空白、括号后缀、服务器后缀与头衔空格）
+-- 提取干净的角色名（剥离颜色码、括号注释与 " - 服务器名" 规范后缀，保留角色名自带后缀）
 function DS.CleanCharShortName(name)
   if not Text(name) then return nil end
-  local s = tostring(name):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+  local s = tostring(name):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
   s = DS.Trim(BeforeParen(s) or s)
   if s == "" then return nil end
-  local short = s:match("^([^%-%s]+)") or s
-  short = DS.Trim(short)
-  return (short ~= "" and short ~= "?") and short or nil
+  local nm = DS.SplitCharKey(s)
+  nm = DS.Trim(nm or s)
+  if DS.db and type(DS.db.chars) == "table" and nm:find("-", 1, true) then
+    for k in pairs(DS.db.chars) do
+      local kn = DS.SplitCharKey(k)
+      if kn == nm then
+        return (nm ~= "" and nm ~= "?") and nm or nil
+      end
+    end
+  end
+  return (nm ~= "" and nm ~= "?") and nm or nil
 end
 
--- 判断角色名是否属于本账号下的其他已记录角色（用于识别大小号邮件互寄内部转账）
+-- 判断角色名是否属于本账号下的其他已记录角色（支持跨服同名与同前缀不同后缀）
 function DS.IsOwnAltName(name, excludeKey)
   local want = DS.CleanCharShortName(name)
   if not want or not DS.db or type(DS.db.chars) ~= "table" then
     return false, nil
   end
-  local exShort = excludeKey and DS.CleanCharShortName(excludeKey) or nil
   for k, cd in pairs(DS.db.chars) do
     if type(k) == "string" and type(cd) == "table" and k ~= excludeKey then
-      local ks = DS.CleanCharShortName(k)
-      if ks and ks == want and ks ~= exShort then
+      local ks, kr = DS.SplitCharKey(k)
+      if ks == want or (kr ~= "" and (ks .. "-" .. kr) == want) then
         return true, k
       end
     end
@@ -4645,7 +5139,7 @@ function DS.RaidLootList(allChars)
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for key, charData in pairs(DS.db.chars) do
       if type(charData) == "table" then
-        local short = key == DS.key and nil or (key:match("^([^%-]+)") or key)
+        local short = key == DS.key and nil or DS.DisplayCharName(key)
         addFrom(charData, short)
       end
     end
@@ -4749,7 +5243,7 @@ function DS.AllTrades(allChars)
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for key, charData in pairs(DS.db.chars) do
       if type(charData) == "table" then
-        local short = key == DS.key and nil or (key:match("^([^%-]+)") or key)
+        local short = key == DS.key and nil or DS.DisplayCharName(key)
         addFrom(charData, short)
       end
     end
@@ -4981,8 +5475,8 @@ function DS.AllIncomes(allChars, kindFilter)
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for key, charData in pairs(DS.db.chars) do
       if type(charData) == "table" then
-        local shortChar = key:match("^([^%-]+)")
-        collect(charData.incomes, shortChar and DS.Trim(shortChar) or key)
+        local shortChar = DS.DisplayCharName(key)
+        collect(charData.incomes, shortChar)
       end
     end
     table.sort(out, function(a, b)
@@ -5860,10 +6354,25 @@ function DS.MarkHistoricalInternalTransfers()
     if type(k) == "string" and type(cd) == "table" then
       local short = DS.CleanCharShortName(k)
       if short then
-        ownByShort[short] = k
+        ownByShort[short] = ownByShort[short] or {}
+        ownByShort[short][#ownByShort[short] + 1] = k
+        local _, realm = DS.SplitCharKey(k)
+        if realm ~= "" then
+          local full = short .. "-" .. realm
+          ownByShort[full] = ownByShort[full] or {}
+          ownByShort[full][#ownByShort[full] + 1] = k
+        end
         charCount = charCount + 1
       end
     end
+  end
+  local function PickOtherCharKey(nameShort, selfKey)
+    local cands = nameShort and ownByShort[nameShort]
+    if not cands then return nil end
+    for _, ck in ipairs(cands) do
+      if ck ~= selfKey then return ck end
+    end
+    return nil
   end
   if charCount < 2 then
     return 0
@@ -5889,7 +6398,7 @@ function DS.MarkHistoricalInternalTransfers()
           local afterColon = d:match("^收到邮件：(.+)$") or d:match("^收到邮件:%s*(.+)$")
           local rawSender = afterColon and BeforeParen(afterColon) or nil
           local senderShort = rawSender and DS.CleanCharShortName(rawSender) or nil
-          local senderKey = senderShort and ownByShort[senderShort] or nil
+          local senderKey = PickOtherCharKey(senderShort, charKey)
           if senderKey and senderKey ~= charKey then
             if not inc.internal then
               newlyMarked = newlyMarked + 1
@@ -5939,7 +6448,7 @@ function DS.MarkHistoricalInternalTransfers()
           local afterPrefix = d:match("^邮寄给本号角色%s+(.+)$")
           local rawTarget = afterPrefix and BeforeParen(afterPrefix) or nil
           local targetShort = rawTarget and DS.CleanCharShortName(rawTarget) or nil
-          local targetKey = targetShort and ownByShort[targetShort] or nil
+          local targetKey = PickOtherCharKey(targetShort, charKey)
           if targetKey and targetKey ~= charKey then
             local targetCD = DS.db.chars[targetKey]
             local bestInc, bestDt = nil, nil
@@ -6278,8 +6787,8 @@ function DS.AllExpenses(allChars, kindFilter)
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for key, charData in pairs(DS.db.chars) do
       if type(charData) == "table" then
-        local shortChar = key:match("^([^%-]+)")
-        collect(charData.expenses, shortChar and DS.Trim(shortChar) or key)
+        local shortChar = DS.DisplayCharName(key)
+        collect(charData.expenses, shortChar)
       end
     end
     table.sort(out, function(a, b)
@@ -7057,9 +7566,12 @@ function DS.OnLoot(msg)
       if DS.OnDropWatchLoot then
         DS.OnDropWatchLoot(itemID, qty, link, nowTime)
       end
+      if DS.OnGoalLoot then
+        pcall(DS.OnGoalLoot, itemID, qty, link)
+      end
     end
   elseif canFarm then
-    local farm = DS.TouchFarm(time())
+    local farm = DS.TouchFarm(time(), itemID)
     if farm then
       farm.items[itemID] = (farm.items[itemID] or 0) + qty
       DS.Refresh()
@@ -7067,6 +7579,9 @@ function DS.OnLoot(msg)
     local link = msg:match("(|c%x+|Hitem:.-|h%[.-%]|h|r)") or msg:match("(|Hitem:.-|h%[.-%]|h)")
     if DS.OnDropWatchLoot then
       DS.OnDropWatchLoot(itemID, qty, link, nowTime)
+    end
+    if DS.OnGoalLoot then
+      pcall(DS.OnGoalLoot, itemID, qty, link)
     end
   end
 end
@@ -8021,7 +8536,7 @@ function DS.BankCharList()
   local curKey = DS.CharKey and DS.CharKey() or nil
   for k, charData in pairs(chars) do
     if type(charData) == "table" then
-      local short = k:match("^([^%-]+)") or k
+      local short = DS.DisplayCharName(k)
       local isCur = (charData == DS.data) or (curKey and k == curKey)
       local cash = 0
       if isCur and GetMoneySafe then
@@ -8078,9 +8593,9 @@ function DS.BankSummary(allChars, overrideBagCounts, filterCharKey)
   local function shortName(charKey)
     if type(charKey) ~= "string" or charKey == "" then
       local cur = DS.CharKey and DS.CharKey() or ""
-      return (cur:match("^([^%-]+)") or cur)
+      return DS.DisplayCharName(cur)
     end
-    return (charKey:match("^([^%-]+)") or charKey)
+    return DS.DisplayCharName(charKey)
   end
   local function latestLedgerMoney(charData)
     if charData == DS.data then
@@ -9161,8 +9676,8 @@ local function CollectCharList(allChars, fieldName)
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for key, charData in pairs(DS.db.chars) do
       if type(charData) == "table" then
-        local shortChar = key:match("^([^%-]+)")
-        push(charData[fieldName], shortChar and DS.Trim(shortChar) or key)
+        local shortChar = DS.DisplayCharName(key)
+        push(charData[fieldName], shortChar)
       end
     end
     table.sort(out, function(a, b)
@@ -9263,8 +9778,8 @@ function DS.AllValuables(allChars)
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for key, charData in pairs(DS.db.chars) do
       if type(charData) == "table" then
-        local short = key:match("^([^%-]+)")
-        appendFrom(charData, short and DS.Trim(short) or key)
+        local short = DS.DisplayCharName(key)
+        appendFrom(charData, short)
       end
     end
     table.sort(out, function(a, b)
@@ -10303,6 +10818,10 @@ end
 
 -- 摸尸体/打开拾取窗时记录 Boss 掉落（即使本人未获得拾取权或未分到装备也能完整记录）
 function DS.OnLootOpened()
+  if DS.CaptureFarmMob then
+    DS.CaptureFarmMob("target")
+    DS.CaptureFarmMob("mouseover")
+  end
   if DS.OnDropWatchLootOpened then
     DS.OnDropWatchLootOpened()
   end
@@ -10458,8 +10977,7 @@ function DS.BossKillList(allChars)
   end
   if allChars and DS.db and type(DS.db.chars) == "table" then
     for k, cd in pairs(DS.db.chars) do
-      local shortName = k:match("^([^%-]+)") or k
-      shortName = shortName:gsub("%s+$", "")
+      local shortName = DS.DisplayCharName(k)
       CollectChar(cd, shortName)
     end
   elseif DS.data then
@@ -11150,6 +11668,15 @@ function DS.Tick()
   if DS.TickDropWatches then
     DS.TickDropWatches(now)
   end
+  if not DS._lastGoalTick or (now - DS._lastGoalTick) >= 2 then
+    DS._lastGoalTick = now
+    if DS.EvaluateGoals then pcall(DS.EvaluateGoals, false) end
+    if DS.EvaluateOfficialGoals then pcall(DS.EvaluateOfficialGoals, false) end
+  end
+  if DS.EvaluateEndlessGoals and (not DS._lastEndlessTick or (now - DS._lastEndlessTick) >= 5) then
+    DS._lastEndlessTick = now
+    pcall(DS.EvaluateEndlessGoals, false)
+  end
   -- 副本位置兜底轮询：刚上线 API 延迟就绪、或当前认为在副本外但客户端实际已在副本内时立即补检
   if not DS.manual then
     local curRun = DS.data and DS.data.current
@@ -11186,15 +11713,16 @@ function DS.Tick()
   local farm = DS.data and DS.data.farm
   if farm then
     local curZone = ZoneText(GetRealZoneText)
+    farm.zones = farm.zones or { [farm.name or "野外区域"] = true }
     if curZone ~= "" and farm.name and farm.name ~= "野外区域" then
-      if curZone ~= farm.name then
-        farm.zoneLeftAt = farm.zoneLeftAt or now
-      else
+      if farm.zones[curZone] or (DS.AreLinkedFarmZones and DS.AreLinkedFarmZones(farm.zones, curZone)) then
         farm.zoneLeftAt = nil
+      else
+        farm.zoneLeftAt = farm.zoneLeftAt or now
       end
     end
     local idleLimit = math.max(30, tonumber(DS.db and DS.db.settings and DS.db.settings.farmIdle) or 300)
-    if (farm.zoneLeftAt and (now - farm.zoneLeftAt >= 10))
+    if (farm.zoneLeftAt and (now - farm.zoneLeftAt >= 45))
       or (now - (farm.lastLootAt or farm.startedAt or now) >= idleLimit) then
       DS.FinishFarm(false)
     else
@@ -11704,6 +12232,10 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
                 end
               end
             end
+            if delay == 1.5 and DS.ready then
+              if DS.EvaluateAllGoals then pcall(DS.EvaluateAllGoals, true) end
+              if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+            end
           end)
         end
       end
@@ -11758,6 +12290,9 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     DS.OnPlayerCombatStart()
   elseif event == "PLAYER_TARGET_CHANGED" then
     DS.ScanTargetBoss()
+    if DS.CaptureFarmMob then
+      DS.CaptureFarmMob("target")
+    end
     if DS.OnDropWatchTarget then
       DS.OnDropWatchTarget()
     end
@@ -12067,6 +12602,10 @@ function DS.Slash(input)
     else
       DS.Print("现在没有在计时。")
     end
+  elseif cmd == "goal" or cmd == "挑战" then
+    if DS.GoalSlash then
+      DS.GoalSlash(rest)
+    end
   elseif cmd == "drop" then
     local run = DS.data.current
     if run then
@@ -12325,6 +12864,10 @@ function DS.Slash(input)
     for _, line in ipairs(errors) do
       DS.Print(line)
     end
+  elseif cmd == "goal" or cmd == "挑战" then
+    if DS.GoalSlash then
+      DS.GoalSlash(rest)
+    end
   elseif cmd == "drop" then
     local sub = DS.Trim(rest or "")
     if sub == "" then
@@ -12556,7 +13099,7 @@ function DS.AllRaidCDs(now)
         end
       end
       if lvl >= 60 or #active > 0 then
-        local short = k:match("^([^%-]+)") or k
+        local short = DS.DisplayCharName(k)
         out[#out + 1] = {
           key = k,
           name = short,
@@ -13258,5 +13801,1265 @@ function DS.TickDropWatches(now)
     if DS.UI.dropWatchFrame and DS.UI.dropWatchFrame:IsShown() and DS.UI.RefreshDropWatch then
       DS.UI.RefreshDropWatch()
     end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- 挑战目标监控引擎（支持网页下发、小助手口令秒开、实时进度与达成庆贺）
+-- ---------------------------------------------------------------------------
+local function GoalTodayStr()
+  return date("%Y-%m-%d")
+end
+
+local function GoalNotify(text)
+  if RaidNotice_AddMessage and RaidWarningFrame then
+    pcall(RaidNotice_AddMessage, RaidWarningFrame, text, { r = 1, g = 0.85, b = 0.32 })
+  elseif UIErrorsFrame and UIErrorsFrame.AddMessage then
+    pcall(UIErrorsFrame.AddMessage, UIErrorsFrame, text, 1, 0.85, 0.32, 1.0, 4.0)
+  end
+  if PlaySound then
+    local ok = pcall(PlaySound, 8959)
+    if not ok then pcall(PlaySound, "LEVELUP") end
+  end
+end
+
+local function GoalEnsureDB()
+  if not DS.db then return {} end
+  if type(DS.db.goals) ~= "table" then DS.db.goals = {} end
+  return DS.db.goals
+end
+
+function DS.GoalList(mode)
+  local list = GoalEnsureDB()
+  local today = GoalTodayStr()
+  local out = {}
+  mode = mode or "hud"
+  for _, g in ipairs(list) do
+    if type(g) == "table" and g.id then
+      if mode == "hud" then
+        if (not g.hidden) and ((g.day == today) or (not g.done)) then
+          out[#out + 1] = g
+        end
+      elseif mode == "active" then
+        if not g.done then out[#out + 1] = g end
+      elseif mode == "done" then
+        if g.done then out[#out + 1] = g end
+      else
+        out[#out + 1] = g
+      end
+    end
+  end
+  if mode == "hud" and DS.db and type(DS.db.officialGoals) == "table" and DS.OFFICIAL_CHALLENGES then
+    for _, def in ipairs(DS.OFFICIAL_CHALLENGES) do
+      local st = DS.db.officialGoals[def.id]
+      if type(st) == "table" and st.pinned ~= false and (st.status == "active" or (st.status == "done" and st.doneAt and date("%Y-%m-%d", st.doneAt) == today)) then
+        if def.mode == "daily" then
+          local doneDays = tonumber(st.doneDays) or tonumber(st.current) or 0
+          out[#out + 1] = {
+            id = def.id,
+            kind = def.kind,
+            target = def.dailyTarget or 1,
+            current = tonumber(st.todayVal) or 0,
+            title = string.format("[官%d/%d天] %s", doneDays, def.days, def.name),
+            day = today,
+            done = (st.status == "done"),
+            todayDone = (st.todayDone == true),
+            doneAt = st.doneAt or 0,
+            collapsed = st.collapsed and true or false,
+            isOfficial = true,
+          }
+        else
+          out[#out + 1] = {
+            id = def.id,
+            kind = def.kind,
+            target = def.target,
+            current = tonumber(st.current) or 0,
+            title = "[官] " .. def.name,
+            day = st.startDay or today,
+            done = (st.status == "done"),
+            doneAt = st.doneAt or 0,
+            collapsed = st.collapsed and true or false,
+            isOfficial = true,
+          }
+        end
+      end
+    end
+  end
+  if mode == "hud" and DS.db and type(DS.db.endlessGoals) == "table" and DS.ENDLESS_CHALLENGES then
+    for _, def in ipairs(DS.ENDLESS_CHALLENGES) do
+      local st = DS.db.endlessGoals[def.id]
+      if type(st) == "table" and st.pinned then
+        local totalDays = tonumber(st.totalDays) or 0
+        out[#out + 1] = {
+          id = def.id,
+          kind = def.kind,
+          target = def.dailyTarget,
+          current = tonumber(st.todayVal) or 0,
+          title = string.format("[打卡·%d天] %s", totalDays, def.name),
+          day = today,
+          done = st.todayDone and true or false,
+          doneAt = 0,
+          collapsed = st.collapsed and true or false,
+          isEndless = true,
+        }
+      end
+    end
+  end
+  if mode ~= "hud" then
+    table.sort(out, function(a, b)
+      local ad = a.done and 1 or 0
+      local bd = b.done and 1 or 0
+      if ad ~= bd then return ad < bd end
+      return (tonumber(a.createdAt) or 0) > (tonumber(b.createdAt) or 0)
+    end)
+  end
+  return out
+end
+
+function DS.GoalStats()
+  local list = GoalEnsureDB()
+  local today = GoalTodayStr()
+  local st = { total = 0, active = 0, done = 0, todayTotal = 0, todayDone = 0 }
+  for _, g in ipairs(list) do
+    if type(g) == "table" and g.id then
+      st.total = st.total + 1
+      if g.done then st.done = st.done + 1 else st.active = st.active + 1 end
+      if g.day == today then
+        st.todayTotal = st.todayTotal + 1
+        if g.done then st.todayDone = st.todayDone + 1 end
+      end
+    end
+  end
+  return st
+end
+
+function DS.ToggleGoalPin(id)
+  local list = GoalEnsureDB()
+  for _, g in ipairs(list) do
+    if g and g.id == id then
+      g.hidden = not g.hidden
+      break
+    end
+  end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+end
+
+function DS.ClearDoneGoals()
+  local list = GoalEnsureDB()
+  local removed = 0
+  for i = #list, 1, -1 do
+    if list[i] and list[i].done then
+      table.remove(list, i)
+      removed = removed + 1
+    end
+  end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+  return removed
+end
+
+function DS.AddGoal(id, kind, rawVal, filterName, title)
+  local list = GoalEnsureDB()
+  kind = tostring(kind or "income"):lower()
+  if kind ~= "income" and kind ~= "net" and kind ~= "runs" and kind ~= "drop" then
+    return nil, "不支持的目标类型"
+  end
+  local num = tonumber(rawVal) or 0
+  if num <= 0 then
+    return nil, "目标数值必须大于 0"
+  end
+  local target = num
+  if (kind == "income" or kind == "net") and num < 10000 then
+    -- 口令传入 100 表示 100 金，自动换算为铜币
+    target = math.floor(num * 10000 + 0.5)
+  end
+  local flt = DS.Trim(tostring(filterName or ""))
+  if flt == "-" then flt = "" end
+  local today = GoalTodayStr()
+  id = DS.Trim(tostring(id or ""))
+  if id == "" then
+    id = string.format("l%d", time() % 1000000)
+  end
+  if not title or DS.Trim(tostring(title)) == "" then
+    if kind == "income" then
+      title = string.format("今日收入 %d 金", math.floor(target / 10000 + 0.5))
+    elseif kind == "net" then
+      title = string.format("今日净赚 %d 金", math.floor(target / 10000 + 0.5))
+    elseif kind == "runs" then
+      title = flt ~= "" and string.format("今日刷 %s %d 次", flt, target) or string.format("今日刷本 %d 次", target)
+    else
+      title = string.format("刷齐 %d 个%s", target, flt ~= "" and flt or "物品")
+    end
+  end
+
+  local found
+  for _, g in ipairs(list) do
+    if type(g) == "table" and g.id == id then
+      found = g
+      break
+    end
+  end
+  local now = time()
+  if found then
+    found.kind = kind
+    found.target = target
+    found.filter = flt
+    found.title = DS.Trim(tostring(title))
+    found.hidden = false
+    found.day = found.day or today
+  else
+    local startBag = 0
+    if kind == "drop" and flt ~= "" and DS.DropWatchStock then
+      local b, bk = DS.DropWatchStock(nil, flt)
+      startBag = (b or 0) + (bk or 0)
+    end
+    found = {
+      id = id,
+      kind = kind,
+      target = target,
+      filter = flt,
+      title = DS.Trim(tostring(title)),
+      day = today,
+      current = 0,
+      startBag = startBag,
+      done = false,
+      doneAt = 0,
+      collapsed = false,
+      hidden = false,
+      createdAt = now,
+    }
+    list[#list + 1] = found
+  end
+  if kind == "drop" and flt ~= "" and DS.AddDropWatch then
+    pcall(DS.AddDropWatch, flt)
+  end
+  DS.EvaluateGoals(true)
+  DS.Print("|cfff5c542[挑战]|r 已开启目标：" .. found.title)
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+  return found
+end
+
+function DS.RemoveGoal(id)
+  local list = GoalEnsureDB()
+  for i = #list, 1, -1 do
+    if list[i] and list[i].id == id then
+      table.remove(list, i)
+    end
+  end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+end
+
+function DS.ToggleGoalCollapse(id)
+  local list = GoalEnsureDB()
+  for _, g in ipairs(list) do
+    if g and g.id == id then
+      g.collapsed = not g.collapsed
+      break
+    end
+  end
+  if DS.db and type(DS.db.officialGoals) == "table" and DS.db.officialGoals[id] then
+    DS.db.officialGoals[id].collapsed = not DS.db.officialGoals[id].collapsed
+  end
+  if DS.db and type(DS.db.endlessGoals) == "table" and DS.db.endlessGoals[id] then
+    DS.db.endlessGoals[id].collapsed = not DS.db.endlessGoals[id].collapsed
+  end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+end
+
+function DS.HideGoal(id)
+  local list = GoalEnsureDB()
+  for _, g in ipairs(list) do
+    if g and g.id == id then
+      g.hidden = true
+      break
+    end
+  end
+  if DS.db and type(DS.db.officialGoals) == "table" and DS.db.officialGoals[id] then
+    DS.db.officialGoals[id].pinned = false
+  end
+  if DS.db and type(DS.db.endlessGoals) == "table" and DS.db.endlessGoals[id] then
+    DS.db.endlessGoals[id].pinned = false
+  end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+end
+
+function DS.FormatGoalProgress(g)
+  if not g then return "" end
+  local cur = tonumber(g.current) or 0
+  local tgt = tonumber(g.target) or 1
+  if g.kind == "income" or g.kind == "net" then
+    return string.format("%s / %s", DS.Money(cur), DS.Money(tgt))
+  end
+  local unit = "件"
+  if g.kind == "runs" or g.kind == "farms" then unit = "次"
+  elseif g.kind == "bosses" then unit = "个" end
+  return string.format("%d / %d %s", cur, tgt, unit)
+end
+
+local function GoalCalcCurrent(g)
+  local today = g.day or GoalTodayStr()
+  if g.kind == "income" or g.kind == "net" then
+    local inc, exp = 0, 0
+    if DS.db and type(DS.db.chars) == "table" then
+      for _, cd in pairs(DS.db.chars) do
+        if type(cd) == "table" and type(cd.ledger) == "table" and type(cd.ledger[today]) == "table" then
+          inc = inc + (tonumber(cd.ledger[today].income) or 0)
+          exp = exp + (tonumber(cd.ledger[today].expense) or 0)
+        end
+      end
+    end
+    return (g.kind == "income") and inc or (inc - exp)
+  elseif g.kind == "runs" then
+    local flt = (g.filter or ""):lower()
+    local cnt = 0
+    if DS.db and type(DS.db.chars) == "table" then
+      for _, cd in pairs(DS.db.chars) do
+        if type(cd) == "table" and type(cd.runs) == "table" then
+          for _, r in ipairs(cd.runs) do
+            if type(r) == "table" and r.at and date("%Y-%m-%d", r.at) == today then
+              local nm = tostring(r.name or ""):lower()
+              if flt == "" or nm:find(flt, 1, true) then
+                cnt = cnt + 1
+              end
+            end
+          end
+        end
+      end
+    end
+    return cnt
+  elseif g.kind == "drop" then
+    local flt = tostring(g.filter or "")
+    local fltLow = flt:lower()
+    local cur = tonumber(g.current) or 0
+    local looted = tonumber(g.looted) or 0
+    local watchDrops = 0
+    local totalStock = 0
+    local curMatchedID = nil
+    if flt ~= "" then
+      -- 1. 全角色匹配掉落监控累计（不限当前角色）
+      if DS.DropWatchList then
+        for _, e in ipairs(DS.DropWatchList()) do
+          if e and ((e.name and tostring(e.name):lower():find(fltLow, 1, true)) or tostring(e.itemID or "") == flt) then
+            watchDrops = watchDrops + (tonumber(e.drops) or 0)
+            if not curMatchedID and e.itemID then curMatchedID = tonumber(e.itemID) end
+          end
+        end
+      end
+      -- 2. 当前角色实时背包 + 银行库存
+      local curBag, curBank = 0, 0
+      if DS.DropWatchStock then
+        local qID = tonumber(flt) or curMatchedID
+        curBag, curBank = DS.DropWatchStock(qID, flt)
+      end
+      totalStock = (curBag or 0) + (curBank or 0)
+      -- 3. 其他角色已记录的银行/邮箱/背包库存总和
+      if DS.db and type(DS.db.chars) == "table" then
+        for ck, cd in pairs(DS.db.chars) do
+          if ck ~= DS.key and type(cd) == "table" then
+            for _, boxKey in ipairs({ "bank", "mail", "bags" }) do
+              local box = cd[boxKey]
+              if type(box) == "table" and type(box.items) == "table" then
+                for iidKey, qtyVal in pairs(box.items) do
+                  local iid = tonumber(iidKey)
+                  local qty = tonumber(qtyVal) or 0
+                  if iid and qty > 0 then
+                    local nm = (DS.ItemName and DS.ItemName(iid)) or ""
+                    if tostring(iid) == flt or (nm ~= "" and nm:lower():find(fltLow, 1, true)) then
+                      totalStock = totalStock + qty
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    return math.max(cur, looted, watchDrops, totalStock)
+  end
+  return tonumber(g.current) or 0
+end
+
+function DS.OnGoalLoot(itemID, qty, itemLink)
+  local list = GoalEnsureDB()
+  if #list == 0 then return end
+  local id = tonumber(itemID)
+  local n = tonumber(qty) or 1
+  if not id or n <= 0 then return end
+  local linkName = Text(itemLink) and itemLink:match("|h%[(.-)%]|h") or nil
+  local info = (DS.GetItemInfo and DS.GetItemInfo(id)) or nil
+  local itemName = linkName or (info and Text(info.name) and info.name) or (DS.ItemName and DS.ItemName(id)) or ""
+  local nameLow = tostring(itemName):lower()
+  local idStr = tostring(id)
+  local hit = false
+  for _, g in ipairs(list) do
+    if type(g) == "table" and not g.done and g.kind == "drop" then
+      local flt = DS.Trim(tostring(g.filter or ""))
+      local fltLow = flt:lower()
+      if flt ~= "" and (flt == idStr or (nameLow ~= "" and nameLow:find(fltLow, 1, true))) then
+        g.looted = (tonumber(g.looted) or 0) + n
+        hit = true
+      end
+    end
+  end
+  if hit and DS.EvaluateGoals then
+    DS.EvaluateGoals(false)
+  end
+end
+
+function DS.EvaluateAllGoals(silent)
+  if DS.EvaluateGoals then pcall(DS.EvaluateGoals, silent) end
+  if DS.EvaluateOfficialGoals then pcall(DS.EvaluateOfficialGoals, silent) end
+  if DS.EvaluateEndlessGoals then pcall(DS.EvaluateEndlessGoals, silent) end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+end
+
+function DS.EvaluateGoals(silent)
+  local list = GoalEnsureDB()
+  if #list == 0 then return end
+  local changed = false
+  for _, g in ipairs(list) do
+    if type(g) == "table" and not g.done then
+      local val = GoalCalcCurrent(g)
+      if val ~= (tonumber(g.current) or 0) then
+        g.current = val
+        changed = true
+      end
+      if val >= (tonumber(g.target) or 1) then
+        g.done = true
+        g.doneAt = time()
+        changed = true
+        if not silent then
+          local msg = "✦ 挑战达成：" .. (g.title or "目标完成") .. "！"
+          DS.Print("|cff34d399" .. msg .. "|r")
+          GoalNotify(msg)
+        end
+      end
+    end
+  end
+  if changed and DS.UI then
+    if DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+    if DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+  end
+end
+
+function DS.GoalSlash(rest)
+  local sub = DS.Trim(rest or "")
+  if sub == "" then
+    if DS.UI and DS.UI.OpenGoalsTab then
+      DS.UI.OpenGoalsTab()
+      return
+    end
+    sub = "list"
+  end
+  if sub == "list" then
+    local list = DS.GoalList("all")
+    if #list == 0 then
+      DS.Print("当前没有进行中的挑战。示例：/chgs goal 100g  或  /chgs 挑战 100金")
+      return
+    end
+    for _, g in ipairs(list) do
+      local st = g.done and "|cff34d399[已达成]|r" or "|cfff5c542[进行中]|r"
+      DS.Print(string.format("%s %s：%s", st, g.title or "挑战", DS.FormatGoalProgress(g)))
+    end
+    if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+    return
+  end
+  if sub == "clear" then
+    DS.db.goals = {}
+    DS.Print("已清空挑战目标。")
+    if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+    return
+  end
+  if sub == "show" then
+    if DS.db and DS.db.settings then DS.db.settings.goalHudShow = true end
+    for _, g in ipairs(GoalEnsureDB()) do g.hidden = false end
+    if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+    if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+    DS.Print("挑战进度条已显示。")
+    return
+  end
+  if sub == "hide" then
+    if DS.db and DS.db.settings then DS.db.settings.goalHudShow = false end
+    if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+    if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+    DS.Print("挑战进度条已隐藏（/chgs goal show 或主窗口「挑战」页可重新开启）。")
+    return
+  end
+  local id, kind, val, flt, title = sub:match("^add%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s*(.*)$")
+  if id and kind and val then
+    local g, err = DS.AddGoal(id, kind, val, flt, title)
+    if not g then DS.Print("添加挑战失败：" .. (err or "参数无效")) end
+    return
+  end
+  local goldNum = sub:match("^(%d+)%s*[gG金]$")
+  if goldNum then
+    DS.AddGoal(nil, "income", tonumber(goldNum), "-", "今日收入 " .. goldNum .. " 金")
+    return
+  end
+  DS.Print("挑战命令：/chgs goal 100g | list | show | hide | clear")
+end
+
+-- ---------------------------------------------------------------------------
+-- CH 收支账本 官方挑战与荣誉称号系统（8 项 3~7 天挑战 + 成就 + 可佩戴称号）
+-- ---------------------------------------------------------------------------
+DS.OFFICIAL_CHALLENGES = {
+  { id = "off_gold_3d", mode = "daily", name = "三日掘金", desc = "连续 3 天，每日全号总收入达到 100 金", days = 3, kind = "income", dailyTarget = 1000000, target = 3, quality = 3, achName = "掘金新锐", title = "地精学徒", icon = "Interface\\Icons\\INV_Misc_Coin_02" },
+  { id = "off_runs_3d", mode = "daily", name = "三日副本狂潮", desc = "连续 3 天，每日全号通关任意副本 5 次", days = 3, kind = "runs", dailyTarget = 5, target = 3, quality = 3, achName = "钥匙在手", title = "副本永动机", icon = "Interface\\Icons\\INV_Misc_Key_14" },
+  { id = "off_net_5d", mode = "daily", name = "铁公鸡的艺术", desc = "连续 5 天，每日全号扣除花费净赚 100 金", days = 5, kind = "net", dailyTarget = 1000000, target = 5, quality = 4, achName = "守财有道", title = "精算大师", icon = "Interface\\Icons\\INV_Misc_Bag_10" },
+  { id = "off_farm_5d", mode = "daily", name = "荒野寻宝人", desc = "连续 5 天，每日全号野外刷金 4 次", days = 5, kind = "farms", dailyTarget = 4, target = 5, quality = 3, achName = "大地眷顾", title = "荒野行者", icon = "Interface\\Icons\\INV_Misc_Herb_07" },
+  { id = "off_gold_7d", mode = "daily", name = "周度淘金王", desc = "连续 7 天，每日全号总收入达到 150 金", days = 7, kind = "income", dailyTarget = 1500000, target = 7, quality = 4, achName = "千金之约", title = "艾泽拉斯大亨", icon = "Interface\\Icons\\INV_Misc_Coin_17" },
+  { id = "off_boss_7d", mode = "total", name = "首领收割者", desc = "7 天内全号累计击杀副本首领 60 个", days = 7, kind = "bosses", target = 60, quality = 4, achName = "首领克星", title = "屠王猎手", icon = "Interface\\Icons\\INV_Misc_Bone_Skull_02" },
+  { id = "off_runs_7d", mode = "daily", name = "一周爆本达人", desc = "连续 7 天，每日全号通关任意副本 5 次", days = 7, kind = "runs", dailyTarget = 5, target = 7, quality = 5, achName = "爆本之王", title = "无尽远征者", icon = "Interface\\Icons\\INV_Misc_Map_01" },
+  { id = "off_drop_7d", mode = "total", name = "欧皇降临", desc = "7 天内全号累计收获高价值掉落 5 件", days = 7, kind = "drops", target = 5, quality = 5, achName = "欧气冲天", title = "天选欧皇", icon = "Interface\\Icons\\INV_Misc_Gem_01" },
+}
+
+-- 精确日期偏移工具（使用当日中午时间戳避开夏令时与跨月跨年边界）
+function DS.AddDaysStr(dk, offsetDays)
+  if type(dk) ~= "string" then return nil end
+  local y, m, d = string.match(dk, "^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+  if not y then return nil end
+  local ts = time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 })
+  if not ts then return nil end
+  return date("%Y-%m-%d", ts + (tonumber(offsetDays) or 0) * 86400)
+end
+
+-- 按连续 N 天每日达标模式评估官方挑战（全账号所有角色共同累计）
+function DS.CalcOfficialDaily(def, startDay, today)
+  local res = {
+    doneDays = 0,
+    todayVal = 0,
+    todayDone = false,
+    broken = false,
+    failDayIdx = nil,
+    failDay = nil,
+    curDayIdx = 1,
+  }
+  if not DS.db or type(DS.db.chars) ~= "table" or not def or not startDay then
+    return res
+  end
+  local days = math.max(1, tonumber(def.days) or 1)
+  local dailyTgt = tonumber(def.dailyTarget) or 1
+  local endDay = DS.AddDaysStr(startDay, days - 1) or startDay
+  local kind = def.kind
+
+  local byDay = {}
+  if kind == "income" or kind == "net" then
+    local incMap, expMap = {}, {}
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" and type(cd.ledger) == "table" then
+        for dk, lv in pairs(cd.ledger) do
+          if type(dk) == "string" and dk >= startDay and dk <= endDay and type(lv) == "table" then
+            incMap[dk] = (incMap[dk] or 0) + (tonumber(lv.income) or 0)
+            expMap[dk] = (expMap[dk] or 0) + (tonumber(lv.expense) or 0)
+          end
+        end
+      end
+    end
+    for dk, iv in pairs(incMap) do
+      byDay[dk] = (kind == "income") and iv or (iv - (expMap[dk] or 0))
+    end
+    if kind == "net" then
+      for dk, ev in pairs(expMap) do
+        if byDay[dk] == nil then byDay[dk] = -ev end
+      end
+    end
+  elseif kind == "runs" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" and type(cd.runs) == "table" then
+        for _, r in ipairs(cd.runs) do
+          if type(r) == "table" and r.at then
+            local dk = date("%Y-%m-%d", r.at)
+            if dk >= startDay and dk <= endDay then
+              byDay[dk] = (byDay[dk] or 0) + 1
+            end
+          end
+        end
+      end
+    end
+  elseif kind == "farms" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" and type(cd.farms) == "table" then
+        for _, f in ipairs(cd.farms) do
+          if type(f) == "table" and f.at then
+            local dk = date("%Y-%m-%d", f.at)
+            if dk >= startDay and dk <= endDay then
+              byDay[dk] = (byDay[dk] or 0) + 1
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local streakOpen = true
+  for i = 0, days - 1 do
+    local dk = DS.AddDaysStr(startDay, i)
+    local val = (dk and byDay[dk]) or 0
+    if dk == today then
+      res.curDayIdx = i + 1
+      res.todayVal = val
+      res.todayDone = (val >= dailyTgt)
+    end
+    if streakOpen then
+      if dk and dk < today then
+        if val >= dailyTgt then
+          res.doneDays = res.doneDays + 1
+        else
+          res.broken = true
+          res.failDayIdx = i + 1
+          res.failDay = dk
+          streakOpen = false
+        end
+      elseif dk == today then
+        if val >= dailyTgt then
+          res.doneDays = res.doneDays + 1
+        else
+          streakOpen = false
+        end
+      else
+        streakOpen = false
+      end
+    end
+  end
+  if today > endDay then
+    res.curDayIdx = days
+  end
+  return res
+end
+
+DS.QUALITY_HEX = {
+  [3] = "|cff60a5fa", -- 稀有蓝
+  [4] = "|cffc084fc", -- 史诗紫
+  [5] = "|cfffb923c", -- 传说橙
+  [6] = "|cffffe066", -- 神话圣金
+}
+
+local function OffEnsureDB()
+  if not DS.db then return {}, {} end
+  if type(DS.db.officialGoals) ~= "table" then DS.db.officialGoals = {} end
+  if type(DS.db.achievements) ~= "table" then DS.db.achievements = {} end
+  return DS.db.officialGoals, DS.db.achievements
+end
+
+local function OffFindDef(id)
+  for _, d in ipairs(DS.OFFICIAL_CHALLENGES) do
+    if d.id == id then return d end
+  end
+  return nil
+end
+
+local function OffCalcProgress(def, startDay, endDay)
+  if not DS.db or type(DS.db.chars) ~= "table" then return 0 end
+  local kind = def.kind
+  local val = 0
+  if kind == "income" or kind == "net" then
+    local inc, exp = 0, 0
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" and type(cd.ledger) == "table" then
+        for dk, lv in pairs(cd.ledger) do
+          if type(dk) == "string" and dk >= startDay and dk <= endDay and type(lv) == "table" then
+            inc = inc + (tonumber(lv.income) or 0)
+            exp = exp + (tonumber(lv.expense) or 0)
+          end
+        end
+      end
+    end
+    return (kind == "income") and inc or (inc - exp)
+  elseif kind == "runs" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" and type(cd.runs) == "table" then
+        for _, r in ipairs(cd.runs) do
+          if type(r) == "table" and r.at then
+            local ds = date("%Y-%m-%d", r.at)
+            if ds >= startDay and ds <= endDay then val = val + 1 end
+          end
+        end
+      end
+    end
+  elseif kind == "farms" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" and type(cd.farms) == "table" then
+        for _, f in ipairs(cd.farms) do
+          if type(f) == "table" and f.at then
+            local ds = date("%Y-%m-%d", f.at)
+            if ds >= startDay and ds <= endDay then val = val + 1 end
+          end
+        end
+      end
+    end
+  elseif kind == "bosses" then
+    local byRuns, byLog = 0, 0
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" then
+        if type(cd.runs) == "table" then
+          for _, r in ipairs(cd.runs) do
+            if type(r) == "table" and r.at then
+              local ds = date("%Y-%m-%d", r.at)
+              if ds >= startDay and ds <= endDay then byRuns = byRuns + (tonumber(r.bosses) or 0) end
+            end
+          end
+        end
+        if type(cd.bossKillLog) == "table" then
+          for _, b in ipairs(cd.bossKillLog) do
+            if type(b) == "table" and b.at then
+              local ds = date("%Y-%m-%d", b.at)
+              if ds >= startDay and ds <= endDay then byLog = byLog + 1 end
+            end
+          end
+        end
+      end
+    end
+    val = math.max(byRuns, byLog)
+  elseif kind == "drops" then
+    for _, cd in pairs(DS.db.chars) do
+      if type(cd) == "table" and type(cd.valuables) == "table" then
+        for _, v in ipairs(cd.valuables) do
+          if type(v) == "table" and v.at then
+            local ds = date("%Y-%m-%d", v.at)
+            if ds >= startDay and ds <= endDay then val = val + (tonumber(v.n) or 1) end
+          end
+        end
+      end
+    end
+  end
+  return val
+end
+
+function DS.StartOfficialGoal(id)
+  local def = OffFindDef(id)
+  if not def then return false end
+  local og, ach = OffEnsureDB()
+  if ach[id] then
+    DS.Print("|cff34d399[成就]|r 你已达成过该官方挑战，可直接佩戴称号【" .. def.title .. "】。")
+    return true
+  end
+  local now = time()
+  local startDay = date("%Y-%m-%d", now)
+  local endDay = date("%Y-%m-%d", now + (def.days - 1) * 86400)
+  og[id] = {
+    id = id,
+    status = "active",
+    startedAt = now,
+    startDay = startDay,
+    endDay = endDay,
+    current = 0,
+    doneAt = 0,
+    pinned = true,
+    collapsed = false,
+  }
+  DS.EvaluateOfficialGoals(false)
+  DS.Print(string.format("|cfff5c542[官方挑战]|r 已接受 %s%s|r（限 %d 天，至 %s，奖励称号【%s】）",
+    DS.QUALITY_HEX[def.quality] or "|cfff5c542", def.name, def.days, string.sub(endDay, 6), def.title))
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+  return true
+end
+
+function DS.AbandonOfficialGoal(id)
+  local og = OffEnsureDB()
+  if og[id] and og[id].status == "active" then
+    og[id] = nil
+    DS.Print("|cfff5c542[官方挑战]|r 已放弃该挑战，可随时重新接取。")
+  end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+end
+
+function DS.ToggleOfficialPin(id)
+  local og = OffEnsureDB()
+  if og[id] then
+    og[id].pinned = (og[id].pinned == false)
+  end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+end
+
+-- ---------------------------------------------------------------------------
+-- 长期无限累计打卡挑战（30 天起步 · 30 ~ 3650 天九档阶梯称号，破后无限累加）
+-- ---------------------------------------------------------------------------
+DS.ENDLESS_CHALLENGES = {
+  {
+    id = "end_gold_100",
+    name = "每日百金打卡",
+    desc = "单日全号总收入达到 100 金即完成当日打卡，累计无限延续",
+    kind = "income",
+    dailyTarget = 1000000,
+    unit = "金",
+    icon = "Interface\\Icons\\INV_Misc_Coin_02",
+    tiers = {
+      { days = 30,   quality = 3, achName = "百金月行", title = "百金打卡者" },
+      { days = 60,   quality = 4, achName = "双月鎏金", title = "鎏金常客" },
+      { days = 100,  quality = 4, achName = "百日淘金", title = "百日掘金王" },
+      { days = 180,  quality = 5, achName = "半年金脉", title = "艾泽拉斯金主" },
+      { days = 365,  quality = 5, achName = "岁末金库", title = "周年财富传奇" },
+      { days = 730,  quality = 5, achName = "双年宝藏", title = "双载黄金领主" },
+      { days = 1095, quality = 6, achName = "三载金河", title = "三载商海霸主" },
+      { days = 1825, quality = 6, achName = "五载圣库", title = "五载点金圣手" },
+      { days = 3650, quality = 6, achName = "十载永恒", title = "十载永恒财神" },
+    },
+  },
+  {
+    id = "end_net_50",
+    name = "每日净赚打卡",
+    desc = "单日全号净盈余（扣除修装与采购）达到 50 金即完成当日打卡",
+    kind = "net",
+    dailyTarget = 500000,
+    unit = "金",
+    icon = "Interface\\Icons\\INV_Misc_Bag_10",
+    tiers = {
+      { days = 30,   quality = 3, achName = "月度盈余", title = "稳健掌柜" },
+      { days = 60,   quality = 4, achName = "聚宝双月", title = "聚宝能手" },
+      { days = 100,  quality = 4, achName = "百日盈亏", title = "百日精算师" },
+      { days = 180,  quality = 5, achName = "铁律半年", title = "铁律大财阀" },
+      { days = 365,  quality = 5, achName = "周年金算", title = "周年守财神" },
+      { days = 730,  quality = 5, achName = "双年银库", title = "双载金算尊者" },
+      { days = 1095, quality = 6, achName = "三载节流", title = "三载铁算宗师" },
+      { days = 1825, quality = 6, achName = "五载盈仓", title = "五载聚宝帝君" },
+      { days = 3650, quality = 6, achName = "十载不朽", title = "十载不朽金库" },
+    },
+  },
+  {
+    id = "end_runs_3",
+    name = "每日三本打卡",
+    desc = "单日全号通关任意副本达到 3 次即完成当日打卡",
+    kind = "runs",
+    dailyTarget = 3,
+    unit = "次",
+    icon = "Interface\\Icons\\INV_Misc_Key_14",
+    tiers = {
+      { days = 30,   quality = 3, achName = "月行地下城", title = "副本常青树" },
+      { days = 60,   quality = 4, achName = "铁脚劳模", title = "地下城劳模" },
+      { days = 100,  quality = 4, achName = "百日清本", title = "百日刷本狂魔" },
+      { days = 180,  quality = 5, achName = "半年秘境", title = "秘境主宰" },
+      { days = 365,  quality = 5, achName = "远征周年", title = "周年远征军" },
+      { days = 730,  quality = 5, achName = "双年征途", title = "双载秘境战神" },
+      { days = 1095, quality = 6, achName = "三载破军", title = "三载副本统帅" },
+      { days = 1825, quality = 6, achName = "五载无双", title = "五载远征传奇" },
+      { days = 3650, quality = 6, achName = "十载征战", title = "十载永恒征伐者" },
+    },
+  },
+  {
+    id = "end_farm_2",
+    name = "每日野外打卡",
+    desc = "单日全号完成野外刷金记录达到 2 次即完成当日打卡",
+    kind = "farms",
+    dailyTarget = 2,
+    unit = "次",
+    icon = "Interface\\Icons\\INV_Misc_Herb_07",
+    tiers = {
+      { days = 30,   quality = 3, achName = "荒野月度", title = "荒野拓荒者" },
+      { days = 60,   quality = 4, achName = "旷野寻踪", title = "旷野寻宝王" },
+      { days = 100,  quality = 4, achName = "百日拾荒", title = "百日拾荒宗师" },
+      { days = 180,  quality = 5, achName = "游侠半年", title = "艾泽拉斯游侠" },
+      { days = 365,  quality = 5, achName = "大地周年", title = "大地之子" },
+      { days = 730,  quality = 5, achName = "双年行者", title = "双载荒野领主" },
+      { days = 1095, quality = 6, achName = "三载巡游", title = "三载旷野圣徒" },
+      { days = 1825, quality = 6, achName = "五载苍穹", title = "五载自然守护者" },
+      { days = 3650, quality = 6, achName = "十载山海", title = "十载大地主宰" },
+    },
+  },
+}
+
+local function EndEnsureDB()
+  if not DS.db then return {}, {} end
+  if type(DS.db.endlessGoals) ~= "table" then DS.db.endlessGoals = {} end
+  if type(DS.db.achievements) ~= "table" then DS.db.achievements = {} end
+  return DS.db.endlessGoals, DS.db.achievements
+end
+
+local function EndPrevDay(dk)
+  if type(dk) ~= "string" then return nil end
+  local y, m, d = string.match(dk, "^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+  if not y then return nil end
+  local ts = time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 })
+  if not ts then return nil end
+  return date("%Y-%m-%d", ts - 86400)
+end
+
+local function EndCalcDayStats()
+  local byDayInc, byDayExp, byDayRuns, byDayFarms = {}, {}, {}, {}
+  if not DS.db or type(DS.db.chars) ~= "table" then
+    return byDayInc, byDayExp, byDayRuns, byDayFarms
+  end
+  for _, cd in pairs(DS.db.chars) do
+    if type(cd) == "table" then
+      if type(cd.ledger) == "table" then
+        for dk, lv in pairs(cd.ledger) do
+          if type(dk) == "string" and type(lv) == "table" then
+            byDayInc[dk] = (byDayInc[dk] or 0) + (tonumber(lv.income) or 0)
+            byDayExp[dk] = (byDayExp[dk] or 0) + (tonumber(lv.expense) or 0)
+          end
+        end
+      end
+      if type(cd.runs) == "table" then
+        for _, r in ipairs(cd.runs) do
+          if type(r) == "table" and r.at then
+            local dk = date("%Y-%m-%d", r.at)
+            byDayRuns[dk] = (byDayRuns[dk] or 0) + 1
+          end
+        end
+      end
+      if type(cd.farms) == "table" then
+        for _, f in ipairs(cd.farms) do
+          if type(f) == "table" and f.at then
+            local dk = date("%Y-%m-%d", f.at)
+            byDayFarms[dk] = (byDayFarms[dk] or 0) + 1
+          end
+        end
+      end
+    end
+  end
+  return byDayInc, byDayExp, byDayRuns, byDayFarms
+end
+
+local function EndFindAnyDef(id)
+  for _, d in ipairs(DS.OFFICIAL_CHALLENGES) do
+    if d.id == id then return d end
+  end
+  if type(id) == "string" and DS.ENDLESS_CHALLENGES then
+    local tid, dstr = string.match(id, "^([^:]+):(%d+)$")
+    local td = tonumber(dstr)
+    if tid and td then
+      for _, ed in ipairs(DS.ENDLESS_CHALLENGES) do
+        if ed.id == tid then
+          for _, t in ipairs(ed.tiers) do
+            if t.days == td then
+              return {
+                id = id,
+                trackId = ed.id,
+                days = t.days,
+                quality = t.quality,
+                achName = t.achName,
+                title = t.title,
+                icon = ed.icon,
+                desc = string.format("%s累计达标 %d 天", ed.name, t.days),
+                isEndless = true,
+              }
+            end
+          end
+        end
+      end
+    end
+  end
+  return nil
+end
+
+function DS.AllAchievementsCatalog()
+  local out = {}
+  for _, d in ipairs(DS.OFFICIAL_CHALLENGES or {}) do
+    out[#out + 1] = {
+      id = d.id,
+      group = "short",
+      achName = d.achName,
+      title = d.title,
+      quality = d.quality,
+      icon = d.icon,
+      desc = d.desc,
+      days = d.days,
+    }
+  end
+  for _, ed in ipairs(DS.ENDLESS_CHALLENGES or {}) do
+    for _, t in ipairs(ed.tiers or {}) do
+      out[#out + 1] = {
+        id = ed.id .. ":" .. tostring(t.days),
+        group = "endless",
+        trackId = ed.id,
+        achName = t.achName,
+        title = t.title,
+        quality = t.quality,
+        icon = ed.icon,
+        desc = string.format("%s累计达标 %d 天", ed.name, t.days),
+        days = t.days,
+      }
+    end
+  end
+  return out
+end
+
+function DS.ToggleEndlessPin(id)
+  local eg = EndEnsureDB()
+  if not eg[id] then
+    eg[id] = { id = id, days = {}, totalDays = 0, streak = 0, bestStreak = 0, todayVal = 0, todayDone = false, pinned = true, collapsed = false }
+  else
+    eg[id].pinned = not eg[id].pinned
+  end
+  if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+end
+
+function DS.EvaluateEndlessGoals(silent)
+  local eg, ach = EndEnsureDB()
+  local today = GoalTodayStr()
+  local byDayInc, byDayExp, byDayRuns, byDayFarms = EndCalcDayStats()
+  local changed = false
+  local unlockedNew = false
+  for _, def in ipairs(DS.ENDLESS_CHALLENGES or {}) do
+    local st = eg[def.id]
+    if type(st) ~= "table" then
+      st = { id = def.id, days = {}, totalDays = 0, streak = 0, bestStreak = 0, todayVal = 0, todayDone = false, pinned = false, collapsed = false }
+      eg[def.id] = st
+    end
+    if type(st.days) ~= "table" then st.days = {} end
+
+    -- 汇总所有历史与今日达标日期（days 集合只增不减）
+    local dayMap = {}
+    if def.kind == "income" then
+      for dk, inc in pairs(byDayInc) do
+        dayMap[dk] = inc
+        if inc >= def.dailyTarget and not st.days[dk] then st.days[dk] = true; changed = true end
+      end
+    elseif def.kind == "net" then
+      for dk, inc in pairs(byDayInc) do
+        local net = inc - (byDayExp[dk] or 0)
+        dayMap[dk] = net
+        if net >= def.dailyTarget and not st.days[dk] then st.days[dk] = true; changed = true end
+      end
+    elseif def.kind == "runs" then
+      for dk, cnt in pairs(byDayRuns) do
+        dayMap[dk] = cnt
+        if cnt >= def.dailyTarget and not st.days[dk] then st.days[dk] = true; changed = true end
+      end
+    elseif def.kind == "farms" then
+      for dk, cnt in pairs(byDayFarms) do
+        dayMap[dk] = cnt
+        if cnt >= def.dailyTarget and not st.days[dk] then st.days[dk] = true; changed = true end
+      end
+    end
+
+    local sortedDays = {}
+    for dk, v in pairs(st.days) do
+      if v and type(dk) == "string" then sortedDays[#sortedDays + 1] = dk end
+    end
+    table.sort(sortedDays)
+    local totalDays = #sortedDays
+
+    -- 计算当前连胜（截至今天；若今天未达标但昨天达标则保留昨日连胜）
+    local streak = 0
+    local cursor = st.days[today] and today or EndPrevDay(today)
+    local guard = 0
+    while cursor and st.days[cursor] and guard < 5000 do
+      streak = streak + 1
+      cursor = EndPrevDay(cursor)
+      guard = guard + 1
+    end
+
+    -- 计算历史最长连胜
+    local best, run = 0, 0
+    local prevD = nil
+    for _, dk in ipairs(sortedDays) do
+      if prevD and EndPrevDay(dk) == prevD then
+        run = run + 1
+      else
+        run = 1
+      end
+      if run > best then best = run end
+      prevD = dk
+    end
+    if (tonumber(st.bestStreak) or 0) > best then best = tonumber(st.bestStreak) end
+
+    local todayVal = dayMap[today] or 0
+    local todayDone = (st.days[today] == true)
+    if st.totalDays ~= totalDays or st.streak ~= streak or st.bestStreak ~= best or st.todayVal ~= todayVal or st.todayDone ~= todayDone then
+      st.totalDays = totalDays
+      st.streak = streak
+      st.bestStreak = best
+      st.todayVal = todayVal
+      st.todayDone = todayDone
+      changed = true
+    end
+
+    -- 检查五档里程碑称号解锁
+    local nowTs = time()
+    for _, t in ipairs(def.tiers or {}) do
+      local achId = def.id .. ":" .. tostring(t.days)
+      if totalDays >= t.days and not ach[achId] then
+        ach[achId] = {
+          id = achId,
+          trackId = def.id,
+          days = t.days,
+          achName = t.achName,
+          title = t.title,
+          quality = t.quality,
+          unlockedAt = nowTs,
+        }
+        if not DS.db.equippedTitle then
+          DS.db.equippedTitle = achId
+        end
+        changed = true
+        unlockedNew = true
+        if not silent then
+          local qCol = DS.QUALITY_HEX[t.quality] or "|cfff5c542"
+          local msg = string.format("★ 打卡里程碑解锁：【%s】（累计 %d 天）获得荣誉称号 %s【%s】|r！", t.achName, t.days, qCol, t.title)
+          DS.Print("|cff34d399" .. msg)
+          GoalNotify(string.format("★ 打卡达成 %d 天：%s · 称号【%s】", t.days, t.achName, t.title))
+        end
+      end
+    end
+  end
+
+  if changed and DS.UI then
+    if DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+    if DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+    if unlockedNew and DS.UI.RefreshMain then pcall(DS.UI.RefreshMain) end
+  end
+end
+
+function DS.EquipTitle(id)
+  local _, ach = OffEnsureDB()
+  if not id or id == "" then
+    DS.db.equippedTitle = nil
+    DS.Print("|cfff5c542[称号]|r 已卸下当前荣誉称号。")
+  elseif ach[id] then
+    local def = EndFindAnyDef(id)
+    DS.db.equippedTitle = id
+    local tName = (def and def.title) or ach[id].title or ""
+    local qCol = DS.QUALITY_HEX[(def and def.quality) or ach[id].quality or 4] or "|cfff5c542"
+    DS.Print(string.format("|cfff5c542[称号]|r 已佩戴荣誉称号：%s【%s】|r", qCol, tName))
+  end
+  if DS.UI and DS.UI.RefreshMain then pcall(DS.UI.RefreshMain) end
+  if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+end
+
+function DS.GetEquippedTitle()
+  if not DS.db or not DS.db.equippedTitle then return nil end
+  local id = DS.db.equippedTitle
+  local _, ach = OffEnsureDB()
+  if not ach[id] then return nil end
+  local def = EndFindAnyDef(id)
+  return {
+    id = id,
+    title = (def and def.title) or ach[id].title or "",
+    achName = (def and def.achName) or ach[id].achName or "",
+    quality = (def and def.quality) or ach[id].quality or 4,
+  }
+end
+
+function DS.OfficialGoalStats()
+  local og, ach = OffEnsureDB()
+  local shortUnlocked, active = 0, 0
+  for _, def in ipairs(DS.OFFICIAL_CHALLENGES) do
+    if ach[def.id] then shortUnlocked = shortUnlocked + 1 end
+    local st = og[def.id]
+    if st and st.status == "active" then active = active + 1 end
+  end
+  local endlessTotal, endlessUnlocked = 0, 0
+  for _, ed in ipairs(DS.ENDLESS_CHALLENGES or {}) do
+    for _, t in ipairs(ed.tiers or {}) do
+      endlessTotal = endlessTotal + 1
+      if ach[ed.id .. ":" .. tostring(t.days)] then
+        endlessUnlocked = endlessUnlocked + 1
+      end
+    end
+  end
+  local shortTotal = #DS.OFFICIAL_CHALLENGES
+  return {
+    total = shortTotal + endlessTotal,
+    unlocked = shortUnlocked + endlessUnlocked,
+    shortTotal = shortTotal,
+    shortUnlocked = shortUnlocked,
+    endlessTotal = endlessTotal,
+    endlessUnlocked = endlessUnlocked,
+    active = active,
+  }
+end
+
+function DS.EvaluateOfficialGoals(silent)
+  local og, ach = OffEnsureDB()
+  local today = GoalTodayStr()
+  local changed = false
+  for _, def in ipairs(DS.OFFICIAL_CHALLENGES) do
+    local st = og[def.id]
+    if st and st.status == "active" then
+      if def.mode == "daily" then
+        local r = DS.CalcOfficialDaily(def, st.startDay or today, today)
+        if st.doneDays ~= r.doneDays or st.todayVal ~= r.todayVal or st.todayDone ~= r.todayDone or (tonumber(st.current) or 0) ~= r.doneDays then
+          st.doneDays = r.doneDays
+          st.todayVal = r.todayVal
+          st.todayDone = r.todayDone
+          st.current = r.doneDays
+          changed = true
+        end
+        if r.doneDays >= def.days and not r.broken then
+          st.status = "done"
+          st.doneAt = time()
+          st.failReason = nil
+          ach[def.id] = {
+            id = def.id,
+            achName = def.achName,
+            title = def.title,
+            quality = def.quality,
+            unlockedAt = st.doneAt,
+          }
+          if not DS.db.equippedTitle then
+            DS.db.equippedTitle = def.id
+          end
+          changed = true
+          if not silent then
+            local qCol = DS.QUALITY_HEX[def.quality] or "|cfff5c542"
+            local msg = string.format("★ 成就解锁：【%s】获得荣誉称号 %s【%s】|r！", def.achName, qCol, def.title)
+            DS.Print("|cff34d399" .. msg)
+            GoalNotify(string.format("★ 成就解锁：%s · 称号【%s】", def.achName, def.title))
+          end
+        elseif r.broken or today > (st.endDay or today) then
+          st.status = "expired"
+          if r.broken then
+            st.failReason = string.format("第%d天(%s)未达标", r.failDayIdx or 1, string.sub(r.failDay or "", 6))
+          else
+            st.failReason = "已逾期"
+          end
+          changed = true
+          if not silent then
+            DS.Print(string.format("|cffff6b6b[官方挑战]|r %s %s，已中断，可随时重新接取。", def.name, st.failReason))
+          end
+        elseif r.todayDone and st.lastNotifiedDay ~= today then
+          st.lastNotifiedDay = today
+          changed = true
+          if not silent then
+            DS.Print(string.format("|cff34d399[官方挑战]|r %s 今日任务已达标（已连续完成 %d/%d 天），明天继续加油！", def.name, r.doneDays, def.days))
+          end
+        end
+      else
+        local cur = OffCalcProgress(def, st.startDay or today, st.endDay or today)
+        if cur ~= (tonumber(st.current) or 0) then
+          st.current = cur
+          changed = true
+        end
+        if cur >= def.target then
+          st.status = "done"
+          st.doneAt = time()
+          ach[def.id] = {
+            id = def.id,
+            achName = def.achName,
+            title = def.title,
+            quality = def.quality,
+            unlockedAt = st.doneAt,
+          }
+          if not DS.db.equippedTitle then
+            DS.db.equippedTitle = def.id
+          end
+          changed = true
+          if not silent then
+            local qCol = DS.QUALITY_HEX[def.quality] or "|cfff5c542"
+            local msg = string.format("★ 成就解锁：【%s】获得荣誉称号 %s【%s】|r！", def.achName, qCol, def.title)
+            DS.Print("|cff34d399" .. msg)
+            GoalNotify(string.format("★ 成就解锁：%s · 称号【%s】", def.achName, def.title))
+          end
+        elseif today > (st.endDay or today) then
+          st.status = "expired"
+          st.failReason = "已逾期"
+          changed = true
+        end
+      end
+    end
+  end
+  if changed and DS.UI then
+    if DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
+    if DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+    if DS.UI.RefreshMain then pcall(DS.UI.RefreshMain) end
   end
 end
