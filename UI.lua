@@ -4532,9 +4532,9 @@ function UI.ShowSettings()
       end
     end, { C.red .. "清空当前角色数据|r", "清空副本记录、爆本计时、高价值掉落与花费明细", "需在 6 秒内连续点击两次确认，防止误删" })
 
-    -- 云端看板与官网（免费开源，仅同步 SavedVariables）
+    -- 云端看板与官网（仅同步 SavedVariables）
     Rule(settingsFrame, 18, 492, W - 36, C.accent[1], C.accent[2], C.accent[3], 0.28)
-    AddText(settingsFrame, UI.IconTag("Interface\\Icons\\INV_Misc_Globe_01", 13) .. C.gold .. "云端同步与官网|r  " .. C.dim .. "看板 / 助手 / 玩家社区（免费开源）|r", 18, 508, 300, 20, FS_SMALL)
+    AddText(settingsFrame, UI.IconTag("Interface\\Icons\\INV_Misc_Globe_01", 13) .. C.gold .. "云端同步与官网|r  " .. C.dim .. "看板 / 助手 / 玩家社区|r", 18, 508, 300, 20, FS_SMALL)
     local setUrlBox = CreateFrame("EditBox", "CHGoldStatsSettingsUrlBox", settingsFrame)
     setUrlBox:SetSize(214, 24)
     setUrlBox:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 326, -504)
@@ -4562,7 +4562,7 @@ function UI.ShowSettings()
     AttachTip(setUrlBox, { C.gold .. "官网地址（点击全选）|r", "按 Ctrl+C 复制到浏览器打开，查看云端看板与下载助手" })
     PutBtn("cloudInfo", "查看说明", W - 18 - 94, 504, 94, function()
       UI.ShowCloudInfo()
-    end, { C.gold .. "云端看板与电脑助手说明|r", "了解免费多端同步、自动备份与玩家社区（不读写游戏账号密码）" })
+    end, { C.gold .. "云端看板与电脑助手说明|r", "了解多端同步、自动备份与玩家社区（不读写游戏账号密码）" })
 
     AddText(settingsFrame, C.dim .. "当前版本 v" .. tostring(DS.VERSION or "") .. " · 官网 wow.gangsdk.com|r", 18, 546, 260, 18, FS_SMALL)
     AddText(settingsFrame, C.grey .. "同系列：" .. C.gold .. "CH战斗文字|r · " .. C.gold .. "CH专业助手|r" .. C.dim .. "（新手盒子/黑盒工坊搜）|r", 278, 546, W - 296, 18, FS_SMALL, "RIGHT")
@@ -7128,7 +7128,7 @@ function UI.ShowCloudInfo()
     local W, H = 480, 316
     f = ModalPanel("CHGoldStatsCloudInfoFrame", W, H, C.gold .. "CH 收支账本 · 云端看板与官网|r", "cloudInfoPos")
     UI._cloudInfoFrame = f
-    AddText(f, C.white .. "配套免费云端平台已开放，游戏内保持纯本地安全运行：|r", 20, 52, W - 40, 20, FS_SMALL)
+    AddText(f, C.white .. "配套云端平台已开放，游戏内保持纯本地安全运行：|r", 20, 52, W - 40, 20, FS_SMALL)
     local items = {
       { "手机 / 网页随时看账本", "资产趋势、副本统计、仓库库存与战报多端同步" },
       { "电脑助手自动备份", "仅读写 CHGoldStats.lua 存档，不读账号密码、不注入游戏" },
@@ -7174,15 +7174,7 @@ function UI.ShowCloudInfo()
     end)
     f.urlBox = urlBox
 
-    local btnSel = Button(f, C.gold .. "选中网址|r", 110, 26, function()
-      if urlBox.SetFocus then urlBox:SetFocus() end
-      if urlBox.HighlightText then urlBox:HighlightText() end
-      if DS.Print then
-        DS.Print("官网地址：" .. C.gold .. UI.CLOUD_URL .. "|r（已为你选中，按 Ctrl+C 复制）")
-      end
-    end)
-    btnSel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -104, 12)
-    local btnClose = Button(f, "关闭", 76, 26, function() f:Hide() end)
+    local btnClose = Button(f, "关闭", 84, 26, function() f:Hide() end)
     btnClose:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -20, 12)
   end
   if f.urlBox then
@@ -7225,7 +7217,7 @@ local function BuildMain()
   end)
   B.cloud:SetPoint("TOPRIGHT", main, "TOPRIGHT", -432, -14)
   AttachTip(B.cloud, {
-    C.gold .. "云端看板与官网（免费开源）|r",
+    C.gold .. "云端看板与官网|r",
     "手机 / 网页随时看账本、电脑助手自动备份",
     "玩家交流社区、官方挑战与成就联动",
     C.dim .. "点击查看详情并复制官网：" .. UI.CLOUD_URL .. "|r",

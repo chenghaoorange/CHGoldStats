@@ -4,6 +4,13 @@
 
 ---
 
+## v2.12.16（2027-01-01）
+- **优化「云端看板与官网」弹窗与文案**：
+  - 移除云端弹窗底部多余的「选中网址」按钮（打开弹窗或点击官网输入框仍自动全选，按 `Ctrl+C` 即可复制），界面更简洁；
+  - 精简并调整主窗口「云端」按钮、说明弹窗及设置页中的配套云端描述文案。
+
+---
+
 ## v2.12.15（2027-01-01）
 - **修复 `CHGoldStats.lua:3660: attempt to call a nil value` 报错**：
   - 为 `InvalidatePriceCaches` 与 `InvalidateSoldIndex` 补充前置 `local` 声明，修复 `DS.ApplyVerifiedSalePrice` 在拍卖成交价同步回调时访问到未声明局部变量导致的报错（全文件 AST 扫描确认再无同类隐患）。
