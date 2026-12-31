@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.9"
+  return "2.12.10"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -524,6 +524,9 @@ function DS.OnLoaded()
     end
   end
   DS.ready = true
+  if DS.MigrateAllLegacyChars then
+    DS.MigrateAllLegacyChars(DS.db)
+  end
   DS.data = DS.Data()
 end
 
@@ -612,6 +615,285 @@ function DS.DisplayCharName(key)
   return name
 end
 
+-- 旧版角色键（"角色名 - " 或裸角色名）无损迁移继承到新版带服务器名键（"角色名 - 服务器名"）
+function DS.MigrateLegacyCharKey(db, targetKey)
+  if type(db) ~= "table" or type(db.chars) ~= "table" or not Text(targetKey) or targetKey == "" then
+    return false
+  end
+  if not DS.SplitCharKey then return false end
+  local name, realm = DS.SplitCharKey(targetKey)
+  if not name or name == "" or name == "?" or not realm or realm == "" then
+    return false
+  end
+  -- 安全检查：若存在多个不同非空服务器的同名角色，跳过以免误合
+  local realmCount, seenRealms = 0, {}
+  for ck, cd in pairs(db.chars) do
+    if type(ck) == "string" and type(cd) == "table" then
+      local onm, orm = DS.SplitCharKey(ck)
+      if onm == name and orm ~= "" and not seenRealms[orm] then
+        seenRealms[orm] = true
+        realmCount = realmCount + 1
+        if realmCount > 1 then return false end
+      end
+    end
+  end
+
+  local candidates = { name .. " - ", name }
+  local migrated = false
+  local function invHasItems(inv)
+    if type(inv) ~= "table" or type(inv.items) ~= "table" then return false end
+    for _ in pairs(inv.items) do return true end
+    return false
+  end
+  local function invTs(inv)
+    return (type(inv) == "table" and tonumber(inv.updatedAt)) or 0
+  end
+  local function countMap(m)
+    if type(m) ~= "table" then return 0 end
+    local n = 0
+    for _ in pairs(m) do n = n + 1 end
+    return n
+  end
+  local function listKey(kind, rec)
+    if type(rec) ~= "table" then return nil end
+    if Text(rec.uid) and rec.uid ~= "" then return rec.uid end
+    local at = tostring(math.floor(tonumber(rec.at) or 0))
+    if kind == "run" then
+      return "r:" .. at .. ":" .. tostring(math.floor(tonumber(rec.secs) or 0)) .. ":" .. tostring(rec.name or "")
+    elseif kind == "income" then
+      return "i:" .. at .. ":" .. tostring(math.floor(tonumber(rec.amount) or 0)) .. ":" .. tostring(rec.kind or "")
+    elseif kind == "expense" then
+      return "e:" .. at .. ":" .. tostring(math.floor(tonumber(rec.amount) or 0)) .. ":" .. tostring(rec.kind or "")
+    elseif kind == "trade" then
+      return "t:" .. at .. ":" .. tostring(math.floor(tonumber(rec.takeMoney) or 0)) .. ":" .. tostring(math.floor(tonumber(rec.giveMoney) or 0)) .. ":" .. tostring(rec.target or "")
+    elseif kind == "valuable" then
+      return "v:" .. at .. ":" .. tostring(rec.item or 0) .. ":" .. tostring(rec.n or 1)
+    elseif kind == "farm" then
+      return "f:" .. at .. ":" .. tostring(math.floor(tonumber(rec.secs) or 0)) .. ":" .. tostring(rec.zone or "")
+    elseif kind == "bossKill" then
+      return "b:" .. at .. ":" .. tostring(rec.boss or rec.name or "")
+    elseif kind == "raidLoot" then
+      return "rl:" .. at .. ":" .. tostring(rec.id or rec.item or "") .. ":" .. tostring(math.floor(tonumber(rec.paid) or 0)) .. ":" .. tostring(rec.raid or "") .. ":" .. tostring(math.floor(tonumber(rec.qty or rec.n) or 1))
+    end
+    return at
+  end
+  local function mergeEntityArr(curArr, oldArr, kind)
+    local seen, out = {}, {}
+    local function pushArr(arr)
+      if type(arr) ~= "table" then return end
+      for _, it in ipairs(arr) do
+        if type(it) == "table" then
+          local k = listKey(kind, it)
+          if k and not seen[k] then
+            seen[k] = it
+            out[#out + 1] = it
+          elseif k and seen[k] then
+            local prev = seen[k]
+            for fk, fv in pairs(it) do
+              if prev[fk] == nil or prev[fk] == "" then
+                prev[fk] = fv
+              end
+            end
+          end
+        end
+      end
+    end
+    pushArr(curArr)
+    pushArr(oldArr)
+    table.sort(out, function(a, b)
+      return (tonumber(a.at) or 0) < (tonumber(b.at) or 0)
+    end)
+    return out
+  end
+
+  local syncMeta = (type(db.sync) == "table" and type(db.sync.charMeta) == "table") and db.sync.charMeta or nil
+  for _, legacyKey in ipairs(candidates) do
+    local old = db.chars[legacyKey]
+    if legacyKey ~= targetKey and type(old) == "table" then
+      local cur = db.chars[targetKey]
+      if type(cur) ~= "table" then
+        -- 场景 A：新带服键尚不存在，整表无损继承
+        db.chars[targetKey] = old
+        db.chars[legacyKey] = nil
+        if syncMeta and type(syncMeta[legacyKey]) == "table" then
+          syncMeta[targetKey] = syncMeta[legacyKey]
+          syncMeta[legacyKey] = nil
+        end
+        migrated = true
+      else
+        -- 场景 B：新带服键已存在，将旧表资产/库存/配方/流水无损合入
+        -- 1. 银行/邮箱/背包快照（严防无时间戳空壳覆盖真实库存）
+        for _, invF in ipairs({ "bank", "mail", "bag" }) do
+          local ci, oi = cur[invF], old[invF]
+          if type(oi) == "table" then
+            if type(ci) ~= "table" then
+              cur[invF] = oi
+            else
+              local ct, ot = invTs(ci), invTs(oi)
+              local ch, oh = invHasItems(ci), invHasItems(oi)
+              if (ot > 0 or oh) and ct <= 0 and not ch then
+                cur[invF] = oi
+              elseif ot > 0 and ct > 0 and ot > ct then
+                cur[invF] = oi
+              elseif ot <= 0 and ct <= 0 and countMap(oi.items) > countMap(ci.items) then
+                cur[invF] = oi
+              end
+            end
+          end
+        end
+        -- 2. 字典并集字段（配方、成本、价格基准、忽略项、CD 等）
+        for _, df in ipairs({ "knownRecipes", "recipes", "matCosts", "bankPriceSnap", "ignoredUnsold", "activeCD", "resetAt", "resetLog", "entries", "archivedDays" }) do
+          local ov, cv = old[df], cur[df]
+          if type(ov) == "table" then
+            if type(cv) ~= "table" then
+              cur[df] = ov
+            else
+              for kk, vv in pairs(ov) do
+                if cv[kk] == nil then cv[kk] = vv end
+              end
+            end
+          end
+        end
+        -- 3. soldByDay 按天并集（同天同物品取较大值）
+        if type(old.soldByDay) == "table" then
+          cur.soldByDay = type(cur.soldByDay) == "table" and cur.soldByDay or {}
+          for dk, oDay in pairs(old.soldByDay) do
+            if type(oDay) == "table" then
+              local cDay = cur.soldByDay[dk]
+              if type(cDay) ~= "table" then
+                cur.soldByDay[dk] = oDay
+              else
+                for iid, oq in pairs(oDay) do
+                  local nq = tonumber(oq) or 0
+                  local cq = tonumber(cDay[iid]) or 0
+                  if nq > cq then cDay[iid] = oq end
+                end
+              end
+            end
+          end
+        end
+        -- 4. ledger 按天合并（同天保留 income + expense 较大者）
+        if type(old.ledger) == "table" then
+          cur.ledger = type(cur.ledger) == "table" and cur.ledger or {}
+          for dk, ol in pairs(old.ledger) do
+            if type(ol) == "table" then
+              local cl = cur.ledger[dk]
+              if type(cl) ~= "table" then
+                cur.ledger[dk] = ol
+              else
+                local osum = (tonumber(ol.income) or 0) + (tonumber(ol.expense) or 0)
+                local csum = (tonumber(cl.income) or 0) + (tonumber(cl.expense) or 0)
+                if osum > csum then cur.ledger[dk] = ol end
+              end
+            end
+          end
+        end
+        -- 5. 7 类实体列表与团本掉落去重合并
+        local entFields = {
+          { "runs", "run" },
+          { "incomes", "income" },
+          { "expenses", "expense" },
+          { "trades", "trade" },
+          { "valuables", "valuable" },
+          { "farms", "farm" },
+          { "bossKillLog", "bossKill" },
+          { "raidLoot", "raidLoot" },
+        }
+        for _, ef in ipairs(entFields) do
+          local fld, knd = ef[1], ef[2]
+          if type(old[fld]) == "table" and #old[fld] > 0 then
+            cur[fld] = mergeEntityArr(cur[fld], old[fld], knd)
+          end
+        end
+        -- 6. 采购 / 制作队列补充合并（上限 200）
+        for _, qf in ipairs({ "buyQueue", "craftQueue" }) do
+          local oq, cq = old[qf], cur[qf]
+          if type(oq) == "table" and #oq > 0 then
+            if type(cq) ~= "table" or #cq == 0 then
+              cur[qf] = oq
+            else
+              local seenQ = {}
+              for _, it in ipairs(cq) do
+                if type(it) == "table" then
+                  seenQ[tostring(it.id or it.item or "") .. ":" .. tostring(it.at or it.name or "")] = true
+                end
+              end
+              for _, it in ipairs(oq) do
+                if #cq >= 200 then break end
+                if type(it) == "table" then
+                  local qk = tostring(it.id or it.item or "") .. ":" .. tostring(it.at or it.name or "")
+                  if not seenQ[qk] then
+                    seenQ[qk] = true
+                    cq[#cq + 1] = it
+                  end
+                end
+              end
+            end
+          end
+        end
+        -- 7. 团本 CD 快照
+        if type(old.raidCDs) == "table" and (next(old.raidCDs) ~= nil) then
+          local ct = tonumber(cur.raidCDUpdatedAt) or 0
+          local ot = tonumber(old.raidCDUpdatedAt) or 0
+          local curHasCD = (type(cur.raidCDs) == "table" and next(cur.raidCDs) ~= nil)
+          if (not curHasCD) or ot > ct then
+            cur.raidCDs = old.raidCDs
+            cur.raidCDUpdatedAt = ot
+          end
+        end
+        -- 8. 标量字段补齐
+        for _, sf in ipairs({ "class", "level", "valuablesDone" }) do
+          if cur[sf] == nil and old[sf] ~= nil then
+            cur[sf] = old[sf]
+          end
+        end
+        -- 9. 同步元数据合并并清除旧键
+        if syncMeta and type(syncMeta[legacyKey]) == "table" then
+          local om = syncMeta[legacyKey]
+          local cm = type(syncMeta[targetKey]) == "table" and syncMeta[targetKey] or {}
+          cm.updatedAt = math.max(tonumber(cm.updatedAt) or 0, tonumber(om.updatedAt) or 0)
+          cm.bankAt = math.max(tonumber(cm.bankAt) or 0, tonumber(om.bankAt) or 0)
+          cm.raidAt = math.max(tonumber(cm.raidAt) or 0, tonumber(om.raidAt) or 0)
+          syncMeta[targetKey] = cm
+          syncMeta[legacyKey] = nil
+        end
+        db.chars[legacyKey] = nil
+        migrated = true
+      end
+    end
+  end
+  return migrated
+end
+
+function DS.MigrateAllLegacyChars(db)
+  if type(db) ~= "table" or type(db.chars) ~= "table" or not DS.SplitCharKey then
+    return 0
+  end
+  local byName = {}
+  local targets = {}
+  for ck, cd in pairs(db.chars) do
+    if type(ck) == "string" and type(cd) == "table" then
+      local nm, rm = DS.SplitCharKey(ck)
+      if nm and nm ~= "" and nm ~= "?" and rm and rm ~= "" then
+        byName[nm] = byName[nm] or {}
+        byName[nm][#byName[nm] + 1] = ck
+      end
+    end
+  end
+  for _, list in pairs(byName) do
+    if #list == 1 then
+      targets[#targets + 1] = list[1]
+    end
+  end
+  local count = 0
+  for _, tk in ipairs(targets) do
+    if DS.MigrateLegacyCharKey(db, tk) then
+      count = count + 1
+    end
+  end
+  return count
+end
+
 -- 当前角色的数据：runs 是打完的记录，entries 是进本的时间，current 是正在计时的这一次
 function DS.Data()
   local db = DS.db
@@ -619,6 +901,9 @@ function DS.Data()
     return nil
   end
   local key = DS.CharKey()
+  if DS.MigrateLegacyCharKey then
+    DS.MigrateLegacyCharKey(db, key)
+  end
   local d = db.chars[key]
   if type(d) ~= "table" then
     d = {}
