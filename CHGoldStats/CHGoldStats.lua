@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.12"
+  return "2.12.13"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -2501,23 +2501,26 @@ end
 local function Reenter(run)
   local now = time()
   local leftAt = run.outsideSince
-  run.inside, run.syncAt, run.outsideSince, run.leftWorldAt = true, now, nil, nil
-  run.corpseRun, run.deadAt = nil, nil
-  SyncLastMoney(false)
-  DS.ApplyAutoSwitchScope(true)
-  DS.ClearServerBlock()
   local group = DS.Group(run.name)
-  if IsResetSince(group, leftAt) then
+  -- 若出本期间已触发重置（无论手动点击或系统消息），绝不续接旧趟：立即结算旧趟并开启全新记录
+  if IsResetSince(group, leftAt or run.syncAt or run.startedAt) then
     if DS.data and DS.data.activeCD then
       DS.data.activeCD[group] = nil
     end
     if DS.cdRoster then
       DS.cdRoster[group] = nil
     end
-    DS.Enter(run)
-  else
-    TouchEntryState(run, true, now)
+    local info = { name = run.name, type = run.type, diff = run.diff, id = run.id }
+    DS.Finish(run, false, true)
+    Begin(info, false)
+    return
   end
+  run.inside, run.syncAt, run.outsideSince, run.leftWorldAt = true, now, nil, nil
+  run.corpseRun, run.deadAt = nil, nil
+  SyncLastMoney(false)
+  DS.ApplyAutoSwitchScope(true)
+  DS.ClearServerBlock()
+  TouchEntryState(run, true, now)
 end
 
 local function Leave(run, now)
@@ -2684,14 +2687,18 @@ function DS.OnGroupChanged()
 end
 
 -- 到此为止，记进历史。quiet 为真时不往聊天栏报（下线的时候）
-function DS.Finish(run, quiet)
+function DS.Finish(run, quiet, noSaveCD)
   local data = DS.data
   if not data or data.current ~= run then
     return
   end
   data.current = nil
   run.reopenSnap = nil
-  SaveActiveCD(run, run.outsideSince or time())
+  local outAt = run.outsideSince or time()
+  local grpKey = DS.Group(run.name)
+  if not noSaveCD and not IsResetSince(grpKey, outAt) then
+    SaveActiveCD(run, outAt)
+  end
   local secs = math.floor((run.secs or 0) + 0.5)
   -- 高价值掉落先记下来：太短、没记进历史的一趟，捡到值钱的东西也算
   local valuables, valuableGold = DS.RecordValuables(run, run.startedAt)
@@ -3331,7 +3338,19 @@ function DS.CheckZone()
           end
         end
       elseif not run.inside then
-        Reenter(run)
+        local grpKey = DS.Group(run.name)
+        if IsResetSince(grpKey, run.outsideSince or run.syncAt or run.startedAt) then
+          if DS.data and DS.data.activeCD then
+            DS.data.activeCD[grpKey] = nil
+          end
+          if DS.cdRoster then
+            DS.cdRoster[grpKey] = nil
+          end
+          DS.Finish(run, false, true)
+          Begin(info, false)
+        else
+          Reenter(run)
+        end
       end
     else
       if run then
@@ -4542,12 +4561,12 @@ function DS.HookSpendSources()
     return
   end
   spendHooked = true
-  -- 0. 监控玩家手动“重置所有副本”动作（在副本外或已出本过渡期执行时立即结算上一趟并清空 CD，确保下次重进一定开新记录）
+  -- 0. 监控玩家手动“重置所有副本”动作（只要不在副本内，即使出本事件尚未触发，也立即结算上一趟并清空 CD，确保下次重进一定开新记录）
   if type(ResetInstances) == "function" then
     pcall(hooksecurefunc, "ResetInstances", function()
       local okI, inInst = pcall(IsInInstance)
       local data = DS.data or (DS.ready and DS.Data()) or nil
-      if okI and inInst and (data and data.current and data.current.inside == true) then
+      if okI and inInst then
         return
       end
       if data then
@@ -4561,8 +4580,14 @@ function DS.HookSpendSources()
         if lastGrp and DS.RecordResetEvent then
           DS.RecordResetEvent(lastGrp, now)
         end
-        if data.current and data.current.inside ~= true and DS.Finish then
-          DS.Finish(data.current)
+        if data.current and DS.Finish then
+          if data.current.inside then
+            Sync(data.current, now)
+            data.current.inside = false
+            data.current.outsideSince = now
+            data.current.leftWorldAt = nil
+          end
+          DS.Finish(data.current, false, true)
         end
       end
     end)
@@ -11898,8 +11923,17 @@ function DS.OnResetMessage(text)
       DS.cdRoster[group] = nil
     end
   end
-  if data.current and data.current.inside ~= true and DS.Finish then
-    DS.Finish(data.current)
+  if data.current and DS.Finish then
+    local curGrp = DS.Group(data.current.name)
+    if isAll or curGrp == DS.Group(name) then
+      if data.current.inside then
+        Sync(data.current, now)
+        data.current.inside = false
+        data.current.outsideSince = now
+        data.current.leftWorldAt = nil
+      end
+      DS.Finish(data.current, false, true)
+    end
   end
   DS.Refresh()
   return true
