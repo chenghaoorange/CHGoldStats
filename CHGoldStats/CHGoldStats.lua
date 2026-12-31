@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.10"
+  return "2.12.11"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -841,10 +841,34 @@ function DS.MigrateLegacyCharKey(db, targetKey)
             cur.raidCDUpdatedAt = ot
           end
         end
-        -- 8. 标量字段补齐
+        -- 8. 标量与状态字段补齐（含 current / soldToday / blocked）
         for _, sf in ipairs({ "class", "level", "valuablesDone" }) do
           if cur[sf] == nil and old[sf] ~= nil then
             cur[sf] = old[sf]
+          end
+        end
+        if cur.current == nil and old.current ~= nil then
+          cur.current = old.current
+        end
+        if (type(cur.soldToday) ~= "table" or next(cur.soldToday) == nil) and type(old.soldToday) == "table" then
+          cur.soldToday = old.soldToday
+        end
+        if type(old.blocked) == "table" and #old.blocked > 0 then
+          cur.blocked = type(cur.blocked) == "table" and cur.blocked or {}
+          local seenB = {}
+          for _, b in ipairs(cur.blocked) do
+            if type(b) == "table" then
+              seenB[tostring(b.at or 0) .. ":" .. tostring(b.name or b.dungeon or "")] = true
+            else
+              seenB[tostring(b)] = true
+            end
+          end
+          for _, b in ipairs(old.blocked) do
+            local bk = type(b) == "table" and (tostring(b.at or 0) .. ":" .. tostring(b.name or b.dungeon or "")) or tostring(b)
+            if not seenB[bk] then
+              seenB[bk] = true
+              cur.blocked[#cur.blocked + 1] = b
+            end
           end
         end
         -- 9. 同步元数据合并并清除旧键
@@ -946,39 +970,43 @@ end
 
 function DS.OnLogin()
   DS.data = DS.Data()
-  -- 读条那会儿可能还读不到角色名或服务器名：就绪后把记在 "?" 临时键或空服务器后缀过渡键下的数据挪过来
+  -- 读条那会儿可能还读不到角色名：仅处理真正的 "?" 临时键（空服务器名旧键已由 DS.Data()->DS.MigrateLegacyCharKey 全字段无损处理，不再粗暴删键）
   local live = DS.key
-  local liveName, liveRealm = DS.SplitCharKey(live)
   for key, d in pairs(DS.db.chars) do
-    local isTemp = (key ~= live) and (type(d) == "table") and (
-      key:find("^%?")
-      or (liveRealm ~= "" and key == (liveName .. " - "))
-    )
+    local isTemp = (key ~= live) and (type(d) == "table") and (type(key) == "string") and key:find("^%?")
     if isTemp and next(d) then
       local cur = DS.data
       if d.current and not cur.current then
         cur.current = d.current
       end
-      for _, r in ipairs(d.runs or {}) do
-        cur.runs[#cur.runs + 1] = r
+      for _, invF in ipairs({ "bank", "mail", "bag" }) do
+        if type(d[invF]) == "table" and type(d[invF].items) == "table" and next(d[invF].items) ~= nil then
+          if type(cur[invF]) ~= "table" or type(cur[invF].items) ~= "table" or next(cur[invF].items) == nil then
+            cur[invF] = d[invF]
+          end
+        end
       end
-      for group, list in pairs(d.entries or {}) do
-        cur.entries[group] = cur.entries[group] or list
+      for _, df in ipairs({ "knownRecipes", "recipes", "matCosts", "bankPriceSnap", "ignoredUnsold", "activeCD", "resetAt", "resetLog", "entries", "archivedDays" }) do
+        if type(d[df]) == "table" then
+          cur[df] = type(cur[df]) == "table" and cur[df] or {}
+          for kk, vv in pairs(d[df]) do
+            if cur[df][kk] == nil then cur[df][kk] = vv end
+          end
+        end
       end
-      for _, b in ipairs(d.blocked or {}) do
-        cur.blocked[#cur.blocked + 1] = b
+      for _, arrF in ipairs({ "runs", "blocked", "incomes", "expenses", "trades", "valuables", "farms", "bossKillLog", "raidLoot" }) do
+        if type(d[arrF]) == "table" and #d[arrF] > 0 then
+          cur[arrF] = type(cur[arrF]) == "table" and cur[arrF] or {}
+          for _, item in ipairs(d[arrF]) do
+            cur[arrF][#cur[arrF] + 1] = item
+          end
+        end
       end
       for dayKey, l in pairs(d.ledger or {}) do
         cur.ledger[dayKey] = cur.ledger[dayKey] or l
       end
-      for _, inc in ipairs(d.incomes or {}) do
-        cur.incomes[#cur.incomes + 1] = inc
-      end
-      for _, ex in ipairs(d.expenses or {}) do
-        cur.expenses[#cur.expenses + 1] = ex
-      end
-      for _, tr in ipairs(d.trades or {}) do
-        cur.trades[#cur.trades + 1] = tr
+      if (type(cur.soldToday) ~= "table" or next(cur.soldToday) == nil) and type(d.soldToday) == "table" then
+        cur.soldToday = d.soldToday
       end
       DS.db.chars[key] = nil
     end
@@ -12523,6 +12551,15 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
     if event == "PLAYER_ENTERING_WORLD" then
       DS.enteredWorld = true
       DS.moneySettleUntil = time() + 3
+      -- 晚就绪兜底：若登录早期服务器名尚未返回，进入世界后一旦读到完整「角色名 - 服务器名」立即切换并触发全字段无损迁移
+      if DS.ready and DS.CharKey and DS.SplitCharKey then
+        local newKey = DS.CharKey()
+        local nm, rm = DS.SplitCharKey(newKey)
+        if newKey ~= DS.key and nm and nm ~= "" and nm ~= "?" and rm and rm ~= "" then
+          DS.key = newKey
+          DS.data = DS.Data()
+        end
+      end
       if arg1 == true or arg2 == true then
         DS.zonePending = true
       end
