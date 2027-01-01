@@ -1,0 +1,18 @@
+## Interface: 20505, 20504
+## Title: CH 收支账本
+## Title-zhCN: CH 收支账本
+## Title-zhTW: CH 收支賬本
+## Notes: CHGoldStats - Tracks real gold income, detailed expenses, player trades, hourly dungeon yield, and instance lockouts. Type /chgs.
+## Notes-zhCN: CH 收支账本：全怀旧服与无限服通用，统计角色每日真实收入、花费明细、玩家交易、副本用时与每小时效率，以及精准爆本倒计时。输入 /chgs。
+## Author: CH
+## Version: 2.12.19
+## IconTexture: Interface\AddOns\CHGoldStats\icon
+## SavedVariables: CHGOLDSTATS_DB
+## OptionalDeps: GoldPerHour
+## X-Website: https://wow.gangsdk.com
+## X-Curse-Project-ID: 1855678
+## X-Category: Economy, Dungeons & Raids
+
+CHGoldStats.lua
+Locale.lua
+UI.lua

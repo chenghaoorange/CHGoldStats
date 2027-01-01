@@ -4,6 +4,15 @@
 
 ---
 
+## v2.12.19（2027-01-01）
+- **全面打通「全怀旧服通用」，无限服体验零影响**：
+  - 补齐多版本 TOC 体系：保留 `CHGoldStats_Forever.toc`（`16001`）原样不变，扩展 `CHGoldStats.toc` 多 Interface 声明，并新增 `CHGoldStats_Vanilla.toc`（60 经典旧世/周年/硬核/探索赛季）、`CHGoldStats_TBC.toc`、`CHGoldStats_Wrath.toc`（含泰坦时光服 `38000`/`38001`）、`CHGoldStats_Cata.toc`、`CHGoldStats_Mists.toc`；
+  - 新增 `DS.ClientFlavor()` / `DS.IsForeverClient()` / `DS.DefaultLockoutRule()`：按 `GetBuildInfo()` 接口号（`WOW_PROJECT_ID` 兜底）精准区分客户端分支，**国服无限服（`16001`）继续默认「全本共享 60 分钟 2 次（出本起算）」完全不变**，其他怀旧服首次初始化自动默认「全本共享 60 分钟 5 次（进本起算）」；玩家手动改过的规则（`ruleSet`）绝不覆盖；
+  - 加固旧版怀旧服 API 兼容：完善旧版 `GetContainerItemInfo` 多返回值解包（含物品 ID、链接提取与灵魂绑定识别），以及 `QueryAuctionItems` 旧 7 参数签名自动回退；
+  - 完善爆本规则命令与界面预设：新增 `/chgs rule 5g 60` 与 `/chgs rule classic`（怀旧服通用），优化主窗口规则切换按钮显示与设置页客户端分支标识，自适应调整掉落监控提示文案。
+
+---
+
 ## v2.12.18（2027-01-01）
 - **修复「每小时」收益漏算拍卖行掉落物品估价的问题**：
   - 统一新增 `DS.DisplayPerHour(obj)`：开启「按拍卖价估」时，悬浮 HUD、主窗口右上角状态卡及「副本/周期」页签统一展示含掉落物品估价（拍卖行/真实成交/商人保底）的预估每小时效率 `estPerHour`，与「野外」页签和「效率排行 → 预估每小时」保持一致；关闭拍卖估价时自动回退为纯现金+卖店保底 `perHour`；

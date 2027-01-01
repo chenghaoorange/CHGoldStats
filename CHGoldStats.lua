@@ -16,10 +16,66 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.18"
+  return "2.12.19"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
+
+-- 识别当前魔兽客户端分支（最高优先级保护国服无限服 16001 不被误判）
+function DS.ClientFlavor()
+  local toc = 0
+  if type(GetBuildInfo) == "function" then
+    local ok, _, _, _, iface = pcall(GetBuildInfo)
+    if ok then
+      toc = tonumber(iface) or 0
+    end
+  end
+  if toc == 0 or (toc >= 16000 and toc < 17000) then
+    return "forever", "无限服", toc
+  elseif toc >= 11000 and toc < 16000 then
+    return "vanilla", "经典旧世怀旧服", toc
+  elseif toc >= 20000 and toc < 30000 then
+    return "tbc", "TBC 怀旧服", toc
+  elseif toc >= 30000 and toc < 40000 then
+    return "wrath", (toc >= 38000 and "泰坦时光服" or "巫妖王怀旧服"), toc
+  elseif toc >= 40000 and toc < 50000 then
+    return "cata", "大灾变怀旧服", toc
+  elseif toc >= 50000 and toc < 60000 then
+    return "mists", "熊猫人怀旧服", toc
+  elseif toc >= 100000 then
+    return "retail", "正式服", toc
+  end
+  local pid = rawget(_G, "WOW_PROJECT_ID")
+  if pid ~= nil then
+    if pid == rawget(_G, "WOW_PROJECT_CLASSIC") then
+      return "vanilla", "经典旧世怀旧服", toc
+    elseif pid == rawget(_G, "WOW_PROJECT_BURNING_CRUSADE_CLASSIC") then
+      return "tbc", "TBC 怀旧服", toc
+    elseif pid == rawget(_G, "WOW_PROJECT_WRATH_CLASSIC") then
+      return "wrath", "巫妖王怀旧服", toc
+    elseif pid == rawget(_G, "WOW_PROJECT_CATACLYSM_CLASSIC") then
+      return "cata", "大灾变怀旧服", toc
+    elseif pid == rawget(_G, "WOW_PROJECT_MISTS_CLASSIC") then
+      return "mists", "熊猫人怀旧服", toc
+    end
+  end
+  return "forever", "无限服", toc
+end
+
+function DS.IsForeverClient()
+  local flavor = DS.ClientFlavor()
+  return flavor == "forever"
+end
+
+function DS.DefaultLockoutRule()
+  local flavor = DS.ClientFlavor()
+  if flavor == "forever" then
+    return { limit = 2, window = 60, lockByLeave = true, lockGlobal = true, lockByReset = false }
+  elseif flavor == "retail" then
+    return { limit = 10, window = 60, lockByLeave = false, lockGlobal = true, lockByReset = false }
+  end
+  return { limit = 5, window = 60, lockByLeave = false, lockGlobal = true, lockByReset = false }
+end
 
 local PREFIX = "|cff33ccff[CH账本]|r "
 
@@ -473,14 +529,15 @@ function DS.OnLoaded()
   if settings.hudScopeSet ~= true then
     settings.hudScope = DEFAULT_SETTINGS.hudScope
   end
-  -- 爆本规则的默认值从 1 次 60 分钟改成 5 次 60 分钟（这台服务器并不是一小时只能进一次）。
+  -- 爆本规则按客户端分支自动选默认（无限服保留 60分2次出本起算，其他怀旧服默认 60分5次进本起算）。
   -- 自己用 /chgs rule 改过的（ruleSet）不动
   if settings.ruleSet ~= true then
-    settings.limit, settings.window = DEFAULT_SETTINGS.limit, DEFAULT_SETTINGS.window
-    settings.lockByLeave = DEFAULT_SETTINGS.lockByLeave
-    settings.lockGlobal = DEFAULT_SETTINGS.lockGlobal
-    settings.lockByReset = DEFAULT_SETTINGS.lockByReset
-  elseif not settings.ruleMigV254 then
+    local defRule = DS.DefaultLockoutRule()
+    settings.limit, settings.window = defRule.limit, defRule.window
+    settings.lockByLeave = defRule.lockByLeave
+    settings.lockGlobal = defRule.lockGlobal
+    settings.lockByReset = defRule.lockByReset
+  elseif DS.IsForeverClient() and not settings.ruleMigV254 then
     if settings.limit == 2 and settings.window == 60 and settings.lockGlobal == true and settings.lockByReset ~= true and settings.lockByLeave == false then
       settings.lockByLeave = true
     end
@@ -4462,9 +4519,15 @@ local function ScanContainerList(bagIDs, skipBound)
           isBound = info.isBound == true
         end
       elseif type(GetContainerItemInfo) == "function" then
-        local ok, _, stackCount = pcall(GetContainerItemInfo, bag, slot)
+        local ok, _, stackCount, _, _, _, _, itemLink, _, _, itemID, bound = pcall(GetContainerItemInfo, bag, slot)
         if ok then
           qty = tonumber(stackCount) or 1
+          if itemID then
+            id = tonumber(itemID)
+          elseif Text(itemLink) then
+            id = tonumber(itemLink:match("|Hitem:(%-?%d+)"))
+          end
+          isBound = bound == true
         end
       end
       if skipBound and not isBound and type(ItemLocation) == "table" and type(ItemLocation.CreateFromBagAndSlot) == "function"
@@ -8457,6 +8520,9 @@ StepNextAHScan = function()
     ahScan.waiting = true
     ahScan.sentAt = time()
     local ok = pcall(QueryAuctionItems, name, nil, nil, 0, nil, nil, false, true, nil)
+    if not ok then
+      ok = pcall(QueryAuctionItems, name, nil, nil, 0, nil, nil, false)
+    end
     if not ok then
       ahScan.waiting = false
       ahScan.missing = ahScan.missing + 1
@@ -12951,17 +13017,18 @@ function DS.Slash(input)
   elseif cmd == "rule" then
     local countLG, minutesLG = rest:match("^(%d+)[lL][gG]%s+(%d+)$")
     local countRG, minutesRG = rest:match("^(%d+)[rR][gG]%s+(%d+)$")
+    local countG, minutesG = rest:match("^(%d+)[gG]%s+(%d+)$")
     local countR, minutesR = rest:match("^(%d+)[rR]%s+(%d+)$")
     local count, minutes = rest:match("^(%d+)%s+(%d+)$")
     if rest == "" then
       if s.lockGlobal then
         local modeDesc = s.lockByReset and string.format("最多重置 %d 次", s.limit)
           or (s.lockByLeave and string.format("出本起算 %d 次", s.limit) or string.format("最多进 %d 次", s.limit))
-        DS.Print(string.format("现在的爆本规则（全账号/全副本共享）：%d 分钟内%s。改：/chgs rule 2lg 60", s.window, modeDesc))
+        DS.Print(string.format("现在的爆本规则（全账号/全副本共享）：%d 分钟内%s。改：/chgs rule 2lg 60 或 /chgs rule 5g 60", s.window, modeDesc))
       elseif s.lockByReset then
         DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多重置 %d 次。改：/chgs rule 次数 分钟 或 /chgs rule 2lg 60", s.window, s.limit))
       else
-        DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟（或 /chgs rule 2lg 60）", s.window, s.limit))
+        DS.Print(string.format("现在的爆本规则：同一个副本 %d 分钟内最多进 %d 次。改：/chgs rule 次数 分钟（或 /chgs rule 5g 60）", s.window, s.limit))
       end
     elseif rest == "infinite" or rest == "无限" then
       s.limit = 2
@@ -12971,6 +13038,15 @@ function DS.Slash(input)
       s.lockGlobal = true
       s.ruleSet = true
       DS.Print("爆本规则改成（无限服实测规则）：全本共享 60 分钟 2 次，从最终离开/重置时刻起算。")
+      DS.Refresh()
+    elseif rest == "classic" or rest == "怀旧" then
+      s.limit = 5
+      s.window = 60
+      s.lockByLeave = false
+      s.lockByReset = false
+      s.lockGlobal = true
+      s.ruleSet = true
+      DS.Print("爆本规则改成（怀旧服通用规则）：全本共享 60 分钟 5 次，从进本时刻起算。")
       DS.Refresh()
     elseif countLG then
       s.limit = math.max(1, tonumber(countLG))
@@ -12989,6 +13065,15 @@ function DS.Slash(input)
       s.lockGlobal = true
       s.ruleSet = true
       DS.Print(string.format("爆本规则改成（全号全本共享）：%d 分钟内最多重置 %d 次。", s.window, s.limit))
+      DS.Refresh()
+    elseif countG then
+      s.limit = math.max(1, tonumber(countG))
+      s.window = math.max(1, tonumber(minutesG))
+      s.lockByLeave = false
+      s.lockByReset = false
+      s.lockGlobal = true
+      s.ruleSet = true
+      DS.Print(string.format("爆本规则改成（全号全本共享）：%d 分钟内最多进 %d 次（进本起算）。", s.window, s.limit))
       DS.Refresh()
     elseif countR then
       s.limit = math.max(1, tonumber(countR))

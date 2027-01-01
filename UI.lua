@@ -81,12 +81,12 @@ UI.BOSS_FILTERS = { "all", "raid", "party" }
 UI.BOSS_FILTER_LABEL = { all = "全部", raid = "仅团本", party = "五人本" }
 UI.bossKillFilter = "all"
 UI.mainQuery = ""
-local RULE_PRESETS = { { 5, 60, false, false, false }, { 10, 60, false, false, false }, { 3, 60, false, false, false }, { 2, 60, false, true, true }, { 1, 60, false, false, false } }
+local RULE_PRESETS = { { 5, 60, false, true, false }, { 10, 60, false, true, false }, { 3, 60, false, false, false }, { 2, 60, false, true, true }, { 1, 60, false, false, false } }
 -- 爆本规则预设（右键菜单、设置窗口共用）：limit, window, 出本起算, 全本共享
 UI.RULE_CHOICES = {
   { key = "infinite", label = "无限服：过去60分最多2个进度（出本后释放）", limit = 2, window = 60, leave = true, global = true },
-  { key = "classic", label = "怀旧服：同一副本 5次/60分", limit = 5, window = 60, leave = false, global = false },
-  { key = "retail", label = "正式服：同一副本 10次/60分", limit = 10, window = 60, leave = false, global = false },
+  { key = "classic", label = "怀旧服：全本共享 5次/60分（进本起算）", limit = 5, window = 60, leave = false, global = true },
+  { key = "retail", label = "正式服：全本共享 10次/60分", limit = 10, window = 60, leave = false, global = true },
   { key = "strict", label = "严格：同一副本 1次/60分", limit = 1, window = 60, leave = false, global = false },
 }
 function UI.RuleIs(p)
@@ -4382,8 +4382,8 @@ function UI.ShowSettings()
     Section(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 13) .. "爆本规则", LX, 50, LW)
     local short = {
       infinite = "无限服 过去60分最多2进度(出本算)",
-      classic = "怀旧服 同副本5次/60分",
-      retail = "正式服 同副本10次/60分",
+      classic = "怀旧服 全本共享5次/60分(进本算)",
+      retail = "正式服 全本共享10次/60分",
       strict = "严格 同副本1次/60分",
     }
     for i, p in ipairs(UI.RULE_CHOICES) do
@@ -4588,8 +4588,13 @@ function UI.ShowSettings()
       UI.ShowCloudInfo()
     end, { C.gold .. "云端看板与电脑助手说明|r", "了解多端同步、自动备份与玩家社区（不读写游戏账号密码）" })
 
-    AddText(settingsFrame, C.dim .. "当前版本 v" .. tostring(DS.VERSION or "") .. " · 官网 wow.gangsdk.com|r", 18, 546, 260, 18, FS_SMALL)
-    AddText(settingsFrame, C.grey .. "同系列：" .. C.gold .. "CH战斗文字|r · " .. C.gold .. "CH专业助手|r" .. C.dim .. "（新手盒子/黑盒工坊搜）|r", 278, 546, W - 296, 18, FS_SMALL, "RIGHT")
+    local flavorLabel = "无限服"
+    if DS.ClientFlavor then
+      local _, lbl = DS.ClientFlavor()
+      if lbl and lbl ~= "" then flavorLabel = lbl end
+    end
+    AddText(settingsFrame, C.dim .. "当前版本 v" .. tostring(DS.VERSION or "") .. "（" .. flavorLabel .. "） · 官网 wow.gangsdk.com|r", 18, 546, 320, 18, FS_SMALL)
+    AddText(settingsFrame, C.grey .. "同系列：" .. C.gold .. "CH战斗文字|r · " .. C.gold .. "CH专业助手|r" .. C.dim .. "（新手盒子/黑盒工坊搜）|r", 344, 546, W - 362, 18, FS_SMALL, "RIGHT")
   end
   RefreshSettingsUI()
   settingsFrame:Show()
@@ -4717,6 +4722,12 @@ function UI.RefreshMain()
   end
   if s.lockGlobal and s.limit == 2 and s.lockByLeave then
     B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. "无限 2次/时")
+  elseif s.lockGlobal and s.limit == 5 and not s.lockByLeave and not s.lockByReset then
+    B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. "怀旧 5次/时")
+  elseif s.lockGlobal and s.limit == 10 and not s.lockByLeave and not s.lockByReset then
+    B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. "正式 10次/时")
+  elseif s.lockGlobal and not s.lockByLeave and not s.lockByReset then
+    B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. string.format("全本 %d分%d次", s.window, s.limit))
   elseif s.lockByLeave then
     B.rule:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_02", 12) .. string.format("出本 %d分%d次", s.window, s.limit))
   elseif s.lockByReset then
@@ -7459,24 +7470,30 @@ local function BuildMain()
   -- 爆本计时（左半区 x=20..662，右上角直接归位爆本规则切换按钮）
   AddText(main, UI.IconTag("Interface\\Icons\\INV_Misc_PocketWatch_01", 14) .. C.gold .. "爆本计时", 20, Y.LOCK_TITLE, 96, 22, FS_SECTION)
   B.rule = Button(main, "", 130, 22, function()
-    local curLimit, curWin, curReset, curLeave = DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset == true, DS.db.settings.lockByLeave == true
+    local curLimit, curWin, curReset, curLeave, curGlobal = DS.db.settings.limit, DS.db.settings.window, DS.db.settings.lockByReset == true, DS.db.settings.lockByLeave == true, DS.db.settings.lockGlobal == true
     local nextPreset = RULE_PRESETS[1]
     for i, p in ipairs(RULE_PRESETS) do
-      if p[1] == curLimit and p[2] == curWin and (p[3] == true) == curReset and (p[5] == true) == curLeave then
+      if p[1] == curLimit and p[2] == curWin and (p[3] == true) == curReset and (p[4] == true) == curGlobal and (p[5] == true) == curLeave then
         nextPreset = RULE_PRESETS[i % #RULE_PRESETS + 1]
         break
       end
     end
     DS.db.settings.lockGlobal = nextPreset[4] == true
-    local suffix = nextPreset[5] and "lg" or (nextPreset[4] and "rg" or (nextPreset[3] and "r" or ""))
+    local suffix = nextPreset[5] and "lg" or ((nextPreset[3] and nextPreset[4]) and "rg" or (nextPreset[4] and "g" or (nextPreset[3] and "r" or "")))
     DS.Slash(string.format("rule %d%s %d", nextPreset[1], suffix, nextPreset[2]))
   end)
   B.rule:SetPoint("TOPLEFT", main, "TOPLEFT", 532, -(Y.LOCK_TITLE - 2))
-  AttachTip(B.rule, {
-    C.gold .. "爆本规则预设|r",
-    "默认「无限服」：过去 60 分钟内全账号最多 2 个副本进度（出本后释放）",
-    "玩怀旧服(5次/时)或正式服(10次/时)可点此切换或进「设置」修改",
-  })
+  do
+    local isForever = DS.IsForeverClient and DS.IsForeverClient()
+    local ruleDefaultDesc = isForever
+      and "当前默认「无限服」：过去 60 分钟内全账号最多 2 个副本进度（出本后释放）"
+      or "当前默认「怀旧服」：过去 60 分钟内全账号最多 5 个副本进度（进本起算）"
+    AttachTip(B.rule, {
+      C.gold .. "爆本规则预设|r",
+      ruleDefaultDesc,
+      "可点此在 怀旧5次 / 正式10次 / 无限2次 等预设间切换，或进「设置」微调",
+    })
+  end
 
   -- 全本共享名额条：每个名额为带边框底槽 + 实时冷却进度填充的可视化胶囊
   do
@@ -9157,7 +9174,10 @@ function UI.ShowDropWatch()
     end)
     btnResumeAll:SetPoint("TOPLEFT", f, "TOPLEFT", 202, -102)
 
-    AddText(f, C.dim .. "提示：无限服无战斗日志，击杀按目标死亡+拾取尸体+组队击杀自动去重统计，可用右侧「+1」微调|r", 286, 105, 474, 18, FS_SMALL)
+    local dwHint = (DS.IsForeverClient and DS.IsForeverClient())
+      and "提示：无限服无战斗日志，击杀按目标死亡+拾取尸体+组队击杀自动去重统计，可用右侧「+1」微调"
+      or "提示：击杀按目标死亡+拾取尸体+组队击杀自动去重统计，可用右侧「+1」微调"
+    AddText(f, C.dim .. dwHint .. "|r", 286, 105, 474, 18, FS_SMALL)
 
     -- 表头
     AddText(f, C.dim .. "状态 / 物品|r", 20, 134, 220, 18, FS_SMALL)
