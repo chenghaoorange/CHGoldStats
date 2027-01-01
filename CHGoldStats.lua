@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.17"
+  return "2.12.18"
 end
 local DS = { VERSION = ReadTocVersion() }
 _G.CHGoldStats = DS
@@ -10679,15 +10679,23 @@ function DS.ItemPrice(itemID)
       end
     end
   end
-  if not price then
-    local sell = DS.VendorPrice(itemID)
-    if sell then
-      price, source = sell, "vendor"
-    end
+  local sell = DS.VendorPrice(itemID)
+  if sell and sell > 0 and (not price or price < sell) then
+    price, source = sell, "vendor"
   end
   DS.priceCache[itemID] = price or false
   DS.priceSource[itemID] = source
   return price
+end
+
+-- 统一的「每小时收益」展示口径：开启拍卖估价时优先使用含掉落估价的 estPerHour，否则回退保底 perHour
+function DS.DisplayPerHour(obj)
+  if not obj then return 0 end
+  local byAuction = not (DS.db and DS.db.settings and DS.db.settings.lootByAuction == false)
+  if byAuction and (tonumber(obj.estPerHour) or 0) > 0 then
+    return tonumber(obj.estPerHour) or 0
+  end
+  return tonumber(obj.perHour) or 0
 end
 
 DS.pendingItems = {}

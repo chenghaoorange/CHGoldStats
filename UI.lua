@@ -1206,7 +1206,7 @@ local function HudCells(scope, run, now)
     vendor = hasSilver(vendorNet) and { label("卖店/修装"), MoneyText(vendorNet) } or nil,
     real = { label(scopePrefix .. "收入"), MoneyText(scopeIncome) },
     expense = hasSilver(scopeExpense) and { label(scopePrefix .. "花费"), MoneyText(-scopeExpense) } or nil,
-    hour = (t.secs >= 60 and hasSilver(t.perHour)) and { label("每小时"), MoneyText(t.perHour) } or nil,
+    hour = (t.secs >= 60 and hasSilver(DS.DisplayPerHour and DS.DisplayPerHour(t) or t.perHour)) and { label("每小时"), MoneyText(DS.DisplayPerHour and DS.DisplayPerHour(t) or t.perHour) } or nil,
     bag = (not sameBag) and bagCell or nil,
     expected = (not sameExp) and expectedCell or nil,
     totalAssets = { label("总资产"), MoneyText(DS.TotalAssetsValue and DS.TotalAssetsValue(false) or 0) },
@@ -1707,8 +1707,16 @@ local function HistoryTip(rec)
     lines[#lines + 1] = string.format("用时 %s%s  ·  收入 %s%s|r %s(短趟不计均速)|r",
       DS.Clock(rec.secs), entTag, C.green, DS.Money(f.real, true), C.dim)
   else
-    lines[#lines + 1] = string.format("用时 %s%s  ·  收入 %s%s|r  ·  效率 %s%s/h|r",
-      DS.Clock(rec.secs), entTag, C.green, DS.Money(f.real, true), C.gold, rec.secs > 0 and DS.Gold(f.perHour) or "-")
+    local dispPh = DS.DisplayPerHour and DS.DisplayPerHour(f) or (f.perHour or 0)
+    local basePh = f.perHour or 0
+    local phTxt = rec.secs > 0 and DS.Gold(dispPh) or "-"
+    if rec.secs > 0 and (f.estPerHour or 0) > basePh + 100 and (DS.DisplayPerHour and dispPh == f.estPerHour) then
+      lines[#lines + 1] = string.format("用时 %s%s  ·  收入 %s%s|r  ·  预估 %s%s/h|r %s(保底 %s/h)|r",
+        DS.Clock(rec.secs), entTag, C.green, DS.Money(f.real, true), C.gold, phTxt, C.dim, DS.Gold(basePh))
+    else
+      lines[#lines + 1] = string.format("用时 %s%s  ·  收入 %s%s|r  ·  效率 %s%s/h|r",
+        DS.Clock(rec.secs), entTag, C.green, DS.Money(f.real, true), C.gold, phTxt)
+    end
   end
   lines[#lines + 1] = C.dim .. "构成：|r" .. RealPartsLine(f.coin, f.quest, f.vendor, f.repair)
   if (rec.valuables or 0) > 0 then
@@ -1764,7 +1772,14 @@ local function SummaryTip(s)
   if s.bestAt then
     lines[#lines + 1] = C.dim .. "最快纪录于 " .. date("%m-%d %H:%M", s.bestAt) .. (s.short > 0 and string.format("（已过滤 %d 趟短记录）", s.short) or "") .. "|r"
   end
-  lines[#lines + 1] = string.format("真实收入 %s%s|r  ·  效率 %s%s/h|r", C.green, DS.Money(s.real, true), C.gold, s.rateSecs > 0 and DS.Gold(s.perHour) or "-")
+  local dispSPh = DS.DisplayPerHour and DS.DisplayPerHour(s) or (s.perHour or 0)
+  if s.rateSecs > 0 and (s.estPerHour or 0) > (s.perHour or 0) + 100 and (DS.DisplayPerHour and dispSPh == s.estPerHour) then
+    lines[#lines + 1] = string.format("真实收入 %s%s|r  ·  预估 %s%s/h|r %s(保底 %s/h)|r",
+      C.green, DS.Money(s.real, true), C.gold, DS.Gold(dispSPh), C.dim, DS.Gold(s.perHour or 0))
+  else
+    lines[#lines + 1] = string.format("真实收入 %s%s|r  ·  效率 %s%s/h|r",
+      C.green, DS.Money(s.real, true), C.gold, s.rateSecs > 0 and DS.Gold(dispSPh) or "-")
+  end
   lines[#lines + 1] = C.dim .. "构成：|r" .. RealPartsLine(s.coin, s.quest, s.vendor, s.repair)
   if (s.loot or 0) > 0 then
     lines[#lines + 1] = string.format("拾取参考 %s %s", DS.Money(s.loot, true), PriceBadgeTag())
@@ -1777,8 +1792,9 @@ end
 local function PeriodTip(r, kind)
   local lines = { C.gold .. r.name .. "|r  ·  " .. string.format("副本 %d 次", r.count) }
   if (r.count or 0) > 0 then
+    local dispRPh = DS.DisplayPerHour and DS.DisplayPerHour(r) or (r.perHour or 0)
     lines[#lines + 1] = string.format("副本用时 %s（平均 %s · %s/h）",
-      DS.Clock(r.secs), DS.Clock(r.secs / r.count), r.rateSecs > 0 and DS.Gold(r.perHour) or "-")
+      DS.Clock(r.secs), DS.Clock(r.secs / r.count), r.rateSecs > 0 and DS.Gold(dispRPh) or "-")
     lines[#lines + 1] = C.dim .. "副本构成：|r" .. RealPartsLine(r.coin, r.quest, r.vendor, r.repair)
   end
   if kind == "day" and r.hasLedger then
@@ -1849,7 +1865,8 @@ local function FillSummary(row, s, maxReal)
   row.cells[2]:SetText(tostring(s.count))
   row.cells[3]:SetText(s.avg and DS.Clock(s.avg) or (C.dim .. "--|r"))
   row.cells[4]:SetText(s.best and (C.gold .. DS.Clock(s.best) .. "|r") or (C.dim .. "--|r"))
-  row.cells[5]:SetText(s.rateSecs > 0 and (C.white .. DS.Gold(s.perHour) .. C.dim .. "/h|r") or (C.dim .. "-|r"))
+  local dispSPh = DS.DisplayPerHour and DS.DisplayPerHour(s) or (s.perHour or 0)
+  row.cells[5]:SetText(s.rateSecs > 0 and (C.white .. DS.Gold(dispSPh) .. C.dim .. "/h|r") or (C.dim .. "-|r"))
   SetText(row.cells[6], CoinText(s.real))
   row.tip = SummaryTip(s)
   row.record, row.recordKind = s, "summary"
@@ -2579,7 +2596,7 @@ local function MainColValue(tName, colIdx, item)
     elseif colIdx == 2 then return item.count or 0
     elseif colIdx == 3 then return item.avg or 0
     elseif colIdx == 4 then return item.fastest or 0
-    elseif colIdx == 5 then return item.perHour or 0
+    elseif colIdx == 5 then return DS.DisplayPerHour and DS.DisplayPerHour(item) or (item.perHour or 0)
     else return item.real or 0 end
   elseif tName == "incomes" then
     if colIdx == 1 then return item.at or 0
@@ -2630,7 +2647,7 @@ local function MainColValue(tName, colIdx, item)
     elseif colIdx == 2 then return item.count or 0
     elseif colIdx == 3 then return item.secs or 0
     elseif colIdx == 4 then return item.real or 0
-    elseif colIdx == 5 then return item.perHour or 0
+    elseif colIdx == 5 then return DS.DisplayPerHour and DS.DisplayPerHour(item) or (item.perHour or 0)
     else return item.loot or 0 end
   end
 end
@@ -3214,8 +3231,9 @@ local function RefreshTop(run)
   -- 右边的大字是真实收入（拾取 + 任务 + 卖店 + 修理），下面一行直显每小时效率、拾取参考与首领数
   local function Info(f, bosses)
     local parts = {}
-    if (f.secs or 0) >= 60 and (f.perHour or 0) > 0 then
-      parts[#parts + 1] = C.gold .. DS.Gold(f.perHour) .. "/h|r"
+    local dispPh = DS.DisplayPerHour and DS.DisplayPerHour(f) or (f.perHour or 0)
+    if (f.secs or 0) >= 60 and dispPh > 0 then
+      parts[#parts + 1] = C.gold .. DS.Gold(dispPh) .. "/h|r"
     end
     if (f.loot or 0) > 0 then
       parts[#parts + 1] = C.grey .. "参考 " .. DS.MoneyIcon(f.loot, false, 10) .. "|r"
@@ -3257,7 +3275,10 @@ local function RefreshTop(run)
       main.topCard.tip = {
         C.gold .. DS.RunTitle(run) .. "|r " .. C.green .. "（进行中）|r",
         string.format("用时 %s  ·  收入 %s+%s|r  ·  参考 %s+%s|r", DS.Clock(f.secs), C.green, DS.Money(f.real), C.gold, DS.Money(f.loot or 0)),
-        string.format("效率 %s/h  ·  首领 %d", (f.secs or 0) >= 60 and DS.Gold(f.perHour) or "--", run.bosses or 0),
+        string.format("预估效率 %s/h  ·  保底 %s/h  ·  首领 %d",
+          (f.secs or 0) >= 60 and DS.Gold(DS.DisplayPerHour and DS.DisplayPerHour(f) or f.perHour) or "--",
+          (f.secs or 0) >= 60 and DS.Gold(f.perHour or 0) or "--",
+          run.bosses or 0),
         C.dim .. "点击查看本次副本收支、掉落与首领明细|r",
       }
     end
@@ -3280,7 +3301,10 @@ local function RefreshTop(run)
         main.topCard.tip = {
           C.gold .. DS.RunTitle(rec) .. "|r " .. C.dim .. date("%m-%d %H:%M", rec.at) .. "|r",
           string.format("用时 %s  ·  收入 %s+%s|r  ·  参考 %s+%s|r", DS.Clock(rec.secs), C.green, DS.Money(f.real), C.gold, DS.Money(f.loot or 0)),
-          string.format("效率 %s/h  ·  首领 %d", (rec.secs or 0) >= 60 and DS.Gold(f.perHour) or "--", rec.bosses or 0),
+          string.format("预估效率 %s/h  ·  保底 %s/h  ·  首领 %d",
+            (rec.secs or 0) >= 60 and DS.Gold(DS.DisplayPerHour and DS.DisplayPerHour(f) or f.perHour) or "--",
+            (rec.secs or 0) >= 60 and DS.Gold(f.perHour or 0) or "--",
+            rec.bosses or 0),
           C.dim .. "点击查看该趟收支、掉落与首领明细|r",
         }
       end
