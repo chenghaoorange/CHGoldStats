@@ -7736,7 +7736,7 @@ local function BuildMain()
   -- 右边的合计文字从 456 起、204 宽
   local function AddTab(key, text, width, x)
     local b = Button(main, text, width, Y.H_TAB, function()
-      if tab ~= key then
+      if tab ~= key or (key == "goals" and main.goalPanel and not main.goalPanel:IsShown()) then
         tab = key
         ApplyTab()
         UI.RefreshMain()
@@ -8140,6 +8140,7 @@ function UI.Show()
   end
   DS.data = DS.data or DS.Data()
   EnsureMain()
+  ApplyTab()
   main:Show()
   UI.RefreshMain()
 end
@@ -8216,7 +8217,8 @@ function UI.Refresh()
     local ost = DS.OfficialGoalStats and DS.OfficialGoalStats() or { active = 0 }
     local totAct = (gst.active or 0) + (ost.active or 0)
     local gIco = UI.IconTag("Interface\\Icons\\INV_Misc_Trophy_Argent", 12)
-    tabButtons.goals:SetText(totAct > 0 and string.format("%s挑战(%d)", gIco, totAct) or (gIco .. L("挑战")))
+    tabButtons.goals.plain = totAct > 0 and string.format("%s挑战(%d)", gIco, totAct) or (gIco .. L("挑战"))
+    SetTabButton(tabButtons.goals, tab == "goals")
   end
   if main and main.titleText then
     local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
@@ -9418,12 +9420,11 @@ function UI.OpenGoalsTab()
   if not DS.db then return end
   EnsureMain()
   tab = "goals"
+  ApplyTab()
   if not main:IsShown() then
-    UI.Show()
-  else
-    ApplyTab()
-    UI.RefreshMain()
+    main:Show()
   end
+  UI.RefreshMain()
 end
 
 function UI.RefreshGoalHUD()
