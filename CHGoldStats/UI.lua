@@ -1599,13 +1599,29 @@ function UI.RebuildHud()
   DS.Refresh()
 end
 
-function UI.UpdateHud()
+local function HasDynamicTimerActive(now)
+  local data = DS.data
+  if not data then return false end
+  if data.current or data.farm then return true end
+  local s = DS.db and DS.db.settings
+  if s and s.lockGlobal and DS.GlobalLockStatus then
+    local g = DS.GlobalLockStatus(now)
+    if g and (g.used or 0) > 0 then return true end
+  end
+  if type(data.activeCD) == "table" and next(data.activeCD) ~= nil then
+    return true
+  end
+  return false
+end
+
+function UI.UpdateHud(isTick)
   if not hud then
     return
   end
   if hudDirty and not InCombat() then
     LayoutHud()
     hudDirty = false
+    UI._lastHudRev = nil
   end
   local s = DS.db.settings
   local run = DS.data and DS.data.current
@@ -1613,9 +1629,15 @@ function UI.UpdateHud()
     hud:Hide()
     return
   end
+  local now = time()
+  local curRev = DS._dataRev or 0
+  if isTick and hud:IsShown() and UI._lastHudRev == curRev and not HasDynamicTimerActive(now) then
+    return
+  end
+  UI._lastHudRev = curRev
   hud:Show()
   local m = hud.metrics
-  local cells = HudCells(UI.HudScope(), run, time())
+  local cells = HudCells(UI.HudScope(), run, now)
   -- 把要显示的行从上往下排；用不到的行藏起来
   local n = 0
   for i = 1, #HUD_LINES do
@@ -1623,20 +1645,33 @@ function UI.UpdateHud()
     local cell = cells[key]
     if cell and LineShown(key) then
       n = n + 1
-      hud.label[n]:SetText(cell[1])
-      -- 太长的（比如副本名很长）在省略号处截断，不压到项目名上
-      hud.value[n]:SetText(DS.Cut(cell[2], FitChars(hud.value[n]:GetWidth(), m.font)))
+      local lblTxt = cell[1]
+      local valTxt = DS.Cut(cell[2], FitChars(hud.value[n]:GetWidth(), m.font))
+      if hud.label[n]._lastTxt ~= lblTxt then
+        hud.label[n]._lastTxt = lblTxt
+        hud.label[n]:SetText(lblTxt)
+      end
+      if hud.value[n]._lastTxt ~= valTxt then
+        hud.value[n]._lastTxt = valTxt
+        hud.value[n]:SetText(valTxt)
+      end
       hud.label[n]:Show()
       hud.value[n]:Show()
     end
   end
   -- 副本计时：每个在爆本计时里的副本一行，排在数字的下面
   if LineShown("locks") then
-    for _, row in ipairs(LockRows(time())) do
+    for _, row in ipairs(LockRows(now)) do
       if n < HUD_ROWS then
         n = n + 1
-        hud.label[n]:SetText(row[1])
-        hud.value[n]:SetText(row[2])
+        if hud.label[n]._lastTxt ~= row[1] then
+          hud.label[n]._lastTxt = row[1]
+          hud.label[n]:SetText(row[1])
+        end
+        if hud.value[n]._lastTxt ~= row[2] then
+          hud.value[n]._lastTxt = row[2]
+          hud.value[n]:SetText(row[2])
+        end
         hud.label[n]:Show()
         hud.value[n]:Show()
       end
@@ -1647,13 +1682,17 @@ function UI.UpdateHud()
     hud.value[i]:Hide()
   end
   if hud.titleRule then
-    if n >= 2 then
-      hud.titleRule:ClearAllPoints()
-      hud.titleRule:SetPoint("TOPLEFT", hud, "TOPLEFT", HUD_EDGE, -(HUD_PAD + m.row))
-      hud.titleRule:SetSize(m.w - 2 * HUD_EDGE, 1)
-      hud.titleRule:Show()
-    else
-      hud.titleRule:Hide()
+    local ruleSig = (n >= 2) and (tostring(m.w) .. ":" .. tostring(m.row)) or "hide"
+    if hud.titleRule._sig ~= ruleSig then
+      hud.titleRule._sig = ruleSig
+      if n >= 2 then
+        hud.titleRule:ClearAllPoints()
+        hud.titleRule:SetPoint("TOPLEFT", hud, "TOPLEFT", HUD_EDGE, -(HUD_PAD + m.row))
+        hud.titleRule:SetSize(m.w - 2 * HUD_EDGE, 1)
+        hud.titleRule:Show()
+      else
+        hud.titleRule:Hide()
+      end
     end
   end
   ResizeHud(n * m.row + 2 * HUD_PAD)
@@ -8233,8 +8272,8 @@ function UI.ResetPos()
   DS.Refresh()
 end
 
--- 每秒一次，有别的事件时也会叫：小面板和开着的主窗口都更新一遍
-function UI.Refresh()
+-- 每秒一次（isTick=true），有别的事件时也会叫（isTick=false）：按需更新小面板和开着的主窗口
+function UI.Refresh(isTick)
   if not DS.db then
     return
   end
@@ -8245,35 +8284,51 @@ function UI.Refresh()
     end
   end
   EnsureHud()
-  UI.UpdateHud()
-  pcall(UpdateMinimapBtn)
+  UI.UpdateHud(isTick)
+  if not isTick or not UI._minimapInited then
+    UI._minimapInited = true
+    pcall(UpdateMinimapBtn)
+  end
   if UI.RefreshDropWatchHUD then
     pcall(UI.RefreshDropWatchHUD)
   end
   if UI.RefreshGoalHUD then
     pcall(UI.RefreshGoalHUD)
   end
-  if tabButtons and tabButtons.goals and DS.GoalStats then
-    local gst = DS.GoalStats()
-    local ost = DS.OfficialGoalStats and DS.OfficialGoalStats() or { active = 0 }
-    local totAct = (gst.active or 0) + (ost.active or 0)
-    local gIco = UI.IconTag("Interface\\Icons\\INV_Misc_Trophy_Argent", 12)
-    tabButtons.goals.plain = totAct > 0 and string.format("%s挑战(%d)", gIco, totAct) or (gIco .. L("挑战"))
-    SetTabButton(tabButtons.goals, tab == "goals")
-  end
-  if main and main.titleText then
-    local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
-    if eq and eq.title ~= "" then
-      local qc = (DS.QUALITY_HEX and DS.QUALITY_HEX[eq.quality]) or C.gold
-      main.titleText:SetText(C.gold .. "CH 收支账本|r " .. qc .. "【" .. eq.title .. "】|r")
-    else
-      main.titleText:SetText(C.gold .. "CH 收支账本|r")
+  if main and main:IsShown() then
+    local curRev = DS._dataRev or 0
+    local needMain = (not isTick) or (UI._lastMainRev ~= curRev) or HasDynamicTimerActive(time())
+    if needMain then
+      UI._lastMainRev = curRev
+      if tabButtons and tabButtons.goals and DS.GoalStats then
+        local gst = DS.GoalStats()
+        local ost = DS.OfficialGoalStats and DS.OfficialGoalStats() or { active = 0 }
+        local totAct = (gst.active or 0) + (ost.active or 0)
+        local gIco = UI.IconTag("Interface\\Icons\\INV_Misc_Trophy_Argent", 12)
+        local nextPlain = totAct > 0 and string.format("%s挑战(%d)", gIco, totAct) or (gIco .. L("挑战"))
+        if tabButtons.goals.plain ~= nextPlain then
+          tabButtons.goals.plain = nextPlain
+          SetTabButton(tabButtons.goals, tab == "goals")
+        end
+      end
+      if main.titleText then
+        local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
+        local tTxt
+        if eq and eq.title ~= "" then
+          local qc = (DS.QUALITY_HEX and DS.QUALITY_HEX[eq.quality]) or C.gold
+          tTxt = C.gold .. "CH 收支账本|r " .. qc .. "【" .. eq.title .. "】|r"
+        else
+          tTxt = C.gold .. "CH 收支账本|r"
+        end
+        if main.titleText._lastTxt ~= tTxt then
+          main.titleText._lastTxt = tTxt
+          main.titleText:SetText(tTxt)
+        end
+      end
+      UI.RefreshMain()
     end
   end
-  if main and main:IsShown() then
-    UI.RefreshMain()
-  end
-  if UI.enchantFrame and UI.enchantFrame:IsShown() and UI.enchantFrame.Refresh then
+  if not isTick and UI.enchantFrame and UI.enchantFrame:IsShown() and UI.enchantFrame.Refresh then
     UI.enchantFrame.Refresh()
   end
 end
@@ -8804,7 +8859,11 @@ function UI.RefreshDropWatchHUD()
       end
       if tex then e.icon = tex end
     end
-    pcall(card.iconTex.SetTexture, card.iconTex, tex or "Interface\\Icons\\INV_Misc_QuestionMark")
+    local iconTex = tex or "Interface\\Icons\\INV_Misc_QuestionMark"
+    if card._iconTex ~= iconTex then
+      card._iconTex = iconTex
+      pcall(card.iconTex.SetTexture, card.iconTex, iconTex)
+    end
 
     local bagCnt, bankCnt = DS.DropWatchStock and DS.DropWatchStock(e.itemID) or 0, 0
     local stockTxt
@@ -8821,61 +8880,83 @@ function UI.RefreshDropWatchHUD()
       stockTxt = C.dim .. "包0|r"
     end
 
-    local cardH = DW_CARD_H
-    if e.collapsed then
-      -- 收起态：单行超迷你胶囊条（仅留小图标 + 名称 + 掉数/进度 + 展/×）
-      card.iconBtn:SetSize(18, 18)
-      card.iconBtn:ClearAllPoints()
-      card.iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 7, -5)
-      card.titleLine:ClearAllPoints()
-      card.titleLine:SetPoint("TOPLEFT", card, "TOPLEFT", 30, -5)
-      card.titleLine:SetSize(256, 17)
-      card.titleLine:SetText(string.format("%s%s%s|r  掉%d  %s", stMark, C.gold, nm, drops, stockTxt))
-      card.statLine:Hide()
-      card.mobLine:Hide()
-      card.btnPause:Hide()
-      card.btnReset:Hide()
-      card.btnDel:Hide()
-      card.btnFold:ClearAllPoints()
-      card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -28, -5)
-      card.btnClose:ClearAllPoints()
-      card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -5)
-      cardH = 28
-    else
-      -- 展开态：完整紧凑视图
-      card.iconBtn:SetSize(30, 30)
-      card.iconBtn:ClearAllPoints()
-      card.iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -8)
-      card.titleLine:ClearAllPoints()
-      card.titleLine:SetPoint("TOPLEFT", card, "TOPLEFT", 44, -6)
-      card.titleLine:SetSize(198, 17)
-      card.titleLine:SetText(string.format("%s%s%s|r  %s%s|r", stMark, C.gold, nm, C.dim, DWFormatClock(elapsed)))
-      card.btnPause:Show()
-      card.btnReset:Show()
-      card.btnDel:Show()
-      card.btnFold:ClearAllPoints()
-      card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -94, -6)
-      card.btnClose:ClearAllPoints()
-      card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
-      card.statLine:SetText(string.format("杀%d 掉%d %s%.1f%%|r |cff60c5ff%.1f/时|r %s", kills, drops, C.gold, rate, perHour, stockTxt))
-      card.statLine:Show()
-
-      local mobSummary = DS.FormatDropWatchMobs and DS.FormatDropWatchMobs(e, 3) or ""
-      if mobSummary ~= "" then
-        card.mobLine:SetText(C.dim .. "掉自: |r" .. C.white .. mobSummary .. "|r")
-        card.mobLine:Show()
-        cardH = DW_CARD_H + 17
-      else
+    local mobSummary = (not e.collapsed and DS.FormatDropWatchMobs) and DS.FormatDropWatchMobs(e, 3) or ""
+    local hasMob = (mobSummary ~= "")
+    local cardH = e.collapsed and 28 or (hasMob and (DW_CARD_H + 17) or DW_CARD_H)
+    local layoutSig = (e.collapsed and "1" or "0") .. "|" .. (hasMob and "1" or "0") .. "|" .. tostring(curY)
+    if card._layoutSig ~= layoutSig then
+      card._layoutSig = layoutSig
+      if e.collapsed then
+        card.iconBtn:SetSize(18, 18)
+        card.iconBtn:ClearAllPoints()
+        card.iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 7, -5)
+        card.titleLine:ClearAllPoints()
+        card.titleLine:SetPoint("TOPLEFT", card, "TOPLEFT", 30, -5)
+        card.titleLine:SetSize(256, 17)
+        card.statLine:Hide()
         card.mobLine:Hide()
+        card.btnPause:Hide()
+        card.btnReset:Hide()
+        card.btnDel:Hide()
+        card.btnFold:ClearAllPoints()
+        card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -28, -5)
+        card.btnClose:ClearAllPoints()
+        card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -5)
+      else
+        card.iconBtn:SetSize(30, 30)
+        card.iconBtn:ClearAllPoints()
+        card.iconBtn:SetPoint("TOPLEFT", card, "TOPLEFT", 8, -8)
+        card.titleLine:ClearAllPoints()
+        card.titleLine:SetPoint("TOPLEFT", card, "TOPLEFT", 44, -6)
+        card.titleLine:SetSize(198, 17)
+        card.btnPause:Show()
+        card.btnReset:Show()
+        card.btnDel:Show()
+        card.btnFold:ClearAllPoints()
+        card.btnFold:SetPoint("TOPRIGHT", card, "TOPRIGHT", -94, -6)
+        card.btnClose:ClearAllPoints()
+        card.btnClose:SetPoint("TOPRIGHT", card, "TOPRIGHT", -6, -6)
+        card.statLine:Show()
+        if hasMob then card.mobLine:Show() else card.mobLine:Hide() end
+      end
+      card:SetHeight(cardH)
+      card:ClearAllPoints()
+      card:SetPoint("TOPLEFT", root, "TOPLEFT", 0, -curY)
+    end
+
+    if e.collapsed then
+      local tTxt = string.format("%s%s%s|r  掉%d  %s", stMark, C.gold, nm, drops, stockTxt)
+      if card.titleLine._lastTxt ~= tTxt then
+        card.titleLine._lastTxt = tTxt
+        card.titleLine:SetText(tTxt)
+      end
+    else
+      local tTxt = string.format("%s%s%s|r  %s%s|r", stMark, C.gold, nm, C.dim, DWFormatClock(elapsed))
+      if card.titleLine._lastTxt ~= tTxt then
+        card.titleLine._lastTxt = tTxt
+        card.titleLine:SetText(tTxt)
+      end
+      local sTxt = string.format("杀%d 掉%d %s%.1f%%|r |cff60c5ff%.1f/时|r %s", kills, drops, C.gold, rate, perHour, stockTxt)
+      if card.statLine._lastTxt ~= sTxt then
+        card.statLine._lastTxt = sTxt
+        card.statLine:SetText(sTxt)
+      end
+      if hasMob then
+        local mTxt = C.dim .. "掉自: |r" .. C.white .. mobSummary .. "|r"
+        if card.mobLine._lastTxt ~= mTxt then
+          card.mobLine._lastTxt = mTxt
+          card.mobLine:SetText(mTxt)
+        end
       end
     end
-    card:SetHeight(cardH)
-    card:ClearAllPoints()
-    card:SetPoint("TOPLEFT", root, "TOPLEFT", 0, -curY)
     curY = curY + cardH + DW_CARD_GAP
     card:Show()
   end
-  root:SetSize(DW_CARD_W, math.max(DW_CARD_H, curY - DW_CARD_GAP))
+  local rootH = math.max(DW_CARD_H, curY - DW_CARD_GAP)
+  if root._lastH ~= rootH then
+    root._lastH = rootH
+    root:SetSize(DW_CARD_W, rootH)
+  end
   for i = #list + 1, #dwHudCards do
     dwHudCards[i]:Hide()
   end
@@ -9490,11 +9571,6 @@ function UI.RefreshGoalHUD()
     local c = EnsureGoalCard(i)
     c.goalID = g.id
     local h = g.collapsed and GH_H_MINI or GH_H
-    c:ClearAllPoints()
-    c:SetPoint("TOPLEFT", root, "TOPLEFT", 0, -y)
-    c:SetSize(GH_W, h)
-    y = y + h + GH_GAP
-
     local cur = tonumber(g.current) or 0
     local tgt = math.max(1, tonumber(g.target) or 1)
     local ratio = math.max(0, math.min(1, cur / tgt))
@@ -9503,42 +9579,57 @@ function UI.RefreshGoalHUD()
     c.fullTitle = g.title or "目标"
     c.fullProg = pText
 
-    if g.done then
-      c.title:SetTextColor(0.2, 0.85, 0.6, 1)
-      c.title:SetText("✓ " .. (g.title or "已达成"))
-      c.pct:SetTextColor(0.2, 0.85, 0.6, 1)
-      c.pct:SetText("达成")
-      c.fill:SetColorTexture(0.12, 0.78, 0.54, 0.92)
-    elseif g.todayDone then
-      c.title:SetTextColor(0.2, 0.85, 0.6, 1)
-      c.title:SetText("✓ " .. (g.title or "目标"))
-      c.pct:SetTextColor(0.2, 0.85, 0.6, 1)
-      c.pct:SetText("今日✓")
-      c.fill:SetColorTexture(0.12, 0.78, 0.54, 0.92)
-    else
-      c.title:SetTextColor(1, 0.92, 0.62, 1)
-      c.title:SetText(g.title or "目标")
-      c.pct:SetTextColor(0.95, 0.82, 0.45, 1)
-      c.pct:SetText(pctVal .. "%")
-      c.fill:SetColorTexture(0.96, 0.77, 0.26, 0.92)
-    end
+    local sig = tostring(g.id or "") .. "|" .. tostring(g.title or "") .. "|" .. tostring(cur) .. "/" .. tostring(tgt)
+      .. "|" .. (g.collapsed and "1" or "0") .. "|" .. (g.done and "1" or "0") .. "|" .. (g.todayDone and "1" or "0")
+      .. "|" .. tostring(y) .. "|" .. pText
+    if c._renderSig ~= sig then
+      c._renderSig = sig
+      c:ClearAllPoints()
+      c:SetPoint("TOPLEFT", root, "TOPLEFT", 0, -y)
+      c:SetSize(GH_W, h)
 
-    if g.collapsed then
-      c.btnFold.label:SetText("展")
-      c.barBg:Hide()
-      c.pct:SetText(g.done and "达成" or (g.todayDone and "今日✓" or (pctVal .. "%")))
-    else
-      c.btnFold.label:SetText("收")
-      c.barBg:Show()
-      c.fill:SetWidth(math.max(2, (GH_W - 12) * ratio))
-      c.prog:SetText((g.done or g.todayDone) and ("✓ " .. pText) or pText)
+      if g.done then
+        c.title:SetTextColor(0.2, 0.85, 0.6, 1)
+        c.title:SetText("✓ " .. (g.title or "已达成"))
+        c.pct:SetTextColor(0.2, 0.85, 0.6, 1)
+        c.pct:SetText("达成")
+        c.fill:SetColorTexture(0.12, 0.78, 0.54, 0.92)
+      elseif g.todayDone then
+        c.title:SetTextColor(0.2, 0.85, 0.6, 1)
+        c.title:SetText("✓ " .. (g.title or "目标"))
+        c.pct:SetTextColor(0.2, 0.85, 0.6, 1)
+        c.pct:SetText("今日✓")
+        c.fill:SetColorTexture(0.12, 0.78, 0.54, 0.92)
+      else
+        c.title:SetTextColor(1, 0.92, 0.62, 1)
+        c.title:SetText(g.title or "目标")
+        c.pct:SetTextColor(0.95, 0.82, 0.45, 1)
+        c.pct:SetText(pctVal .. "%")
+        c.fill:SetColorTexture(0.96, 0.77, 0.26, 0.92)
+      end
+
+      if g.collapsed then
+        c.btnFold.label:SetText("展")
+        c.barBg:Hide()
+        c.pct:SetText(g.done and "达成" or (g.todayDone and "今日✓" or (pctVal .. "%")))
+      else
+        c.btnFold.label:SetText("收")
+        c.barBg:Show()
+        c.fill:SetWidth(math.max(2, (GH_W - 12) * ratio))
+        c.prog:SetText((g.done or g.todayDone) and ("✓ " .. pText) or pText)
+      end
     end
+    y = y + h + GH_GAP
     c:Show()
   end
   for i = shown + 1, #ghCards do
     ghCards[i]:Hide()
   end
-  root:SetSize(GH_W, math.max(GH_H_MINI, y - GH_GAP))
+  local ghRootH = math.max(GH_H_MINI, y - GH_GAP)
+  if root._lastH ~= ghRootH then
+    root._lastH = ghRootH
+    root:SetSize(GH_W, ghRootH)
+  end
   root:Show()
 end
 end)() -- end Goal HUD closure

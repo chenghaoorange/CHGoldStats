@@ -16,9 +16,9 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.19"
+  return "2.12.20"
 end
-local DS = { VERSION = ReadTocVersion() }
+local DS = { VERSION = ReadTocVersion(), _dataRev = 1 }
 _G.CHGoldStats = DS
 
 -- 识别当前魔兽客户端分支（最高优先级保护国服无限服 16001 不被误判）
@@ -9763,16 +9763,34 @@ end
 
 -- 一个时刻算在哪个时段里。kind 是 "day"、"week"、"month"。
 -- 返回时段的钥匙：日和周都是 “年-月-日”（周用周一那天的日期代表），月是 “年-月”
+-- 按小时粒度缓存（同一自然小时内必然属于同一天/同一周/同一月），大幅消除高频 date() 与表分配
+local periodKeyCache, periodKeyCount = {}, 0
 function DS.PeriodKey(at, kind)
-  at = at or time()
-  if kind == "month" then
-    local d = date("*t", at)
-    return string.format("%04d-%02d", d.year, d.month)
+  at = tonumber(at) or time()
+  kind = kind or "day"
+  local hBucket = math.floor(at / 3600)
+  local cKey = kind .. ":" .. hBucket
+  local hit = periodKeyCache[cKey]
+  if hit then
+    return hit
   end
-  -- wday：1 是周日。往回退到这一周的周一
-  local back = kind == "week" and ((date("*t", at).wday + 5) % 7) or 0
-  local m = date("*t", NoonOf(at) - back * 86400)
-  return string.format("%04d-%02d-%02d", m.year, m.month, m.day)
+  local out
+  if kind == "day" then
+    out = date("%Y-%m-%d", at)
+  elseif kind == "month" then
+    out = date("%Y-%m", at)
+  else
+    -- wday：1 是周日。往回退到这一周的周一
+    local back = (date("*t", at).wday + 5) % 7
+    local m = date("*t", NoonOf(at) - back * 86400)
+    out = string.format("%04d-%02d-%02d", m.year, m.month, m.day)
+  end
+  if periodKeyCount >= 2048 then
+    periodKeyCache, periodKeyCount = {}, 0
+  end
+  periodKeyCache[cKey] = out
+  periodKeyCount = periodKeyCount + 1
+  return out
 end
 
 -- 时段从什么时候开始（用来排序）
@@ -12184,7 +12202,8 @@ function DS.Tick()
     if DS.EvaluateGoals then pcall(DS.EvaluateGoals, false) end
     if DS.EvaluateOfficialGoals then pcall(DS.EvaluateOfficialGoals, false) end
   end
-  if DS.EvaluateEndlessGoals and (not DS._lastEndlessTick or (now - DS._lastEndlessTick) >= 5) then
+  local inCombatNow = type(InCombatLockdown) == "function" and InCombatLockdown()
+  if not inCombatNow and DS.EvaluateEndlessGoals and (not DS._lastEndlessTick or (now - DS._lastEndlessTick) >= 15) then
     DS._lastEndlessTick = now
     pcall(DS.EvaluateEndlessGoals, false)
   end
@@ -12259,7 +12278,7 @@ function DS.Tick()
     DS.PurgeEntries(now) -- 过了很久的进本记录不再留着
   end
   DS.TickAHScan(now)
-  DS.Refresh()
+  DS.RefreshTick()
 end
 
 -- ---------------------------------------------------------------------------
@@ -12425,9 +12444,44 @@ function DS.LockText(status, now)
   return text
 end
 
-function DS.Refresh()
+function DS.BumpDataRev()
+  DS._dataRev = (DS._dataRev or 1) + 1
+  return DS._dataRev
+end
+
+function DS.RefreshNow()
+  DS.BumpDataRev()
+  DS._refreshPending = false
   if DS.UI and DS.UI.Refresh then
-    DS.UI.Refresh()
+    DS.UI.Refresh(false)
+  end
+end
+
+function DS.RefreshTick()
+  if DS.UI and DS.UI.Refresh then
+    DS.UI.Refresh(true)
+  end
+end
+
+function DS.Refresh()
+  DS.BumpDataRev()
+  if not (DS.UI and DS.UI.Refresh) then
+    return
+  end
+  if C_Timer and C_Timer.After then
+    if DS._refreshPending then
+      return
+    end
+    DS._refreshPending = true
+    local delay = (type(InCombatLockdown) == "function" and InCombatLockdown()) and 0.25 or 0.06
+    C_Timer.After(delay, function()
+      DS._refreshPending = false
+      if DS.UI and DS.UI.Refresh then
+        DS.UI.Refresh(false)
+      end
+    end)
+  else
+    DS.UI.Refresh(false)
   end
 end
 
@@ -12696,7 +12750,7 @@ end
 for _, name in ipairs({
   "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_START", "ENCOUNTER_END",
   "LOOT_OPENED", "START_LOOT_ROLL",
-  "PLAYER_REGEN_DISABLED", "PLAYER_TARGET_CHANGED", "UNIT_HEALTH", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_SUCCEEDED",
+  "PLAYER_REGEN_DISABLED", "PLAYER_TARGET_CHANGED",
   "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "AUCTION_ITEM_LIST_UPDATE",
   "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
   "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE", "TRADE_SKILL_CLOSE", "TRADE_SKILL_DATA_SOURCE_CHANGED", "TRADE_SKILL_LIST_UPDATE",
@@ -12709,7 +12763,52 @@ end
 -- 老客户端注册不上，不算错，首领靠 ENCOUNTER_END 也记得上
 pcall(events.RegisterEvent, events, "UNIT_DIED")
 pcall(events.RegisterEvent, events, "PARTY_KILL")
-pcall(events.RegisterEvent, events, "UPDATE_MOUSEOVER_UNIT")
+
+-- 高频单位事件（UNIT_HEALTH / UNIT_SPELLCAST_*）使用引擎级 RegisterUnitEvent 精准过滤，
+-- 彻底避免 40 人团本与主城人群中每秒数百次全屏单位事件导致的掉帧
+do
+  local function OnUnitSpellEvent(_, event, arg1, _, arg3)
+    if not DS.ready then return end
+    if event == "UNIT_SPELLCAST_START" then
+      if DS.Usable(arg1) and arg1 == "player" then
+        DS.OnDisenchantCastStart()
+      end
+    elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+      if DS.Usable(arg1) and arg1 == "player" and DS.Usable(arg3) and tonumber(arg3) == 13262 then
+        DS.OnDisenchantCastSucceeded(time())
+      end
+    end
+  end
+  local function OnUnitHealthEvent(_, _, arg1)
+    if not DS.ready then return end
+    if DS.Usable(arg1) and type(arg1) == "string" then
+      if arg1 == "target" then
+        DS.ScanTargetBoss()
+        if DS.OnDropWatchTarget then
+          DS.OnDropWatchTarget()
+        end
+      elseif arg1:match("^boss%d+$") then
+        DS.ScanBosses()
+      end
+    end
+  end
+  local spellFrame = CreateFrame("Frame")
+  if type(spellFrame.RegisterUnitEvent) == "function" then
+    pcall(spellFrame.RegisterUnitEvent, spellFrame, "UNIT_SPELLCAST_START", "player")
+    pcall(spellFrame.RegisterUnitEvent, spellFrame, "UNIT_SPELLCAST_SUCCEEDED", "player")
+    spellFrame:SetScript("OnEvent", DS.Try("施法事件", OnUnitSpellEvent))
+    local hpHandler = DS.Try("血量事件", OnUnitHealthEvent)
+    for _, pair in ipairs({ { "target", "boss1" }, { "boss2", "boss3" }, { "boss4", "boss5" } }) do
+      local hf = CreateFrame("Frame")
+      pcall(hf.RegisterUnitEvent, hf, "UNIT_HEALTH", pair[1], pair[2])
+      hf:SetScript("OnEvent", hpHandler)
+    end
+  else
+    pcall(events.RegisterEvent, events, "UNIT_HEALTH")
+    pcall(events.RegisterEvent, events, "UNIT_SPELLCAST_START")
+    pcall(events.RegisterEvent, events, "UNIT_SPELLCAST_SUCCEEDED")
+  end
+end
 
 events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3, arg4, arg5)
   if event == "ADDON_LOADED" then
@@ -12765,6 +12864,7 @@ events:SetScript("OnEvent", DS.Try("事件", function(_, event, arg1, arg2, arg3
   elseif event == "PLAYER_REGEN_ENABLED" then
     -- 出战斗了。检查刚刚击杀的目标首领并补上战斗中限制的面板布局刷新
     DS.OnPlayerCombatEnd()
+    DS._lastEndlessTick = 0
     DS.Refresh()
   elseif event == "QUEST_TURNED_IN" then
     -- 三个参数：任务编号、给的经验、给的钱（铜）
@@ -14004,14 +14104,15 @@ function DS.DropWatchStock(itemID)
   return bagCnt, bankCnt, bagCnt + bankCnt
 end
 
--- 查询任务日志中是否存在包含该物品名的任务目标（兼容 C_QuestLog 与旧版 API，带 2 秒轻量缓存）
-local dwQuestCache, dwQuestCacheAt = {}, 0
+-- 查询任务日志中是否存在包含该物品名的任务目标（兼容 C_QuestLog 与旧版 API，带 3 秒轻量缓存）
+local dwQuestCache, dwQuestCacheAt, dwQuestCacheValid = {}, 0, false
 local function DWScanQuestObjectives()
   local now = time()
-  if (now - dwQuestCacheAt) < 2 and next(dwQuestCache) ~= nil then
+  if dwQuestCacheValid and (now - dwQuestCacheAt) < 3 then
     return dwQuestCache
   end
   dwQuestCacheAt = now
+  dwQuestCacheValid = true
   local res = {}
   local function addObj(qTitle, text, fulfilled, required, finished)
     if not Text(text) or text == "" then return end
@@ -14336,7 +14437,6 @@ function DS.TickDropWatches(now)
     end
   end
   if anyRunning and DS.UI then
-    if DS.UI.RefreshDropWatchHUD then DS.UI.RefreshDropWatchHUD() end
     if DS.UI.dropWatchFrame and DS.UI.dropWatchFrame:IsShown() and DS.UI.RefreshDropWatch then
       DS.UI.RefreshDropWatch()
     end
@@ -14751,6 +14851,7 @@ function DS.OnGoalLoot(itemID, qty, itemLink)
 end
 
 function DS.EvaluateAllGoals(silent)
+  DS.BumpDataRev()
   if DS.EvaluateGoals then pcall(DS.EvaluateGoals, silent) end
   if DS.EvaluateOfficialGoals then pcall(DS.EvaluateOfficialGoals, silent) end
   if DS.EvaluateEndlessGoals then pcall(DS.EvaluateEndlessGoals, silent) end
@@ -14760,6 +14861,12 @@ end
 function DS.EvaluateGoals(silent)
   local list = GoalEnsureDB()
   if #list == 0 then return end
+  local rev = DS._dataRev or 0
+  local today = GoalTodayStr()
+  if not silent and DS._evalGoalRev == rev and DS._evalGoalDay == today then
+    return
+  end
+  DS._evalGoalRev, DS._evalGoalDay = rev, today
   local changed = false
   for _, g in ipairs(list) do
     if type(g) == "table" and not g.done then
@@ -15211,13 +15318,26 @@ local function EndEnsureDB()
   return DS.db.endlessGoals, DS.db.achievements
 end
 
+local END_MONTH_DAYS = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
 local function EndPrevDay(dk)
   if type(dk) ~= "string" then return nil end
-  local y, m, d = string.match(dk, "^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
-  if not y then return nil end
-  local ts = time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 })
-  if not ts then return nil end
-  return date("%Y-%m-%d", ts - 86400)
+  local ys, ms, ds = string.match(dk, "^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+  if not ys then return nil end
+  local y, m, d = tonumber(ys), tonumber(ms), tonumber(ds)
+  if not y or not m or not d then return nil end
+  d = d - 1
+  if d < 1 then
+    m = m - 1
+    if m < 1 then
+      m = 12
+      y = y - 1
+    end
+    d = END_MONTH_DAYS[m] or 30
+    if m == 2 and ((y % 4 == 0 and y % 100 ~= 0) or (y % 400 == 0)) then
+      d = 29
+    end
+  end
+  return string.format("%04d-%02d-%02d", y, m, d)
 end
 
 local function EndCalcDayStats()
@@ -15238,7 +15358,7 @@ local function EndCalcDayStats()
       if type(cd.runs) == "table" then
         for _, r in ipairs(cd.runs) do
           if type(r) == "table" and r.at then
-            local dk = date("%Y-%m-%d", r.at)
+            local dk = DS.PeriodKey(r.at, "day")
             byDayRuns[dk] = (byDayRuns[dk] or 0) + 1
           end
         end
@@ -15246,7 +15366,7 @@ local function EndCalcDayStats()
       if type(cd.farms) == "table" then
         for _, f in ipairs(cd.farms) do
           if type(f) == "table" and f.at then
-            local dk = date("%Y-%m-%d", f.at)
+            local dk = DS.PeriodKey(f.at, "day")
             byDayFarms[dk] = (byDayFarms[dk] or 0) + 1
           end
         end
@@ -15334,6 +15454,11 @@ end
 function DS.EvaluateEndlessGoals(silent)
   local eg, ach = EndEnsureDB()
   local today = GoalTodayStr()
+  local rev = DS._dataRev or 0
+  if not silent and DS._evalEndRev == rev and DS._evalEndDay == today then
+    return
+  end
+  DS._evalEndRev, DS._evalEndDay = rev, today
   local byDayInc, byDayExp, byDayRuns, byDayFarms = EndCalcDayStats()
   local changed = false
   local unlockedNew = false
@@ -15510,6 +15635,11 @@ end
 function DS.EvaluateOfficialGoals(silent)
   local og, ach = OffEnsureDB()
   local today = GoalTodayStr()
+  local rev = DS._dataRev or 0
+  if not silent and DS._evalOffRev == rev and DS._evalOffDay == today then
+    return
+  end
+  DS._evalOffRev, DS._evalOffDay = rev, today
   local changed = false
   for _, def in ipairs(DS.OFFICIAL_CHALLENGES) do
     local st = og[def.id]

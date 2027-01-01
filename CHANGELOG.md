@@ -4,6 +4,16 @@
 
 ---
 
+## v2.12.20（2027-01-01）
+- **全面专项性能优化，根治团本/主城掉帧与每秒微卡顿**：
+  - **引擎级过滤高频单位事件**：移除无效的 `UPDATE_MOUSEOVER_UNIT` 监听，将 `UNIT_HEALTH`、`UNIT_SPELLCAST_START`、`UNIT_SPELLCAST_SUCCEEDED` 全部改为引擎级 `RegisterUnitEvent`（仅监听 `"player"`、`"target"` 与 `"boss1".."boss5"`），彻底消除 40 人团本与主城人群中每秒数百次全屏单位事件风暴；
+  - **合帧防抖刷新与事件/定时分层**：引入数据版本号 `DS._dataRev` 与合帧防抖 `DS.Refresh()`（非战斗 60ms / 战斗中 250ms 合并连发刷新为 1 次），`DS.Tick()` 走独立轻量 `DS.RefreshTick()` 路径；
+  - **根治周期性全表扫描与 `date()` 卡顿**：为 `EvaluateGoals` / `EvaluateOfficialGoals` / `EvaluateEndlessGoals` 增加 `(DS._dataRev, today)` 脏检查缓存（数据未变时 O(1) 直接返回，战斗中跳过长期打卡重算并在脱战后自动补算）；`DS.PeriodKey` 增加小时级缓存且 `EndCalcDayStats` 共享复用，`EndPrevDay` 改为纯整数日历算术（0 次 `date()`/`time()` 分配）；
+  - **消除 UI 每秒冗余重绘与布局重排**：停止每秒调用 `UpdateMinimapBtn()`，主窗口关闭时不再刷新页签与标题，静止且无活跃计时时跳过每秒 HUD/主面板重算；为悬浮 HUD、掉落监控悬浮卡与挑战悬浮卡增加布局与文本变更签名缓存，仅在状态变化时调用 `ClearAllPoints`/`SetPoint`/`SetSize`/`SetTexture`/`SetText`；
+  - **修复掉落监控任务日志空缓存穿透 Bug**：无收集任务时同样命中 3 秒缓存，不再每秒重复扫描任务日志。
+
+---
+
 ## v2.12.19（2027-01-01）
 - **全面打通「全怀旧服通用」，无限服体验零影响**：
   - 补齐多版本 TOC 体系：保留 `CHGoldStats_Forever.toc`（`16001`）原样不变，扩展 `CHGoldStats.toc` 多 Interface 声明，并新增 `CHGoldStats_Vanilla.toc`（60 经典旧世/周年/硬核/探索赛季）、`CHGoldStats_TBC.toc`、`CHGoldStats_Wrath.toc`（含泰坦时光服 `38000`/`38001`）、`CHGoldStats_Cata.toc`、`CHGoldStats_Mists.toc`；
