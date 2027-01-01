@@ -4597,7 +4597,7 @@ function UI.ShowSettings()
 
     -- 云端看板与官网（仅同步 SavedVariables）
     Rule(settingsFrame, 18, 492, W - 36, C.accent[1], C.accent[2], C.accent[3], 0.28)
-    AddText(settingsFrame, UI.IconTag("Interface\\Icons\\INV_Misc_Globe_01", 13) .. C.gold .. "云端同步与官网|r  " .. C.dim .. "看板 / 助手 / 玩家社区|r", 18, 508, 300, 20, FS_SMALL)
+    AddText(settingsFrame, UI.IconTag("Interface\\Icons\\Spell_Nature_AstralRecal", 13) .. C.gold .. "云端同步与官网|r  " .. C.dim .. "看板 / 助手 / 玩家社区|r", 18, 508, 300, 20, FS_SMALL)
     local setUrlBox = CreateFrame("EditBox", "CHGoldStatsSettingsUrlBox", settingsFrame)
     setUrlBox:SetSize(214, 24)
     setUrlBox:SetPoint("TOPLEFT", settingsFrame, "TOPLEFT", 326, -504)
@@ -7286,7 +7286,7 @@ local function BuildMain()
   main.todayBar = AddText(main, "", 216, 17, 180, 20, FS_SMALL, "LEFT")
 
   -- 顶部全局控制区：云端 / 角色视角 / 团本CD / 战报 / 设置 / 关闭（统一高清图标 + 激活态高光）
-  B.cloud = Button(main, UI.IconTag("Interface\\Icons\\INV_Misc_Globe_01", 13) .. L("云端"), 74, 26, function()
+  B.cloud = Button(main, UI.IconTag("Interface\\Icons\\Spell_Nature_AstralRecal", 13) .. L("云端"), 74, 26, function()
     UI.ShowCloudInfo()
   end)
   B.cloud:SetPoint("TOPRIGHT", main, "TOPRIGHT", -432, -14)
