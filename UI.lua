@@ -8757,7 +8757,8 @@ local function EnsureDWCard(idx)
       local e = DS.FindDropWatch and DS.FindDropWatch(card.entryID)
       if e then
         e.showCard = false
-        DS.Print("已隐藏悬浮卡：" .. (e.name or "?") .. "（可在「掉落监控」面板点「显示」恢复）")
+        e.manualStopAt = time()
+        DS.Print("已隐藏悬浮卡：" .. (e.name or "?") .. "（下次拾取对应怪将自动显示，也可在「掉落监控」手动恢复）")
         UI.RefreshDropWatchHUD()
         if UI.dropWatchFrame and UI.dropWatchFrame:IsShown() then UI.RefreshDropWatch() end
       end
@@ -9241,7 +9242,8 @@ function UI.ShowDropWatch()
     f.btnHudToggle:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -102)
 
     local btnPauseAll = Button(f, "全部暂停", 74, 22, function()
-      for _, e in ipairs(DS.DropWatchList()) do e.paused = true end
+      local now = time()
+      for _, e in ipairs(DS.DropWatchList()) do e.paused = true; e.manualStopAt = now end
       UI.RefreshDropWatchHUD()
       UI.RefreshDropWatch()
     end)
@@ -9249,7 +9251,7 @@ function UI.ShowDropWatch()
 
     local btnResumeAll = Button(f, "全部继续", 74, 22, function()
       local now = time()
-      for _, e in ipairs(DS.DropWatchList()) do e.paused = false; e.lastActiveAt = now end
+      for _, e in ipairs(DS.DropWatchList()) do e.paused = false; e.lastActiveAt = now; e.manualStopAt = nil end
       UI.RefreshDropWatchHUD()
       UI.RefreshDropWatch()
     end)

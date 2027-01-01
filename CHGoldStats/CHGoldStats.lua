@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.20"
+  return "2.12.21"
 end
 local DS = { VERSION = ReadTocVersion(), _dataRev = 1 }
 _G.CHGoldStats = DS
@@ -14030,6 +14030,7 @@ function DS.ToggleDropWatchPause(id)
   local now = time()
   e.paused = not e.paused
   e.lastActiveAt = now
+  e.manualStopAt = e.paused and now or nil
   return e.paused
 end
 
@@ -14037,6 +14038,7 @@ function DS.ToggleDropWatchCard(id)
   local e = DS.FindDropWatch(id)
   if not e then return nil end
   e.showCard = (e.showCard == false) and true or false
+  e.manualStopAt = (e.showCard == false) and time() or nil
   return e.showCard
 end
 
@@ -14307,8 +14309,105 @@ function DS.OnDropWatchPartyKill(_, targetGUID)
   DWCountKill(g, mobName, time())
 end
 
+local function DWHasAnyCharDropWatch()
+  local list = DS.DropWatchList()
+  for _, e in ipairs(list) do
+    if e and DWBelongsToCurrentChar(e) then
+      return true
+    end
+  end
+  return false
+end
+
+-- 判断该怪物是否曾是此监控条目的已知掉落怪 / 过滤怪
+local function DWMobWasMonitored(e, mobName)
+  local m = DWCleanMobName(mobName)
+  if not e or not m then return false end
+  -- 1. 优先匹配曾经实际掉落过该物品的怪（最精准）
+  local hasDropMobs = false
+  if type(e.mobDrops) == "table" then
+    for nm, cnt in pairs(e.mobDrops) do
+      if type(nm) == "string" and nm ~= "" and (tonumber(cnt) or 0) > 0 then
+        hasDropMobs = true
+        if nm == m then return true end
+      end
+    end
+  end
+  -- 2. 匹配用户明确填写的过滤怪
+  local filters = DWSplitFilter(e.mobFilter)
+  if #filters > 0 then
+    return DWMobMatches(e, m)
+  end
+  -- 3. 尚未记录过实际掉落来源时，兜底匹配曾经击杀记录过的怪
+  if not hasDropMobs and type(e.mobs) == "table" then
+    for _, nm in ipairs(e.mobs) do
+      if nm == m then return true end
+    end
+  end
+  return false
+end
+
+-- 判断条目是否允许自动唤醒（排除任务已收集齐、以及 15 秒内刚刚手动关闭/暂停防误弹）
+local function DWCanAutoWake(e, now)
+  if not e or not DWBelongsToCurrentChar(e) then return false end
+  local hudOff = DS.db and DS.db.settings and DS.db.settings.dropWatchShow == false
+  if not e.paused and e.showCard ~= false and not hudOff then
+    return false
+  end
+  local stopAt = tonumber(e.manualStopAt) or 0
+  if stopAt > 0 and (now - stopAt) < 15 then
+    return false
+  end
+  if e.name and DS.DropWatchQuestInfo then
+    local q = DS.DropWatchQuestInfo(e.name)
+    if q and q.finished then
+      return false
+    end
+  end
+  return true
+end
+
+-- 拾取已知监控怪或目标物品时，自动恢复继续统计并显示悬浮卡
+local function DWAutoWakeForLoot(mobName, lootItemIDs, now)
+  local list = DS.DropWatchList()
+  if #list == 0 then return false end
+  now = now or time()
+  local wokeNames = {}
+  local anyWoke = false
+  for _, e in ipairs(list) do
+    if DWCanAutoWake(e, now) then
+      local hit = (mobName and DWMobWasMonitored(e, mobName)) or false
+      if not hit and type(lootItemIDs) == "table" and e.itemID and lootItemIDs[tonumber(e.itemID)] then
+        hit = true
+      end
+      if hit then
+        e.paused = false
+        e.showCard = true
+        e.lastActiveAt = now
+        e.manualStopAt = nil
+        if DS.db and DS.db.settings and DS.db.settings.dropWatchShow == false then
+          DS.db.settings.dropWatchShow = true
+        end
+        wokeNames[#wokeNames + 1] = tostring(e.name or "物品")
+        anyWoke = true
+      end
+    end
+  end
+  if anyWoke then
+    local who = mobName and ("拾取「" .. mobName .. "」") or "拾取目标物品"
+    DS.Print("|cff34d399检测到" .. who .. "，已自动显示并继续掉落监控：|r" .. table.concat(wokeNames, "、"))
+    if DS.UI then
+      if DS.UI.RefreshDropWatchHUD then DS.UI.RefreshDropWatchHUD() end
+      if DS.UI.dropWatchFrame and DS.UI.dropWatchFrame:IsShown() and DS.UI.RefreshDropWatch then
+        DS.UI.RefreshDropWatch()
+      end
+    end
+  end
+  return anyWoke
+end
+
 function DS.OnDropWatchLootOpened()
-  if not DS.HasActiveDropWatch() then return end
+  if not DWHasAnyCharDropWatch() then return end
   local now = time()
   DWPruneSeen(now)
   local okN, numSlots = pcall(GetNumLootItems)
@@ -14337,20 +14436,26 @@ function DS.OnDropWatchLootOpened()
     if mNm then mobName = mNm end
     if not targetGuid and mGuid then targetGuid = mGuid end
   end
-  if mobName then
-    dwLastLootMobName = mobName
-    dwLastLootMobAt = now
-    -- 为拾取框里的每一件物品精确绑定掉落怪物名（支持 8 秒内 CHAT_MSG_LOOT 回调精确归属）
-    for slot = 1, numSlots do
-      local okL, lnk = pcall(GetLootSlotLink, slot)
-      if okL and Text(lnk) then
-        local lid = tonumber(lnk:match("|Hitem:(%-?%d+)"))
-        if lid then
+  local lootItemIDs = {}
+  for slot = 1, numSlots do
+    local okL, lnk = pcall(GetLootSlotLink, slot)
+    if okL and Text(lnk) then
+      local lid = tonumber(lnk:match("|Hitem:(%-?%d+)"))
+      if lid then
+        lootItemIDs[lid] = true
+        if mobName then
           dwLootItemMob[lid] = { name = mobName, at = now }
         end
       end
     end
   end
+  if mobName then
+    dwLastLootMobName = mobName
+    dwLastLootMobAt = now
+  end
+  -- 发现拾取监控过掉落的怪（或直接掉出监控物品）时，自动开启显示并继续监控
+  DWAutoWakeForLoot(mobName, lootItemIDs, now)
+  if not DS.HasActiveDropWatch() then return end
   -- 若客户端已启用权威 PARTY_KILL 事件，拾取窗不再重复累加击杀（只更新最近拾取怪物名供掉落归属）
   if dwPartyKillActive then return end
   local seenInLoot = {}
@@ -14389,6 +14494,10 @@ function DS.OnDropWatchLoot(itemID, qty, itemLink, nowTime)
     or ((now - (dwLastLootMobAt or 0) <= 8) and dwLastLootMobName)
     or ((now - (dwLastHostileAt or 0) <= 8) and dwLastHostileName)
     or nil
+  -- 兜底：若快速自动拾取跳过/晚于 LOOT_OPENED，直接拾取到已监控物品时同样自动唤醒
+  if id then
+    DWAutoWakeForLoot(mobName, { [id] = true }, now)
+  end
   local changed = false
   for _, e in ipairs(list) do
     if e and not e.paused and DWBelongsToCurrentChar(e) then
