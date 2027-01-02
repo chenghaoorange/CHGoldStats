@@ -7644,9 +7644,9 @@ local function BuildMain()
     tb.bg = ShadeInset(tb, 1, 0.08, 0.10, 0.15, 0.78)
     tb.edges = ThinBorder(tb, C.border[1], C.border[2], C.border[3], 0.45)
     tb.days = 7
-    tb.title = AddText(tb, UI.IconTag("Interface\\Icons\\INV_Misc_Coin_17", 13) .. C.gold .. "净值趋势|r", 10, 8, 92, 20, FS_SECTION)
-    tb.legend = AddText(tb, C.gold .. "■|r" .. C.dim .. "现 |r" .. C.blue .. "■|r" .. C.dim .. "物|r", 102, 10, 42, 16, FS_SMALL, "LEFT")
-    tb.toggleBtn = Button(tb, "近7天", 62, 22, function()
+    tb.title = AddText(tb, UI.IconTag("Interface\\Icons\\INV_Misc_Coin_17", 13) .. C.gold .. "净值趋势|r", 10, 8, 76, 20, FS_SECTION)
+    tb.legend = AddText(tb, C.gold .. "■|r" .. C.dim .. "现 |r" .. C.blue .. "■|r" .. C.dim .. "物 |r" .. C.green .. "■|r" .. C.dim .. "涨|r", 84, 11, 72, 16, FS_SMALL - 1, "LEFT")
+    tb.toggleBtn = Button(tb, "近7天", 54, 22, function()
       tb.days = (tb.days == 7) and 30 or 7
       tb.toggleBtn:SetText(tb.days == 7 and "近7天" or "近30天")
       if tb.Refresh then tb.Refresh() end
@@ -7674,7 +7674,7 @@ local function BuildMain()
       local bar = CreateFrame("Button", nil, tb)
       bar:SetSize(6, chartH)
       bar:SetPoint("TOPLEFT", tb, "TOPLEFT", 10, -38)
-      -- 下段：金色 = 现金比例；上段：天蓝 = 物品比例；顶帽 2px：翠绿/珊瑚红 = 较前日涨跌
+      -- 下段：金色 = 现金；中段：天蓝 = 物品；顶段：翠绿 = 较前日增长（真实占比）；下跌时上方半透明红段 = 回落缺口
       bar.cashFill = bar:CreateTexture(nil, "ARTWORK")
       bar.cashFill:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 0)
       bar.cashFill:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 0)
@@ -7685,6 +7685,11 @@ local function BuildMain()
       bar.itemFill:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 2)
       bar.itemFill:SetHeight(2)
       bar.itemFill:SetColorTexture(0.30, 0.74, 0.96, 0.90)
+      bar.dropGhost = bar:CreateTexture(nil, "ARTWORK")
+      bar.dropGhost:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 4)
+      bar.dropGhost:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 4)
+      bar.dropGhost:SetHeight(2)
+      bar.dropGhost:Hide()
       bar.cap = bar:CreateTexture(nil, "OVERLAY")
       bar.cap:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 4)
       bar.cap:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, 4)
@@ -7710,7 +7715,18 @@ local function BuildMain()
         if p.deltaPrev ~= nil then
           local up = p.deltaPrev >= 0
           local c = up and C.green or C.red
-          lines[#lines + 1] = string.format("较前日：%s%s %s|r", c, up and "▲" or "▼", DS.Money(p.deltaPrev, true))
+          local prevTot = tot - p.deltaPrev
+          local extra = ""
+          if prevTot > 0 and p.deltaPrev ~= 0 then
+            local pctPrev = p.deltaPrev * 100 / prevTot
+            if p.deltaPrev > 0 then
+              local sharePct = p.deltaPrev * 100 / tot
+              extra = string.format(" %s(%+.1f%%，占总%.1f%%)|r", C.dim, pctPrev, sharePct)
+            else
+              extra = string.format(" %s(%+.1f%%)|r", C.dim, pctPrev)
+            end
+          end
+          lines[#lines + 1] = string.format("%s■ 较前日：%s %s|r%s", c, up and "▲" or "▼", DS.Money(p.deltaPrev, true), extra)
         end
         return lines
       end)
@@ -7739,16 +7755,24 @@ local function BuildMain()
           bar:SetPoint("TOPLEFT", tb, "TOPLEFT", xOff, -38)
           bar:SetSize(barW, chartH)
           if p.hasData and (tonumber(p.total) or 0) > 0 then
-            -- 以 0 为基准按真实总资产比例绘制柱高，并按当天 现金:物品 真实比例切分金色下段与蓝色上段
+            -- 以 0 为基准按真实总资产比例绘制柱高；上涨时顶段绿块按真实增量占比切分（baseH + gainH == h），下跌时上方以半透明红段显示回落缺口
             local tot = math.max(1, tonumber(p.total) or 0)
             local h = math.max(6, math.floor(maxBarH * math.min(1, tot / maxVal) + 0.5))
+            local delta = tonumber(p.deltaPrev)
+            local alpha = bar.isLatest and 0.98 or 0.86
+            local baseH = h
+            local gainH = 0
+            if delta and delta > 0 then
+              gainH = math.floor(h * math.min(1, delta / tot) + 0.5)
+              gainH = math.max(2, math.min(math.max(2, h - 4), gainH))
+              baseH = math.max(2, h - gainH)
+            end
             local cashV = math.max(0, tonumber(p.cash) or 0)
             local itemV = math.max(0, tonumber(p.items) or 0)
             local partsSum = cashV + itemV
             if partsSum <= 0 then partsSum = tot; cashV = tot end
-            local cashH = math.floor(h * (cashV / partsSum) + 0.5)
-            local itemH = h - cashH
-            local alpha = bar.isLatest and 0.98 or 0.86
+            local cashH = math.floor(baseH * (cashV / partsSum) + 0.5)
+            local itemH = baseH - cashH
             if cashH > 0 then
               bar.cashFill:ClearAllPoints()
               bar.cashFill:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 0)
@@ -7769,17 +7793,42 @@ local function BuildMain()
             else
               bar.itemFill:Hide()
             end
-            bar.cap:ClearAllPoints()
-            bar.cap:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, h)
-            bar.cap:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, h)
-            if p.deltaPrev and p.deltaPrev < 0 then
-              bar.cap:SetColorTexture(0.96, 0.36, 0.36, 0.98)
-            elseif p.deltaPrev and p.deltaPrev > 0 then
-              bar.cap:SetColorTexture(0.28, 0.92, 0.48, 0.98)
+            if delta and delta > 0 then
+              bar.dropGhost:Hide()
+              bar.cap:ClearAllPoints()
+              bar.cap:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, baseH)
+              bar.cap:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, baseH)
+              bar.cap:SetHeight(gainH)
+              bar.cap:SetColorTexture(0.24, 0.90, 0.48, alpha)
+              bar.cap:Show()
+            elseif delta and delta < 0 then
+              local dropH = math.floor(maxBarH * math.min(1, (-delta) / maxVal) + 0.5)
+              dropH = math.min(chartH - h, math.max(2, dropH))
+              if dropH > 0 then
+                bar.dropGhost:ClearAllPoints()
+                bar.dropGhost:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, h)
+                bar.dropGhost:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, h)
+                bar.dropGhost:SetHeight(dropH)
+                bar.dropGhost:SetColorTexture(0.96, 0.34, 0.38, 0.34)
+                bar.dropGhost:Show()
+              else
+                bar.dropGhost:Hide()
+              end
+              bar.cap:ClearAllPoints()
+              bar.cap:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, math.max(0, h - 2))
+              bar.cap:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, math.max(0, h - 2))
+              bar.cap:SetHeight(2)
+              bar.cap:SetColorTexture(0.98, 0.38, 0.40, 0.98)
+              bar.cap:Show()
             else
+              bar.dropGhost:Hide()
+              bar.cap:ClearAllPoints()
+              bar.cap:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, math.max(0, h - 2))
+              bar.cap:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", 0, math.max(0, h - 2))
+              bar.cap:SetHeight(2)
               bar.cap:SetColorTexture(0.75, 0.86, 1.00, 0.92)
+              bar.cap:Show()
             end
-            bar.cap:Show()
           else
             bar.cashFill:ClearAllPoints()
             bar.cashFill:SetPoint("BOTTOMLEFT", bar, "BOTTOMLEFT", 0, 0)
@@ -7788,6 +7837,7 @@ local function BuildMain()
             bar.cashFill:SetColorTexture(0.32, 0.36, 0.44, 0.30)
             bar.cashFill:Show()
             bar.itemFill:Hide()
+            bar.dropGhost:Hide()
             bar.cap:Hide()
           end
           bar:Show()
@@ -7796,6 +7846,7 @@ local function BuildMain()
           bar.isLatest = nil
           bar.cashFill:Hide()
           bar.itemFill:Hide()
+          bar.dropGhost:Hide()
           bar.cap:Hide()
           bar:Hide()
         end
