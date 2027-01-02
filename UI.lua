@@ -4652,8 +4652,32 @@ function UI.RefreshMain()
     local expTotal = DS.ExpectedIncome("today", now, allChars)
     local tag = allChars and "全号今日" or "今日收支"
     local ah = DS.AuctionDataStatus and DS.AuctionDataStatus(now)
+    local ahStale = (ah and ah.stale) and true or false
     if main.todayBar then
-      main.todayBar:SetText((ah and ah.stale) and L(string.format("%s|cffffaa33AH 物价 %d 天未更新|r", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_17", 12), ah.days or 3)) or "")
+      local barTxt = ahStale and L(string.format("%s|cffffaa33AH %d天未更新|r", UI.IconTag("Interface\\Icons\\INV_Misc_Coin_17", 12), ah.days or 3)) or ""
+      if main.todayBar._lastTxt ~= barTxt then
+        main.todayBar._lastTxt = barTxt
+        main.todayBar:SetText(barTxt)
+      end
+    end
+    if main.titleText then
+      local wantW = ahStale and 242 or 346
+      if main.titleText._lastW ~= wantW then
+        main.titleText._lastW = wantW
+        main.titleText:SetWidth(wantW)
+      end
+      local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
+      local tTxt
+      if eq and eq.title ~= "" then
+        local qc = (DS.QUALITY_HEX and DS.QUALITY_HEX[eq.quality]) or C.gold
+        tTxt = C.gold .. "CH 收支账本|r " .. qc .. "【" .. eq.title .. "】|r"
+      else
+        tTxt = C.gold .. "CH 收支账本|r"
+      end
+      if main.titleText._lastTxt ~= tTxt then
+        main.titleText._lastTxt = tTxt
+        main.titleText:SetText(tTxt)
+      end
     end
     if main.todayCardTitle then
       main.todayCardTitle:SetText(UI.IconTag("Interface\\Icons\\INV_Misc_Coin_02", 13) .. C.header .. L(tag) .. "|r")
@@ -7282,8 +7306,8 @@ local function BuildMain()
     pcall(logoTex.SetTexCoord, logoTex, 0.08, 0.92, 0.08, 0.92)
     ThinBorder(logoBox, C.accent[1], C.accent[2], C.accent[3], 0.75)
   end
-  main.titleText = AddText(main, C.gold .. "CH 收支账本", 50, 15, 160, 24, FS_TITLE)
-  main.todayBar = AddText(main, "", 216, 17, 180, 20, FS_SMALL, "LEFT")
+  main.titleText = AddText(main, C.gold .. "CH 收支账本", 50, 15, 346, 24, FS_TITLE)
+  main.todayBar = AddText(main, "", 294, 17, 102, 20, FS_SMALL - 1, "RIGHT")
 
   -- 顶部全局控制区：云端 / 角色视角 / 团本CD / 战报 / 设置 / 关闭（统一高清图标 + 激活态高光）
   B.cloud = Button(main, UI.IconTag("Interface\\Icons\\Spell_Nature_AstralRecal", 13) .. L("云端"), 74, 26, function()
@@ -8360,20 +8384,6 @@ function UI.Refresh(isTick)
         if tabButtons.goals.plain ~= nextPlain then
           tabButtons.goals.plain = nextPlain
           SetTabButton(tabButtons.goals, tab == "goals")
-        end
-      end
-      if main.titleText then
-        local eq = DS.GetEquippedTitle and DS.GetEquippedTitle() or nil
-        local tTxt
-        if eq and eq.title ~= "" then
-          local qc = (DS.QUALITY_HEX and DS.QUALITY_HEX[eq.quality]) or C.gold
-          tTxt = C.gold .. "CH 收支账本|r " .. qc .. "【" .. eq.title .. "】|r"
-        else
-          tTxt = C.gold .. "CH 收支账本|r"
-        end
-        if main.titleText._lastTxt ~= tTxt then
-          main.titleText._lastTxt = tTxt
-          main.titleText:SetText(tTxt)
         end
       end
       UI.RefreshMain()

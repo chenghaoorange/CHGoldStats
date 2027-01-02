@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.24"
+  return "2.12.25"
 end
 local DS = { VERSION = ReadTocVersion(), _dataRev = 1 }
 _G.CHGoldStats = DS
@@ -15785,6 +15785,7 @@ function DS.EquipTitle(id)
     local qCol = DS.QUALITY_HEX[(def and def.quality) or ach[id].quality or 4] or "|cfff5c542"
     DS.Print(string.format("|cfff5c542[称号]|r 已佩戴荣誉称号：%s【%s】|r", qCol, tName))
   end
+  DS.BumpDataRev()
   if DS.UI and DS.UI.RefreshMain then pcall(DS.UI.RefreshMain) end
   if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
 end
