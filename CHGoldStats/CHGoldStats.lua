@@ -16,7 +16,7 @@ local function ReadTocVersion()
       return v
     end
   end
-  return "2.12.22"
+  return "2.12.23"
 end
 local DS = { VERSION = ReadTocVersion(), _dataRev = 1 }
 _G.CHGoldStats = DS
@@ -14782,6 +14782,7 @@ function DS.AddGoal(id, kind, rawVal, filterName, title)
   if kind == "drop" and flt ~= "" and DS.AddDropWatch then
     pcall(DS.AddDropWatch, flt)
   end
+  DS.BumpDataRev()
   DS.EvaluateGoals(true)
   DS.Print("|cfff5c542[挑战]|r 已开启目标：" .. found.title)
   if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
@@ -14796,6 +14797,7 @@ function DS.RemoveGoal(id)
       table.remove(list, i)
     end
   end
+  DS.BumpDataRev()
   if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
   if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
 end
@@ -14955,6 +14957,7 @@ function DS.OnGoalLoot(itemID, qty, itemLink)
     end
   end
   if hit and DS.EvaluateGoals then
+    DS.BumpDataRev()
     DS.EvaluateGoals(false)
   end
 end
@@ -15083,26 +15086,12 @@ function DS.AddDaysStr(dk, offsetDays)
   return date("%Y-%m-%d", ts + (tonumber(offsetDays) or 0) * 86400)
 end
 
--- 按连续 N 天每日达标模式评估官方挑战（全账号所有角色共同累计）
-function DS.CalcOfficialDaily(def, startDay, today)
-  local res = {
-    doneDays = 0,
-    todayVal = 0,
-    todayDone = false,
-    broken = false,
-    failDayIdx = nil,
-    failDay = nil,
-    curDayIdx = 1,
-  }
-  if not DS.db or type(DS.db.chars) ~= "table" or not def or not startDay then
-    return res
-  end
-  local days = math.max(1, tonumber(def.days) or 1)
-  local dailyTgt = tonumber(def.dailyTarget) or 1
-  local endDay = DS.AddDaysStr(startDay, days - 1) or startDay
-  local kind = def.kind
-
+-- 按日汇总官方挑战全账号指标（income / net / runs / farms）
+local function OffCalcDailyMap(kind, startDay, endDay)
   local byDay = {}
+  if not DS.db or type(DS.db.chars) ~= "table" or not startDay or not endDay then
+    return byDay
+  end
   if kind == "income" or kind == "net" then
     local incMap, expMap = {}, {}
     for _, cd in pairs(DS.db.chars) do
@@ -15128,7 +15117,7 @@ function DS.CalcOfficialDaily(def, startDay, today)
       if type(cd) == "table" and type(cd.runs) == "table" then
         for _, r in ipairs(cd.runs) do
           if type(r) == "table" and r.at then
-            local dk = date("%Y-%m-%d", r.at)
+            local dk = (DS.PeriodKey and DS.PeriodKey(r.at, "day")) or date("%Y-%m-%d", r.at)
             if dk >= startDay and dk <= endDay then
               byDay[dk] = (byDay[dk] or 0) + 1
             end
@@ -15141,7 +15130,7 @@ function DS.CalcOfficialDaily(def, startDay, today)
       if type(cd) == "table" and type(cd.farms) == "table" then
         for _, f in ipairs(cd.farms) do
           if type(f) == "table" and f.at then
-            local dk = date("%Y-%m-%d", f.at)
+            local dk = (DS.PeriodKey and DS.PeriodKey(f.at, "day")) or date("%Y-%m-%d", f.at)
             if dk >= startDay and dk <= endDay then
               byDay[dk] = (byDay[dk] or 0) + 1
             end
@@ -15150,6 +15139,27 @@ function DS.CalcOfficialDaily(def, startDay, today)
       end
     end
   end
+  return byDay
+end
+
+-- 按连续 N 天每日达标模式评估官方挑战（全账号所有角色共同累计）
+function DS.CalcOfficialDaily(def, startDay, today)
+  local res = {
+    doneDays = 0,
+    todayVal = 0,
+    todayDone = false,
+    broken = false,
+    failDayIdx = nil,
+    failDay = nil,
+    curDayIdx = 1,
+  }
+  if not DS.db or type(DS.db.chars) ~= "table" or not def or not startDay then
+    return res
+  end
+  local days = math.max(1, tonumber(def.days) or 1)
+  local dailyTgt = tonumber(def.dailyTarget) or 1
+  local endDay = DS.AddDaysStr(startDay, days - 1) or startDay
+  local byDay = OffCalcDailyMap(def.kind, startDay, endDay)
 
   local streakOpen = true
   for i = 0, days - 1 do
@@ -15285,6 +15295,56 @@ local function OffCalcProgress(def, startDay, endDay)
   return val
 end
 
+-- 接取官方挑战时智能回溯起始日期，把今天与近期已达标/累计数据统计进去
+function DS.ResolveOfficialStartDay(def, today)
+  local days = math.max(1, tonumber(def and def.days) or 1)
+  if not def or not today then
+    return today, today, 0
+  end
+  if def.mode == "daily" then
+    local minDay = DS.AddDaysStr(today, -(days - 1)) or today
+    local byDay = OffCalcDailyMap(def.kind, minDay, today)
+    local dailyTgt = tonumber(def.dailyTarget) or 1
+    local backDays = 0
+    for offset = 1, days - 1 do
+      local dk = DS.AddDaysStr(today, -offset)
+      if dk and (byDay[dk] or 0) >= dailyTgt then
+        backDays = offset
+      else
+        break
+      end
+    end
+    local startDay = (backDays > 0 and DS.AddDaysStr(today, -backDays)) or today
+    local endDay = DS.AddDaysStr(startDay, days - 1) or today
+    return startDay, endDay, backDays
+  else
+    local tgt = tonumber(def.target) or 1
+    for offset = 0, days - 1 do
+      local candStart = DS.AddDaysStr(today, -offset)
+      if candStart and OffCalcProgress(def, candStart, today) >= tgt then
+        local endDay = DS.AddDaysStr(candStart, days - 1) or today
+        return candStart, endDay, offset
+      end
+    end
+    local maxBack = math.floor((days - 1) / 2)
+    local bestBack = 0
+    local bestVal = OffCalcProgress(def, today, today)
+    for offset = 1, maxBack do
+      local candStart = DS.AddDaysStr(today, -offset)
+      if candStart then
+        local v = OffCalcProgress(def, candStart, today)
+        if v > bestVal then
+          bestVal = v
+          bestBack = offset
+        end
+      end
+    end
+    local startDay = (bestBack > 0 and DS.AddDaysStr(today, -bestBack)) or today
+    local endDay = DS.AddDaysStr(startDay, days - 1) or today
+    return startDay, endDay, bestBack
+  end
+end
+
 function DS.StartOfficialGoal(id)
   local def = OffFindDef(id)
   if not def then return false end
@@ -15294,8 +15354,8 @@ function DS.StartOfficialGoal(id)
     return true
   end
   local now = time()
-  local startDay = date("%Y-%m-%d", now)
-  local endDay = date("%Y-%m-%d", now + (def.days - 1) * 86400)
+  local today = GoalTodayStr()
+  local startDay, endDay, backDays = DS.ResolveOfficialStartDay(def, today)
   og[id] = {
     id = id,
     status = "active",
@@ -15307,11 +15367,41 @@ function DS.StartOfficialGoal(id)
     pinned = true,
     collapsed = false,
   }
+  DS.BumpDataRev()
   DS.EvaluateOfficialGoals(false)
-  DS.Print(string.format("|cfff5c542[官方挑战]|r 已接受 %s%s|r（限 %d 天，至 %s，奖励称号【%s】）",
-    DS.QUALITY_HEX[def.quality] or "|cfff5c542", def.name, def.days, string.sub(endDay, 6), def.title))
+  local st = og[id]
+  local qCol = DS.QUALITY_HEX[def.quality] or "|cfff5c542"
+  if st and st.status == "done" then
+    DS.Print(string.format("|cfff5c542[官方挑战]|r 已接受 %s%s|r，已自动计入近期达标记录并直接完成挑战！",
+      qCol, def.name))
+  else
+    local extra = ""
+    if st then
+      if def.mode == "daily" then
+        local tv = tonumber(st.todayVal) or 0
+        local tText = DS.FormatGoalProgress({ kind = def.kind, current = tv, target = def.dailyTarget or 1 })
+        if backDays > 0 and tv > 0 then
+          extra = string.format("（已计入近期连续 %d 天，今日 %s）", backDays, tText)
+        elseif backDays > 0 then
+          extra = string.format("（已计入近期连续 %d 天）", backDays)
+        elseif tv > 0 then
+          extra = string.format("（已计入今日进度 %s）", tText)
+        end
+      else
+        local cv = tonumber(st.current) or 0
+        if cv > 0 then
+          local scope = (backDays > 0) and string.format("近 %d 天", backDays + 1) or "今日"
+          local pText = DS.FormatGoalProgress({ kind = def.kind, current = cv, target = def.target or 1 })
+          extra = string.format("（已计入%s进度 %s）", scope, pText)
+        end
+      end
+    end
+    DS.Print(string.format("|cfff5c542[官方挑战]|r 已接受 %s%s|r（限 %d 天，至 %s，奖励称号【%s】）%s",
+      qCol, def.name, def.days, string.sub(endDay, 6), def.title, extra))
+  end
   if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
   if DS.UI and DS.UI.RefreshGoalPanel then pcall(DS.UI.RefreshGoalPanel) end
+  if DS.UI and DS.UI.RefreshMain then pcall(DS.UI.RefreshMain) end
   return true
 end
 
@@ -15319,6 +15409,7 @@ function DS.AbandonOfficialGoal(id)
   local og = OffEnsureDB()
   if og[id] and og[id].status == "active" then
     og[id] = nil
+    DS.BumpDataRev()
     DS.Print("|cfff5c542[官方挑战]|r 已放弃该挑战，可随时重新接取。")
   end
   if DS.UI and DS.UI.RefreshGoalHUD then pcall(DS.UI.RefreshGoalHUD) end
